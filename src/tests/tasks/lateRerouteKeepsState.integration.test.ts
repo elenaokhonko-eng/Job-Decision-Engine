@@ -120,6 +120,13 @@ describe.skipIf(skipReal)("a late re-route (PostgreSQL)", { timeout: 120_000 }, 
       const after = await job(target);
       expect(after.state).toBe("MATCHED");
       expect(after.match_run).not.toBe(before.match_run);
+      // The new match is followed by its own decision.
+      const decided = await s().db.query(
+        `SELECT 1 FROM pipeline_tasks WHERE task_type = 'DECIDE_RECOMMENDATION' AND status = 'COMPLETED'
+            AND payload->>'match_run_id' = $1`,
+        [after.match_run],
+      );
+      expect(decided.rows).toHaveLength(1);
       expect(await unfinishedOrFailed(target)).toEqual([]);
     }
     // Nothing stranded, nothing more to do.
