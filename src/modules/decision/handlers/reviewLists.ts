@@ -4,6 +4,7 @@
  * the rule under which no job is decided) and a link, is not a lead
  * (the catalog's lead definition, also before migration 123 is applied), is not known closed and was not rated before.
  * A posting rated, removed or known closed under any of its records stays out; one saved under any record is saved.
+ * A passed closing date keeps the posting out the same way until a re-check, without counting it as closed.
  * Only a confirmed closure counts: one read from page wording alone (to be checked by hand) is not verified.
  */
 import {
@@ -60,7 +61,8 @@ export interface ReviewListInput {
 
 /** In the order they are tried. Missing text is tried before the gates: no job is decided without it. */
 export const REVIEW_EXCLUSIONS = [
-  "ARCHIVED_OR_FIXTURE", "MANUALLY_REMOVED_OR_REJECTED", "NO_LINK", "LEAD", "KNOWN_CLOSED", "NO_FULL_TEXT",
+  "ARCHIVED_OR_FIXTURE", "MANUALLY_REMOVED_OR_REJECTED", "NO_LINK", "LEAD", "KNOWN_CLOSED",
+  "CLOSING_DATE_PASSED", "NO_FULL_TEXT",
   "NOT_GATE_PASSED", "TEXT_CANNOT_BE_SHOWN",
 ] as const;
 export type ReviewExclusion = (typeof REVIEW_EXCLUSIONS)[number];
@@ -149,6 +151,7 @@ function exclusionOf(job: ReviewJobRow, leads: ReadonlySet<string>): ReviewExclu
   if (safePostingLink(job.canonical_url) === null) return "NO_LINK";
   if (leads.has(job.id)) return "LEAD";
   if (availabilityOf(job) === "CLOSED") return "KNOWN_CLOSED";
+  if (job.closing_date_passed) return "CLOSING_DATE_PASSED";
   if (!job.content_complete || !job.description?.trim()) return "NO_FULL_TEXT";
   // An unknown fact never excludes. A hard rejection does, and so does a job the gates have not decided.
   if (job.gate_decision !== "PASS" && job.gate_decision !== "NEEDS_VERIFICATION") return "NOT_GATE_PASSED";
@@ -270,6 +273,7 @@ export async function buildReviewListsFromStore(db: DecisionQueryable, input: Re
       ],
       rated: rated.has(job.id),
       dismissed: job.processing_state === "MANUALLY_REMOVED" || availabilityOf(job) === "CLOSED",
+      closingDatePassed: job.closing_date_passed,
       saved: savedRecord,
       candidate,
     });

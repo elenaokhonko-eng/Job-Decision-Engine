@@ -23,6 +23,9 @@ interface Case {
   readonly verifiedOffset: number | null;
   readonly recheckOffset: number | null;
   readonly sourceExpiresOffset: number | null;
+  /** A re-check that confirmed the posting open, as an offset from now. */
+  readonly openReadOffset?: number;
+  readonly expectPassed?: boolean;
   readonly expectState: "OPEN" | "CLOSED" | "UNKNOWN";
 }
 
@@ -34,7 +37,11 @@ const CASES: readonly Case[] = [
   { name: "status missing", status: null, verifiedOffset: null, recheckOffset: null, sourceExpiresOffset: null, expectState: "UNKNOWN" },
   { name: "open without a verified time", status: "OPEN", verifiedOffset: null, recheckOffset: 3 * DAY, sourceExpiresOffset: null, expectState: "UNKNOWN" },
   { name: "open without a window end", status: "OPEN", verifiedOffset: -DAY, recheckOffset: null, sourceExpiresOffset: null, expectState: "UNKNOWN" },
-  { name: "open and current but the source expiry has passed", status: "OPEN", verifiedOffset: -DAY, recheckOffset: 3 * DAY, sourceExpiresOffset: -HOUR, expectState: "CLOSED" },
+  { name: "open and current but the closing date has passed: hidden, not closed", status: "OPEN", verifiedOffset: -DAY, recheckOffset: 3 * DAY, sourceExpiresOffset: -HOUR, expectState: "UNKNOWN", expectPassed: true },
+  { name: "never verified and the closing date has passed", status: null, verifiedOffset: null, recheckOffset: null, sourceExpiresOffset: -HOUR, expectState: "UNKNOWN", expectPassed: true },
+  { name: "closed and the closing date has passed", status: "CLOSED", verifiedOffset: -DAY, recheckOffset: 3 * DAY, sourceExpiresOffset: -HOUR, expectState: "CLOSED", expectPassed: true },
+  { name: "a re-check after the closing date confirmed it open", status: "OPEN", verifiedOffset: -HOUR, recheckOffset: 3 * DAY, sourceExpiresOffset: -DAY, openReadOffset: -HOUR, expectState: "OPEN" },
+  { name: "the only open re-check was before the closing date", status: "OPEN", verifiedOffset: -2 * DAY, recheckOffset: 3 * DAY, sourceExpiresOffset: -DAY, openReadOffset: -2 * DAY, expectState: "UNKNOWN", expectPassed: true },
   { name: "open and current with a future source expiry", status: "OPEN", verifiedOffset: -DAY, recheckOffset: 3 * DAY, sourceExpiresOffset: 5 * DAY, expectState: "OPEN" },
 ];
 
@@ -57,8 +64,10 @@ describe("assessAvailability (pure rule)", () => {
         verifiedAt: at(testCase.verifiedOffset),
         expiresAt: at(testCase.recheckOffset),
         sourceExpiresAt: at(testCase.sourceExpiresOffset),
+        openReadAt: at(testCase.openReadOffset ?? null),
       }, now);
       expect(result.state).toBe(testCase.expectState);
+      expect(result.closingDatePassed).toBe(testCase.expectPassed === true);
       expect(result.current).toBe(testCase.expectState === "OPEN");
     });
   }
@@ -116,20 +125,38 @@ describe.skipIf(skipReal)("availability rule: TypeScript and v_job_availability_
       );
 
       const stored = version.rows[0]!;
+      let openReadAt: Date | null = null;
+      if (testCase.openReadOffset !== undefined) {
+        openReadAt = new Date(now.getTime() + testCase.openReadOffset);
+        await database.query(
+          `INSERT INTO job_availability_recheck_events (workspace_id, canonical_job_id, job_version_id, occurred_at, read_kind,
+             outcome, decision, reason_code, consecutive_absent_reads_after, cannot_tell_attempts_after, details)
+           VALUES ($1, $2, $3, $4, 'PAGE', 'OPEN', 'MARK_OPEN', 'INVENTED', 0, 0, '{}'::jsonb)`,
+          [workspaceId, canonicalJobId, stored.id, openReadAt],
+        );
+      }
       const expected = assessAvailability({
         status: testCase.status,
         verifiedAt: stored.availability_verified_at,
         expiresAt: stored.availability_recheck_at,
         sourceExpiresAt: stored.source_expires_at,
+        openReadAt,
       }, now);
-      const view = await database.query<{ availability_state: string; availability_current: boolean }>(
-        `SELECT availability_state, availability_current FROM v_job_availability_current
+      const view = await database.query<{
+        availability_state: string; availability_current: boolean;
+        availability_closing_date_passed: boolean; availability_confirmed_closed: boolean;
+      }>(
+        `SELECT availability_state, availability_current, availability_closing_date_passed, availability_confirmed_closed
+           FROM v_job_availability_current
          WHERE workspace_id = $1 AND canonical_job_id = $2`,
         [workspaceId, canonicalJobId],
       );
       expect(view.rows, testCase.name).toHaveLength(1);
       expect(view.rows[0]!.availability_state, testCase.name).toBe(expected.state);
       expect(view.rows[0]!.availability_current, testCase.name).toBe(expected.current);
+      expect(view.rows[0]!.availability_closing_date_passed, testCase.name).toBe(expected.closingDatePassed);
+      // No page-wording check here, so a stored closure is confirmed; a passed date alone never is.
+      expect(view.rows[0]!.availability_confirmed_closed, testCase.name).toBe(testCase.status === "CLOSED");
       expect(expected.state, testCase.name).toBe(testCase.expectState);
     }
   });

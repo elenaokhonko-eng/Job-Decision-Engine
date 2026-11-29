@@ -26,6 +26,8 @@ export interface ReviewJobRow {
   closed_by_page_wording_only: boolean;
   /** The job keeps a stored result until a re-match (v_job_awaiting_rematch). */
   awaiting_rematch: boolean;
+  /** A passed closing date that no re-check has superseded: hidden from the lists, not a closure. */
+  closing_date_passed: boolean;
   description: string | null;
   identity_hashes: Array<string | null> | null;
 }
@@ -53,27 +55,9 @@ export async function selectReviewJobs(
             job.is_test_fixture IS TRUE AS test_fixture,
             content.content_complete IS TRUE AS content_complete,
             availability.availability_state,
-            -- Only while the stored verdict is that check's own (same instant), no source expiry has passed, and no other
-            -- read of this version since it was last seen open confirmed the closure.
-            (availability.availability_state = 'CLOSED'
-              AND (availability.source_expires_at IS NULL OR availability.source_expires_at > NOW())
-              AND EXISTS (
-                SELECT 1 FROM job_availability_recheck_events by_hand
-                 WHERE by_hand.workspace_id = job.workspace_id AND by_hand.canonical_job_id = job.id
-                   AND by_hand.job_version_id = version.id AND by_hand.decision = 'MARK_CLOSED'
-                   AND by_hand.details->>'check_by_hand' = 'true'
-                   AND by_hand.occurred_at BETWEEN version.availability_verified_at - INTERVAL '1 second'
-                                               AND version.availability_verified_at + INTERVAL '1 second')
-              AND NOT EXISTS (
-                SELECT 1 FROM job_availability_recheck_events confirmed
-                 WHERE confirmed.workspace_id = job.workspace_id AND confirmed.canonical_job_id = job.id
-                   AND confirmed.job_version_id = version.id AND confirmed.decision = 'MARK_CLOSED'
-                   AND confirmed.details->>'check_by_hand' IS DISTINCT FROM 'true'
-                   AND confirmed.occurred_at > COALESCE((
-                     SELECT MAX(seen.occurred_at) FROM job_availability_recheck_events seen
-                      WHERE seen.workspace_id = job.workspace_id AND seen.canonical_job_id = job.id
-                        AND seen.job_version_id = version.id AND seen.decision = 'MARK_OPEN'), '-infinity'::timestamptz))
-            ) IS TRUE AS closed_by_page_wording_only,
+            (availability.availability_state = 'CLOSED' AND NOT availability.availability_confirmed_closed) IS TRUE
+              AS closed_by_page_wording_only,
+            availability.availability_closing_date_passed IS TRUE AS closing_date_passed,
             EXISTS (SELECT 1 FROM v_job_awaiting_rematch waiting
                      WHERE waiting.workspace_id = job.workspace_id AND waiting.canonical_job_id = job.id) AS awaiting_rematch,
             CASE WHEN job.archived_at IS NULL THEN version.description_text END AS description,

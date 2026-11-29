@@ -9,6 +9,9 @@
  *               the 7-day window starts again; a job archived by this rule is restored.
  *   CLOSED   -> availability CLOSED is stored as evidence; the lists hide the job through
  *               v_job_availability_current. Nothing is archived or deleted.
+ *
+ * A passed closing date is not a closure: it hides the job and queues a read here, and only that read
+ * can close it. A read that confirms the posting open after the date supersedes the date.
  *   CANNOT TELL / WAIT -> the next read is queued (one day later); after 3 retries, or at day 10 of the
  *               cycle, the job is archived as POSTING_NOT_CONFIRMABLE through the archive service.
  *               A job the owner saved or applied to, or that a hold covers, is never auto-archived.
@@ -303,6 +306,7 @@ interface RecheckTarget extends pg.QueryResultRow {
   location: string | null;
   gate_decision: string | null;
   availability_recheck_at: Date | null;
+  source_expires_at: Date | null;
 }
 
 interface RecheckObservation extends pg.QueryResultRow {
@@ -330,7 +334,8 @@ async function loadTarget(client: Queryable, workspaceId: string, canonicalJobId
             canonical.workplace_type,
             canonical.location,
             canonical.gate_decision,
-            version.availability_recheck_at
+            version.availability_recheck_at,
+            version.source_expires_at
        FROM canonical_jobs canonical
        LEFT JOIN job_versions version
          ON version.workspace_id = canonical.workspace_id AND version.id = canonical.latest_job_version_id
@@ -687,10 +692,10 @@ export interface SeedAvailabilityRechecksSummary {
 }
 
 /**
- * Queues one re-check for each live job whose verified-open window has run out. Jobs whose
- * availability is CLOSED, still OPEN, or never verified are not candidates: this task re-reads
- * postings that were verified once and went stale. Fixtures, removed jobs and hard-rejected jobs are
- * skipped. Bounded by `limit`; the oldest windows first.
+ * Queues one re-check for each live job whose verified-open window has run out, or whose closing date
+ * has passed with no re-check confirming it open since (verified before or not). Jobs already CLOSED,
+ * and jobs with neither reason, are not candidates. Fixtures, removed jobs and hard-rejected jobs are
+ * skipped. Bounded by `limit`; the longest due first.
  */
 export async function seedAvailabilityRechecks(
   client: pg.PoolClient | pg.Pool,
@@ -701,23 +706,30 @@ export async function seedAvailabilityRechecks(
   const scoped = options.jobVersionIds !== undefined;
   let candidates = 0;
   const result = await seedPastQueuedWork(limit, async (readLimit, slots) => {
-    const { rows } = await client.query<{ canonical_job_id: string; job_version_id: string; availability_recheck_at: Date }>(
+    // `due_since` is the cycle start in the task payload. It must not move once a task is queued, so it is the earlier
+    // of the two reasons.
+    const { rows } = await client.query<{ canonical_job_id: string; job_version_id: string; due_since: Date }>(
       `SELECT availability.canonical_job_id::text AS canonical_job_id,
               availability.job_version_id::text AS job_version_id,
-              availability.availability_recheck_at
+              CASE
+                WHEN NOT availability.availability_closing_date_passed THEN availability.availability_recheck_at
+                WHEN availability.availability_status = 'OPEN'
+                  THEN LEAST(availability.availability_recheck_at, availability.source_expires_at)
+                ELSE availability.source_expires_at
+              END AS due_since
          FROM v_job_availability_current availability
          JOIN canonical_jobs canonical
            ON canonical.workspace_id = availability.workspace_id AND canonical.id = availability.canonical_job_id
         WHERE availability.workspace_id = $1::uuid
           AND availability.availability_state = 'UNKNOWN'
-          AND availability.availability_status = 'OPEN'
-          AND availability.availability_recheck_at <= NOW()
+          AND (availability.availability_closing_date_passed
+               OR (availability.availability_status = 'OPEN' AND availability.availability_recheck_at <= NOW()))
           AND canonical.archived_at IS NULL
           AND ($3::boolean OR canonical.is_test_fixture = FALSE)
           AND COALESCE(canonical.processing_state, canonical.processing_status)
                 NOT IN ('MANUALLY_REMOVED', 'HARD_REJECTED')
           AND (NOT $4::boolean OR availability.job_version_id::text = ANY($5::text[]))
-        ORDER BY availability.availability_recheck_at ASC, availability.canonical_job_id ASC
+        ORDER BY due_since ASC, availability.canonical_job_id ASC
         LIMIT $2`,
       [context.workspaceId, readLimit, options.includeTestFixtures === true, scoped, [...(options.jobVersionIds ?? [])]],
     );
@@ -727,7 +739,7 @@ export async function seedAvailabilityRechecks(
       rows.map((row) => availabilityRecheckTaskInput(context, sequences.get(row.canonical_job_id) ?? 0, {
         canonicalJobId: row.canonical_job_id,
         jobVersionId: row.job_version_id,
-        cycleStartedAt: new Date(row.availability_recheck_at),
+        cycleStartedAt: new Date(row.due_since),
       })),
       client,
       { context, limit: slots },
@@ -1148,6 +1160,18 @@ export async function runAvailabilityRecheck(
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
+  }
+  // An open read supersedes a passed closing date only once its event is stored, and the decision recompute of the
+  // verdict ran before that: recompute again.
+  if (action === "MARK_OPEN" && target.source_expires_at !== null && target.source_expires_at.getTime() <= now.getTime()) {
+    const readiness = await runRecommendationDecider(client, {
+      context,
+      canonicalJobIds: [payload.canonical_job_id],
+      jobVersionIds: [payload.job_version_id],
+    });
+    if (readiness.errors > 0) {
+      throw new Error(`The recommendation decider reported ${readiness.errors} error(s) after a superseded closing date.`);
+    }
   }
   return {
     status: "RECORDED",

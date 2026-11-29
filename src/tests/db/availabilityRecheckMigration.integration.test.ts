@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import crypto from "node:crypto";
+import { readFileSync } from "node:fs";
 import pg from "pg";
 
 import { runMigrations } from "../../db/migrate.js";
@@ -94,6 +95,10 @@ describe.skipIf(skipReal)("migration 119: availability re-check state (PostgreSQ
   it("is additive: the rollback statements remove only the two new tables", async () => {
     await db().query("BEGIN");
     try {
+      // Later migrations roll back first: the view of migration 125 reads the event log. Its documented rollback is
+      // to drop it and create the view of migration 114 again.
+      await db().query("DROP VIEW v_job_availability_current");
+      await db().query(readFileSync("migrations/114_job_availability_current_view.sql", "utf8"));
       await db().query("DROP TABLE IF EXISTS job_availability_recheck_events");
       await db().query("DROP TABLE IF EXISTS job_availability_recheck_state");
       await db().query("DROP FUNCTION IF EXISTS job_availability_recheck_events_append_only()");

@@ -286,6 +286,163 @@ describe.skipIf(skipReal)("a re-run never clears a result (PostgreSQL)", { timeo
     expect(rows[1]).toMatchObject({ awaiting_rematch: false, awaiting_rematch_since: null });
   });
 
+  const passClosingDate = (target: StackJob, interval: string) =>
+    s().db.query(`UPDATE job_versions SET source_expires_at = NOW() + $2::interval WHERE canonical_job_id = $1`,
+      [target.canonicalJobId, interval]);
+  const availabilityCheck = async (target: StackJob) =>
+    (await s().db.query<{ readiness: any }>(
+      `SELECT d.readiness_json AS readiness FROM canonical_jobs c JOIN deterministic_decisions d ON d.id = c.latest_deterministic_decision_id
+        WHERE c.id = $1`, [target.canonicalJobId])).rows[0]!.readiness.checks.find((check: any) => check.key === "AVAILABILITY");
+
+  it("a passed closing date needs verification and never changes a stored outcome to Skip", async () => {
+    const target = await waitingJob("closing-date-passed");
+    await passClosingDate(target, "-1 hour");
+    expect((await decide(target)).errors).toBe(0);
+    expect(await stored(target)).toMatchObject({ score: 0.9, eligibility: "ELIGIBLE", outcome: "PRIORITY" });
+    expect(await availabilityCheck(target)).toMatchObject({ status: "NEEDS_VERIFICATION", reason_code: "CLOSING_DATE_PASSED" });
+  });
+
+  it("a date passing after a decision writes a new decision, and a readiness result does not outlive a date ahead", async () => {
+    const target = await waitingJob("closing-date-ahead");
+    await s().db.query(
+      `UPDATE job_versions SET availability_status = 'OPEN', availability_verified_at = NOW(),
+              availability_recheck_at = NOW() + INTERVAL '7 days', source_expires_at = NOW() + INTERVAL '2 days'
+        WHERE canonical_job_id = $1`, [target.canonicalJobId]);
+    // The stored source evidence, when there is one, states its own window; the job version's is used otherwise.
+    expect((await decide(target)).errors).toBe(0);
+    const ahead = await availabilityCheck(target);
+    expect(new Date(ahead.expires_at).getTime()).toBeLessThanOrEqual(Date.now() + 2 * 24 * 3_600_000);
+    await passClosingDate(target, "-1 hour");
+    expect(await decide(target)).toMatchObject({ errors: 0, decisionsInserted: 1 });
+    expect(await availabilityCheck(target)).toMatchObject({ reason_code: "CLOSING_DATE_PASSED" });
+    expect(await stored(target)).toMatchObject({ eligibility: "ELIGIBLE", outcome: "PRIORITY" });
+  });
+
+  // The owner's clearing rule, row by row, for each way a job can wait.
+  type Waiting = "a stale match" | "a restore" | "a lift";
+
+  async function waitingBy(way: Waiting): Promise<StackJob> {
+    if (way === "a stale match") {
+      const target = await waitingJob(`row-stale-${randomUUID().slice(0, 8)}`);
+      await decide(target);
+      return target;
+    }
+    if (way === "a restore") {
+      const target = await job(`row-restore-${randomUUID().slice(0, 8)}`);
+      await drain(target);
+      await storeResult(target, "REVIEW");
+      await RESTORE_PATHS[0]![1](target);
+      await decide(target);
+      return target;
+    }
+    const target = await lifted();
+    await storeResult(target, "REVIEW", "PREQUALIFIED");
+    await decide(target);
+    return target;
+  }
+
+  const sql = (target: StackJob, statement: string) => s().db.query(statement, [target.canonicalJobId]);
+  const CLOSED = `UPDATE job_versions SET availability_status = 'CLOSED' WHERE canonical_job_id = $1`;
+  /** A hand check that read the closure from page wording and asked for it to be checked by hand. */
+  async function closedByPageWording(target: StackJob): Promise<void> {
+    await sql(target, `UPDATE job_versions SET availability_status = 'CLOSED', availability_verified_at = NOW() WHERE canonical_job_id = $1`);
+    await s().db.query(
+      `INSERT INTO job_availability_recheck_events (workspace_id, canonical_job_id, job_version_id, read_kind, outcome, decision,
+         reason_code, consecutive_absent_reads_after, cannot_tell_attempts_after, details, occurred_at)
+       SELECT $1, $2, $3, 'PAGE', 'CLOSED_BY_PAGE', 'MARK_CLOSED', 'SYNTHETIC_PAGE_WORDING', 0, 0, '{"check_by_hand": "true"}'::jsonb,
+              availability_verified_at FROM job_versions WHERE id = $3`,
+      [s().ctx.workspaceId, target.canonicalJobId, target.jobVersionId]);
+  }
+  const gateRejects = async (target: StackJob) => {
+    await place(target, "ONSITE", "London");
+    await runHardGates(s().db, { context: s().ctx, canonicalJobIds: [target.canonicalJobId], reprocess: true });
+  };
+  const remove = (target: StackJob) =>
+    sql(target, `UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED' WHERE id = $1`);
+  const archiveFor = (reason: string) => (target: StackJob) =>
+    archive(target, reason, "AUTHORITATIVE_PUBLICATION_DATE");
+
+  const CLEARING: Array<[string, boolean, (target: StackJob) => Promise<unknown>]> = [
+    ["a confirmed closure", false, (target) => sql(target, CLOSED)],
+    ["a closure read from page wording alone", true, closedByPageWording],
+    ["a passed closing date", true, (target) => sql(target, `UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 hour' WHERE canonical_job_id = $1`)],
+    ["a real hard reject", false, gateRejects],
+    ["the owner's removal", false, remove],
+    ["an archive for its age", true, archiveFor("JOB_OLDER_THAN_THREE_CALENDAR_MONTHS")],
+    ["an archive for a posting that cannot be confirmed", true, archiveFor("POSTING_NOT_CONFIRMABLE")],
+    ["an archive and then a confirmed closure", false, async (target) => {
+      await archive(target, "JOB_OLDER_THAN_THREE_CALENDAR_MONTHS", "AUTHORITATIVE_PUBLICATION_DATE");
+      await sql(target, CLOSED);
+    }],
+    ["an archive and then the owner's removal", false, async (target) => {
+      await archive(target, "JOB_OLDER_THAN_THREE_CALENDAR_MONTHS", "AUTHORITATIVE_PUBLICATION_DATE");
+      await remove(target);
+    }],
+  ];
+
+  it.each((["a stale match", "a restore", "a lift"] as const).flatMap((way) =>
+    CLEARING.map(([event, stays, apply]) => [way, event, stays ? "keeps" : "clears", stays, apply] as const)))(
+    "waiting through %s: %s %s the mark", async (way, _event, _verb, stays, apply) => {
+      const target = await waitingBy(way);
+      expect(await listedAsWaiting(target)).toBe(true);
+      await apply(target);
+      // The decider runs on the new facts, as a pass would; it leaves archived and removed jobs alone.
+      expect((await decide(target)).errors).toBe(0);
+      expect(await listedAsWaiting(target)).toBe(stays);
+    }, 180_000);
+
+  it("a no-match verdict recorded after a restore clears the mark, an earlier one does not", async () => {
+    const target = await waitingBy("a restore");
+    await sql(target, `UPDATE canonical_jobs SET routing_disposition = 'POLICY_NO_MATCH' WHERE id = $1`);
+    expect(await listedAsWaiting(target)).toBe(true);
+    const payload = JSON.stringify({ canonical_job_id: target.canonicalJobId, job_version_id: target.jobVersionId });
+    await s().db.query(
+      `UPDATE pipeline_tasks SET status = 'COMPLETED', completed_at = NOW(), repair_action = NULL
+        WHERE id = (SELECT id FROM pipeline_tasks WHERE task_type = 'ROUTE_LANE' AND payload->>'job_version_id' = ($1::jsonb)->>'job_version_id' LIMIT 1)`,
+      [payload]);
+    expect(await listedAsWaiting(target)).toBe(false);
+  }, 180_000);
+
+  it("a job archived while it did not wait does not start to wait in the archive", async () => {
+    const target = await job(`row-archived-quiet-${randomUUID().slice(0, 8)}`);
+    await drain(target);
+    await archive(target, "JOB_OLDER_THAN_THREE_CALENDAR_MONTHS", "AUTHORITATIVE_PUBLICATION_DATE");
+    await sql(target, `UPDATE canonical_jobs SET latest_match_run_id = NULL, recommendation_requirement_score = 0.9 WHERE id = $1`);
+    expect(await listedAsWaiting(target)).toBe(false);
+  }, 180_000);
+
+  it("past the limit: an archived job is outside the count, a named reason is reported apart, and any other job fails", async () => {
+    const check = () => jobsAwaitingRematchOverLimit(s().db, s().ctx.workspaceId);
+    const target = await waitingBy("a stale match");
+    await sql(target, `UPDATE job_rematch_waits SET waiting_since = NOW() - INTERVAL '8 days' WHERE canonical_job_id = $1`);
+    expect((await check()).sample).toContain(target.canonicalJobId);
+    const named = (await check()).reportedNotCounted?.POSTING_CONTENT_INCOMPLETE ?? 0;
+
+    // An unanswered check is not a named reason (not decided).
+    await sql(target, `UPDATE canonical_jobs SET processing_state = 'NEEDS_VERIFICATION', processing_status = 'NEEDS_VERIFICATION',
+                              rejection_reason = 'NEEDS_VERIFICATION_WORK_AUTHORIZATION, NEEDS_VERIFICATION' WHERE id = $1`);
+    expect((await check()).sample).toContain(target.canonicalJobId);
+
+    await sql(target, `UPDATE canonical_jobs SET description_quality_status = 'INCOMPLETE' WHERE id = $1`);
+    const incomplete = await check();
+    expect(incomplete.sample).not.toContain(target.canonicalJobId);
+    expect(incomplete.reportedNotCounted).toEqual({ POSTING_CONTENT_INCOMPLETE: named + 1 });
+
+    await sql(target, `UPDATE canonical_jobs SET description_quality_status = 'COMPLETE' WHERE id = $1`);
+    await archive(target, "JOB_OLDER_THAN_THREE_CALENDAR_MONTHS", "AUTHORITATIVE_PUBLICATION_DATE");
+    expect(await listedAsWaiting(target)).toBe(true);
+    expect((await check()).sample).not.toContain(target.canonicalJobId);
+  }, 180_000);
+
+  it("the clock of a restored job does not count the time it spent in the archive", async () => {
+    const target = await waitingBy("a stale match");
+    await sql(target, `UPDATE job_rematch_waits SET waiting_since = NOW() - INTERVAL '30 days' WHERE canonical_job_id = $1`);
+    await archive(target, "JOB_OLDER_THAN_THREE_CALENDAR_MONTHS", "AUTHORITATIVE_PUBLICATION_DATE");
+    await restoreArchivedJob(s().db, { workspaceId: s().ctx.workspaceId, canonicalJobId: target.canonicalJobId, actor: "user:test", reason: "synthetic restore", context: s().ctx });
+    expect((await awaiting(target))!.getTime()).toBeGreaterThan(Date.now() - 60_000);
+    expect((await jobsAwaitingRematchOverLimit(s().db, s().ctx.workspaceId)).sample).not.toContain(target.canonicalJobId);
+  }, 180_000);
+
   it("a real hard reject by the gate clears the stored score and ends at Skip", async () => {
     const target = await waitingJob("hard-reject");
     await s().db.query(`UPDATE canonical_jobs SET workplace_type = 'ONSITE', location = 'London', location_summary = 'London' WHERE id = $1`,
@@ -1234,6 +1391,33 @@ describe.skipIf(skipReal)("a re-run never clears a result (PostgreSQL)", { timeo
     expect(run.rows[0]).toMatchObject({ status: "FAILED", error_message: "EMBEDDING_DEPENDENCY_INCOMPLETE" });
     expect(await stored(target)).toMatchObject({ score: before.score, coverage: before.coverage, outcome: "PRIORITY", eligibility: "ELIGIBLE" });
   }, 120_000);
+
+  it.each(["a restore", "a lift"] as const)("waiting through %s: the old Skip given back replaces nothing", async (way) => {
+    const target = await waitingBy(way);
+    await sql(target, `UPDATE canonical_jobs SET recommendation_eligibility = 'INELIGIBLE', recommendation_outcome = 'SKIP' WHERE id = $1`);
+    expect((await decide(target)).errors).toBe(0);
+    expect(await stored(target)).toMatchObject({ eligibility: "INELIGIBLE", outcome: "SKIP" });
+    expect(await listedAsWaiting(target)).toBe(true);
+  }, 180_000);
+
+  it.each(["a restore", "a lift"] as const)(
+    "waiting through %s: a new ineligible verdict clears the mark", async (way) => {
+      const target = await waitingBy(way);
+      // A synthetic pay floor the posting's pay misses: a new fact that lowers the stored result.
+      await saveWorkspacePreferenceRevision(s().db, s().ctx, {
+        preferenceDomain: "stage3",
+        schemaVersion: STAGE3_SCHEMA_VERSION,
+        preferenceValue: { compensation: { target_salary_basis: "GROSS", commercial_min_annual_sgd: 240000, university_research_min_annual_sgd: 240000, disposition_below_floor: "HARD_REJECT" } },
+        activate: true,
+      });
+      await sql(target, `UPDATE canonical_jobs SET company_name = 'Synthetic Zebra University' WHERE id = $1`);
+      await s().db.query(
+        `UPDATE raw_job_observations SET compensation_raw = 'SGD 5,000 - 6,000 per month gross base salary' WHERE job_version_id = $1`,
+        [target.jobVersionId]);
+      expect((await decide(target)).errors).toBe(0);
+      expect(await stored(target)).toMatchObject({ eligibility: "INELIGIBLE", outcome: "SKIP" });
+      expect(await listedAsWaiting(target)).toBe(false);
+    }, 180_000);
 });
 
 // Its own schema: an active pay floor would change what the cases above decide.
