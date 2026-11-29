@@ -16,7 +16,12 @@ import { LANE_ROUTER_RULE_VERSION } from "../pipeline/laneRouter.js";
 import { DETERMINISTIC_EXTRACTOR_VERSION } from "../requirements/deterministicExtractors.js";
 import { routableWorkabilityVerificationSql } from "../pipeline/verificationRouting.js";
 import { OUTCOME_CONFLICT_REPAIR_ACTION, deciderReachableSql, deciderSeedableSql } from "./seedQueryScope.js";
-import { ROUTABLE_VERIFICATION_SQL, supersededProfileMatchSql } from "./stageTaskWorker.js";
+import {
+  ROUTABLE_VERIFICATION_SQL,
+  currentMatchForVersionSql,
+  decisionRequiresMatchSql,
+  supersededProfileMatchSql,
+} from "./stageTaskWorker.js";
 import { findTasksCompletedWithoutResult } from "./completedWithoutResult.js";
 
 type Queryable = Pick<pg.PoolClient, "query">;
@@ -386,6 +391,34 @@ export async function jobsAwaitingRematchOverLimit(
   return result("awaiting_rematch_over_limit", rows.map((row) => row.id));
 }
 
+/**
+ * A decision task still blocked on a job that already has a current decision: nothing will wait for it, yet it counts as
+ * outstanding for its job version. Current means the latest decision is for the latest job version and, where the job
+ * needs a match, was made from its current latest match.
+ */
+export async function blockedDecisionsOnDecidedJobs(db: Queryable, workspaceId: string): Promise<ZeroCheckResult> {
+  const { rows } = await db.query<{ id: string }>(
+    `SELECT task.id::text AS id
+       FROM pipeline_tasks task
+       JOIN job_versions blocked_version
+         ON blocked_version.workspace_id = task.workspace_id AND blocked_version.id::text = task.payload->>'job_version_id'
+       JOIN canonical_jobs c
+         ON c.workspace_id = blocked_version.workspace_id AND c.id = blocked_version.canonical_job_id
+       JOIN deterministic_decisions d
+         ON d.workspace_id = c.workspace_id AND d.id = c.latest_deterministic_decision_id
+        AND d.job_version_id = c.latest_job_version_id
+      WHERE task.workspace_id = $1::uuid AND task.task_type = 'DECIDE_RECOMMENDATION' AND task.status = 'BLOCKED_DEPENDENCY'
+        AND c.archived_at IS NULL AND NOT c.is_test_fixture
+        AND (
+          NOT ${decisionRequiresMatchSql("c")}
+          OR (d.match_run_id = c.latest_match_run_id AND ${currentMatchForVersionSql("c", "c.latest_job_version_id")})
+        )
+      ORDER BY 1`,
+    [workspaceId],
+  );
+  return result("blocked_decision_on_decided_job", rows.map((row) => row.id));
+}
+
 export async function runZeroChecks(
   db: Queryable,
   workspaceId: string,
@@ -399,6 +432,8 @@ export async function runZeroChecks(
     await leadsInListsOrQueue(db, workspaceId),
     await returnedLeadsNotQueued(db, workspaceId),
     await jobsAwaitingRematchOverLimit(db, workspaceId),
+    // Post phase: the drain's own pass reopens the rows a run before it would report.
+    await blockedDecisionsOnDecidedJobs(db, workspaceId),
   ];
   return [
     await rejectedJobsWithRecommendation(db, workspaceId),
