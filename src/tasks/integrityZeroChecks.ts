@@ -31,6 +31,8 @@ export interface ZeroCheckResult {
   readonly total: number;
   readonly sample: readonly string[];
   readonly detail?: Record<string, number>;
+  /** Cases the check leaves out on purpose, by name, so they are still seen. */
+  readonly reportedNotCounted?: Record<string, number>;
   /** Set when the check could not run. Its total of 0 is then not a pass. */
   readonly notEvaluated?: string;
 }
@@ -391,24 +393,40 @@ export async function jobsAwaitingRematchOverLimit(
   return result("awaiting_rematch_over_limit", rows.map((row) => row.id));
 }
 
+/** The one deliberate wait on a decided job: an AI enqueue holds for the owner's score cut-off approval. */
+const AI_CUTOFF_WAIT_SQL = "task.task_type = 'ENQUEUE_EXPLANATION' AND starts_with(COALESCE(task.blocked_on, ''), 'AI_SCORE_CUTOFF:')";
+
 /**
- * A decision task still blocked on a job that already has a current decision: nothing will wait for it, yet it counts as
- * outstanding for its job version. Current means the latest decision is for the latest job version and, where the job
- * needs a match, was made from its current latest match.
+ * A task of any type still blocked on a job that already has a current decision. Current means the latest decision is for
+ * the latest job version and, where the job needs a match, was made from its current latest match. A task belongs to a
+ * job by its job, job version or observation. The AI score cut-off wait is reported by name and count, not counted.
  */
-export async function blockedDecisionsOnDecidedJobs(db: Queryable, workspaceId: string): Promise<ZeroCheckResult> {
-  const { rows } = await db.query<{ id: string }>(
-    `SELECT task.id::text AS id
-       FROM pipeline_tasks task
-       JOIN job_versions blocked_version
-         ON blocked_version.workspace_id = task.workspace_id AND blocked_version.id::text = task.payload->>'job_version_id'
-       JOIN canonical_jobs c
-         ON c.workspace_id = blocked_version.workspace_id AND c.id = blocked_version.canonical_job_id
+export async function blockedTasksOnDecidedJobs(db: Queryable, workspaceId: string): Promise<ZeroCheckResult> {
+  const { rows } = await db.query<{ id: string; task_type: string; waits_on: string; cutoff_wait: boolean }>(
+    `WITH blocked AS (
+       SELECT id, workspace_id, task_type, blocked_on, payload
+         FROM pipeline_tasks WHERE workspace_id = $1::uuid AND status = 'BLOCKED_DEPENDENCY'
+     ), owned AS (
+       SELECT b.id, v.canonical_job_id FROM blocked b
+         JOIN job_versions v ON v.workspace_id = b.workspace_id AND v.id::text = b.payload->>'job_version_id'
+       UNION
+       SELECT b.id, j.id FROM blocked b
+         JOIN canonical_jobs j ON j.workspace_id = b.workspace_id AND j.id::text = b.payload->>'canonical_job_id'
+       UNION
+       SELECT b.id, v.canonical_job_id FROM blocked b
+         JOIN raw_job_observations o ON o.workspace_id = b.workspace_id AND o.id::text = b.payload->>'observation_id'
+         JOIN job_versions v ON v.workspace_id = o.workspace_id AND v.id = o.job_version_id
+     )
+     SELECT DISTINCT task.id::text AS id, task.task_type,
+            split_part(COALESCE(task.blocked_on, 'UNKNOWN'), ':', 1) AS waits_on,
+            (${AI_CUTOFF_WAIT_SQL}) AS cutoff_wait
+       FROM owned
+       JOIN blocked task ON task.id = owned.id
+       JOIN canonical_jobs c ON c.workspace_id = task.workspace_id AND c.id = owned.canonical_job_id
        JOIN deterministic_decisions d
          ON d.workspace_id = c.workspace_id AND d.id = c.latest_deterministic_decision_id
         AND d.job_version_id = c.latest_job_version_id
-      WHERE task.workspace_id = $1::uuid AND task.task_type = 'DECIDE_RECOMMENDATION' AND task.status = 'BLOCKED_DEPENDENCY'
-        AND c.archived_at IS NULL AND NOT c.is_test_fixture
+      WHERE c.archived_at IS NULL AND NOT c.is_test_fixture
         AND (
           NOT ${decisionRequiresMatchSql("c")}
           OR (d.match_run_id = c.latest_match_run_id AND ${currentMatchForVersionSql("c", "c.latest_job_version_id")})
@@ -416,7 +434,16 @@ export async function blockedDecisionsOnDecidedJobs(db: Queryable, workspaceId: 
       ORDER BY 1`,
     [workspaceId],
   );
-  return result("blocked_decision_on_decided_job", rows.map((row) => row.id));
+  const counted = rows.filter((row) => !row.cutoff_wait);
+  const detail: Record<string, number> = {};
+  for (const row of counted) {
+    const key = `${row.task_type}:${row.waits_on}`;
+    detail[key] = (detail[key] ?? 0) + 1;
+  }
+  return {
+    ...result("blocked_task_on_decided_job", counted.map((row) => row.id), detail),
+    reportedNotCounted: { ai_score_cutoff_wait: rows.length - counted.length },
+  };
 }
 
 export async function runZeroChecks(
@@ -433,7 +460,7 @@ export async function runZeroChecks(
     await returnedLeadsNotQueued(db, workspaceId),
     await jobsAwaitingRematchOverLimit(db, workspaceId),
     // Post phase: the drain's own pass reopens the rows a run before it would report.
-    await blockedDecisionsOnDecidedJobs(db, workspaceId),
+    await blockedTasksOnDecidedJobs(db, workspaceId),
   ];
   return [
     await rejectedJobsWithRecommendation(db, workspaceId),
@@ -447,13 +474,21 @@ export async function runZeroChecks(
 
 /** The line scripts/check_integrity.ts prints for one check: OK only for a check that ran and found nothing. */
 export function describeZeroCheck(check: ZeroCheckResult): { status: "OK" | "FAILED" | "NOT_EVALUATED"; line: string } {
+  const left = reportedNotCountedLine(check);
+  const note = left ? ` ${left}` : "";
   if (check.total > 0) {
-    return { status: "FAILED", line: `Found ${check.total} for ${check.name}; first ids: ${check.sample.join(", ")}` };
+    return { status: "FAILED", line: `Found ${check.total} for ${check.name}; first ids: ${check.sample.join(", ")}${note}` };
   }
   if (check.notEvaluated) {
-    return { status: "NOT_EVALUATED", line: `NOT EVALUATED: ${check.name} (${check.notEvaluated}).` };
+    return { status: "NOT_EVALUATED", line: `NOT EVALUATED: ${check.name} (${check.notEvaluated}).${note}` };
   }
-  return { status: "OK", line: `OK: ${check.name} is zero.` };
+  return { status: "OK", line: `OK: ${check.name} is zero.${note}` };
+}
+
+/** What a check left out on purpose and found, or an empty string. */
+export function reportedNotCountedLine(check: Pick<ZeroCheckResult, "name" | "reportedNotCounted">): string {
+  const found = Object.entries(check.reportedNotCounted ?? {}).filter(([, count]) => count > 0);
+  return found.length === 0 ? "" : `Reported, not counted by ${check.name}: ${found.map(([key, count]) => `${key}=${count}`).join(", ")}.`;
 }
 
 export function zeroChecksExitCode(results: readonly Pick<ZeroCheckResult, "total">[]): 0 | 1 {

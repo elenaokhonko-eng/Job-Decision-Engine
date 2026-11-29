@@ -5,7 +5,7 @@ import {
   DEAD_LETTER_CLASSIFICATION_SQL,
   DEAD_LETTER_LINEAGE_JOINS_SQL,
 } from "../src/tasks/deadLetterPolicy.js";
-import { reportedDecisionCounts, runZeroChecks, zeroChecksExitCode, type ReportedDecisionCounts, type ZeroCheckResult } from "../src/tasks/integrityZeroChecks.js";
+import { reportedDecisionCounts, reportedNotCountedLine, runZeroChecks, zeroChecksExitCode, type ReportedDecisionCounts, type ZeroCheckResult } from "../src/tasks/integrityZeroChecks.js";
 import { resolveWorkspaceContext } from "../src/workspace/context.js";
 import { reportAwaitingContentOutputs } from "../src/ingestion/contentCompleteness.js";
 import { reportContentWithoutFetchTask } from "../src/ingestion/fetchTaskCoverage.js";
@@ -503,6 +503,7 @@ async function run(): Promise<void> {
     for (const check of report.zero_checks.filter((entry) => entry.total > 0)) {
       console.error(`ERROR: zero-check ${check.name} found ${check.total} (sample ${check.sample.join(", ")}).`);
     }
+    for (const line of report.zero_checks.map(reportedNotCountedLine).filter(Boolean)) console.warn(line);
     if (zeroChecksExitCode(report.zero_checks) !== 0) process.exitCode = 1;
   } finally {
     client.release();

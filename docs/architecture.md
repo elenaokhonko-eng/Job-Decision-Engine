@@ -368,7 +368,7 @@ A job that is `LANE_ROUTED` while its latest match run is `COMPLETED` for the cu
 
 ### Blocked decisions
 
-A `DECIDE_RECOMMENDATION` task that finds no current match it needs queues one and waits as `BLOCKED_DEPENDENCY`, with `repair_action = MATCH_PROFILE_EVIDENCE`. A completed match wakes it (an AI enqueue waiting on the same match still waits for the decision). The seeding pass covers every other case, rows stored earlier with a sentence as `repair_action` included: it wakes the task once the job has a current match, no longer needs one, or has a newer version. The post-drain zero check `blocked_decision_on_decided_job` reports a decision task still blocked on a live job that has a current decision.
+A `DECIDE_RECOMMENDATION` task that finds no current match it needs queues one and waits as `BLOCKED_DEPENDENCY`, with `repair_action = MATCH_PROFILE_EVIDENCE`. A completed match wakes it (an AI enqueue waiting on the same match still waits for the decision). The seeding pass covers every other case, rows stored earlier with a sentence as `repair_action` included: it wakes the task once the job has a current match, no longer needs one, or has a newer version. The post-drain zero check `blocked_task_on_decided_job` reports a blocked task of any type on a live job that has a current decision. The one exception, the AI score cut-off wait, is reported by name and count and does not fail the check. The pass reopens only decision tasks: another blocked task the check reports (for example one left on a replaced job version while waiting for posting content) waits for its own repair or for an operator.
 
 ### Decision values
 

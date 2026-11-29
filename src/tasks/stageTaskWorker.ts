@@ -2131,7 +2131,7 @@ export async function seedRecoverablePipelineTasks(
 
     // Before the seed: a blocked decision counts as outstanding and holds later work for its job version back.
     if (!enabledTypes || enabledTypes.has("DECIDE_RECOMMENDATION")) {
-      summary.reopenedBlockedDecisions = await reopenBlockedDecisionTasks(client as any, ctx, { includeTestFixtures, seedScope });
+      summary.reopenedBlockedDecisions = await reopenBlockedDecisionTasks(client as any, ctx, { includeTestFixtures, jobVersionIds: seedScope.jobVersionIds });
     }
 
     await selectAndEnqueue(
@@ -3015,23 +3015,16 @@ async function reopenBlockedDecisionTasks(
   ctx: WorkspaceContext,
   options: {
     includeTestFixtures: boolean;
-    seedScope: { jobVersionIds?: readonly string[]; observationIds?: readonly string[] };
+    /** The pass's job-version scope. An observation scope never gets here: the canonical seeds cannot be scoped by one. */
+    jobVersionIds?: readonly string[];
   },
 ): Promise<number> {
   const waiting = `blocked.workspace_id = $1
        AND blocked.task_type = 'DECIDE_RECOMMENDATION'
        AND blocked.status = 'BLOCKED_DEPENDENCY'
        AND blocked.blocked_on = 'MATCH_PROFILE_EVIDENCE:' || (blocked.payload->>'job_version_id')
-       AND ($2::text[] IS NULL OR blocked.payload->>'job_version_id' = ANY($2::text[]))
-       AND ($3::text[] IS NULL OR EXISTS (
-         SELECT 1 FROM raw_job_observations scoped
-          WHERE scoped.workspace_id = blocked.workspace_id AND scoped.id::text = ANY($3::text[])
-            AND scoped.job_version_id::text = blocked.payload->>'job_version_id'))`;
-  const params = [
-    ctx.workspaceId,
-    options.seedScope.jobVersionIds ? [...options.seedScope.jobVersionIds] : null,
-    options.seedScope.observationIds ? [...options.seedScope.observationIds] : null,
-  ];
+       AND ($2::text[] IS NULL OR blocked.payload->>'job_version_id' = ANY($2::text[]))`;
+  const params = [ctx.workspaceId, options.jobVersionIds ? [...options.jobVersionIds] : null];
   await client.query(
     `UPDATE pipeline_tasks blocked
         SET repair_action = 'MATCH_PROFILE_EVIDENCE', updated_at = NOW()
