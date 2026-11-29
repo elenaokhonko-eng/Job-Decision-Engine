@@ -22,6 +22,7 @@ import {
   restoreAvailabilityArchivedJob,
   restoreHardRejectedArchiveForOwnerSavedObservation,
 } from "../../services/jobArchive.js";
+import { enqueueAvailabilityRecheck } from "../../tasks/availabilityRecheck.js";
 import { jobsAwaitingRematchOverLimit, staleStageResults } from "../../tasks/integrityZeroChecks.js";
 import { pipelineTaskStageVersion } from "../../tasks/pipelineTaskCurrentness.js";
 import { enqueuePipelineTask } from "../../tasks/pipelineTasks.js";
@@ -832,6 +833,167 @@ describe.skipIf(skipReal)("a re-run never clears a result (PostgreSQL)", { timeo
     expect(await matchedSince(target, gate.created_at)).toBeGreaterThanOrEqual(1);
     expect(await listedAsWaiting(target)).toBe(false);
     await noFailures(target);
+  }, 180_000);
+
+  // The re-queueing gap (#310): a task that will not move the job on must not hold back the lift's own step. A first lift
+  // is re-matched by the ordinary seeds either way, so each of these is a SECOND lift of the same job.
+  async function liftedOnce(): Promise<StackJob> {
+    const target = await job(`lift-again-${randomUUID().slice(0, 8)}`);
+    await drain(target);
+    await place(target, "ONSITE", "London");
+    await runHardGates(s().db, { context: s().ctx, canonicalJobIds: [target.canonicalJobId], reprocess: true });
+    await place(target, "REMOTE", "Singapore");
+    expect(await regateJobIds(s().db, s().ctx, [target.canonicalJobId])).toMatchObject({ ok: true, nextStepsQueued: 1 });
+    await pass(target, STAGES);
+    expect(await liftedAwaiting(target)).toBe(false);
+    return target;
+  }
+
+  async function rejectAgain(target: StackJob): Promise<void> {
+    await place(target, "ONSITE", "London");
+    expect(await runHardGates(s().db, { context: s().ctx, canonicalJobIds: [target.canonicalJobId], reprocess: true }))
+      .toMatchObject({ errors: 0, hardRejected: 1 });
+    await place(target, "REMOTE", "Singapore");
+  }
+
+  const taskStates = async (target: StackJob, taskType: string) =>
+    (await tasks(target)).filter((task) => task.task_type === taskType).map((task) => task.status);
+
+  const HOLDERS: Array<[string, string, (target: StackJob) => Promise<void>]> = [
+    ["an availability read that is not due yet", "RECHECK_AVAILABILITY", async (target) => {
+      expect(await enqueueAvailabilityRecheck(s().db, s().ctx, {
+        canonicalJobId: target.canonicalJobId, jobVersionId: target.jobVersionId, cycleStartedAt: new Date(),
+        availableAt: new Date(Date.now() + 7 * 24 * 3_600_000),
+      })).toBe(true);
+    }],
+    ["an AI step the real handler left blocked", "ENQUEUE_EXPLANATION", async (target) => {
+      // Not above the cut-off: the handler blocks the step and waits for the owner.
+      await storeResult(target, "PRIORITY");
+      await s().db.query(`UPDATE canonical_jobs SET recommendation_requirement_score = 0 WHERE id = $1`, [target.canonicalJobId]);
+      const payload = { canonical_job_id: target.canonicalJobId, job_version_id: target.jobVersionId };
+      const taskKey = `ENQUEUE_EXPLANATION:${target.jobVersionId}:blocked:${randomUUID()}`;
+      const intent = createTaskIntentV2({
+        workspaceId: s().ctx.workspaceId, taskType: "ENQUEUE_EXPLANATION", stageVersion: pipelineTaskStageVersion("ENQUEUE_EXPLANATION")!,
+        producer: "rerunKeepsResultsTest", requestId: taskKey, mode: "ENSURE_CURRENT", payload,
+      });
+      await enqueuePipelineTask({ taskType: "ENQUEUE_EXPLANATION", taskKey, payload, maxAttempts: 8, intent }, s().db, { context: s().ctx });
+      await unseededPass(target, ["ENQUEUE_EXPLANATION"]);
+      expect(await taskStates(target, "ENQUEUE_EXPLANATION")).toContain("BLOCKED_DEPENDENCY");
+    }],
+  ];
+
+  it.each(HOLDERS)("on a second lift, %s does not hold the next step back", async (_label, holderType, leave) => {
+    const target = await liftedOnce();
+    await leave(target);
+    await rejectAgain(target);
+    expect((await taskStates(target, holderType)).filter((status) => status !== "COMPLETED")).not.toEqual([]);
+
+    expect(await regateJobIds(s().db, s().ctx, [target.canonicalJobId])).toMatchObject({ ok: true, nextStepsQueued: 1 });
+    const gate = await latestGate(target);
+    await pass(target, STAGES);
+    expect(await matchedSince(target, gate.created_at)).toBeGreaterThanOrEqual(1);
+    expect(await liftedAwaiting(target)).toBe(false);
+    expect(await listedAsWaiting(target)).toBe(false);
+  }, 180_000);
+
+  it("on a second lift, a task that will itself move the job on keeps a second copy of the step from being queued", async () => {
+    const target = await liftedOnce();
+    await rejectAgain(target);
+    await enqueueRerun(target, "APPLY_HARD_GATES", { force_policy_recalculation: true });
+    expect(await regateJobIds(s().db, s().ctx, [target.canonicalJobId])).toMatchObject({ ok: true, nextStepsQueued: 0 });
+    expect((await taskStates(target, "PUBLISH_EMBEDDING")).filter((status) => status !== "COMPLETED")).toEqual([]);
+  }, 180_000);
+
+  it.each(RESTORE_PATHS.slice(0, 3))("one seeded pass re-matches a job restored by %s", async (_label, restore) => {
+    const target = await job(`restore-one-pass-${randomUUID().slice(0, 8)}`);
+    await drain(target);
+    await restore(target);
+    expect(await listedAsWaiting(target)).toBe(true);
+    await pass(target, STAGES);
+    expect(await matchesSinceRestore(target)).toBeGreaterThanOrEqual(1);
+    expect(await listedAsWaiting(target)).toBe(false);
+    await noFailures(target);
+  }, 180_000);
+
+  /** A job the gate lifted out of rejection, holding the Skip and the score it had. */
+  async function lifted(): Promise<StackJob> {
+    const target = await rejectedHoldingAResult();
+    await place(target, "REMOTE", "Singapore");
+    await runHardGates(s().db, { context: s().ctx, canonicalJobIds: [target.canonicalJobId], reprocess: true });
+    expect(await liftedAwaiting(target)).toBe(true);
+    expect(await listedAsWaiting(target)).toBe(true);
+    return target;
+  }
+
+  it("no matching lane ends the wait of a lifted job, for the decider and for the list", async () => {
+    const target = await lifted();
+    await s().db.query(
+      `UPDATE canonical_jobs SET processing_state = 'UNMATCHED', processing_status = 'UNMATCHED', routing_disposition = 'POLICY_NO_MATCH' WHERE id = $1`,
+      [target.canonicalJobId]);
+    expect(await liftedAwaiting(target)).toBe(false);
+    expect(await listedAsWaiting(target)).toBe(false);
+  }, 180_000);
+
+  it("a job rejected again after a lift is neither held nor listed as waiting", async () => {
+    const target = await lifted();
+    await place(target, "ONSITE", "London");
+    expect(await runHardGates(s().db, { context: s().ctx, canonicalJobIds: [target.canonicalJobId], reprocess: true }))
+      .toMatchObject({ errors: 0, hardRejected: 1 });
+    await storeResult(target, "SKIP", "HARD_REJECTED");
+    await s().db.query(`UPDATE canonical_jobs SET recommendation_eligibility = 'INELIGIBLE' WHERE id = $1`, [target.canonicalJobId]);
+    expect(await liftedAwaiting(target)).toBe(false);
+    expect(await listedAsWaiting(target)).toBe(false);
+  }, 180_000);
+
+  it("the AI queue leaves out a lifted job even with a current match and an eligible result", async () => {
+    const target = await job(`lift-no-ai-${randomUUID().slice(0, 8)}`);
+    // The fixture writes no gate record; a real gate pass gives the hand-written rows below one to copy.
+    await runHardGates(s().db, { context: s().ctx, canonicalJobIds: [target.canonicalJobId], reprocess: true });
+    await drain(target);
+    await storeResult(target, "PRIORITY");
+    const offer = async () => {
+      await s().db.query(`DELETE FROM evaluation_queue WHERE canonical_job_id = $1`, [target.canonicalJobId]);
+      await runExplanationQueueEnqueuer(s().db, { context: s().ctx, jobVersionIds: [target.jobVersionId] });
+      return queued(target);
+    };
+    // Positive control: as it stands, with its match current, the job is queued.
+    expect(await offer()).toBe(1);
+
+    // Written by hand: a rejection and a lift after the match, with the match and the decision left as they were.
+    for (const [decision, secondsAhead] of [["HARD_REJECT", 1], ["PASS", 2]] as const) {
+      await s().db.query(
+        `INSERT INTO gate_decisions
+         SELECT (jsonb_populate_record(gate, jsonb_build_object(
+                   'id', gen_random_uuid(), 'decision', $2::text, 'created_at', NOW() + make_interval(secs => $3)))).*
+           FROM gate_decisions gate WHERE gate.canonical_job_id = $1 ORDER BY gate.created_at DESC, gate.id DESC LIMIT 1`,
+        [target.canonicalJobId, decision, secondsAhead]);
+    }
+    expect(await liftedAwaiting(target)).toBe(true);
+    expect(await offer()).toBe(0);
+  }, 180_000);
+
+  const latestGateId = async (target: StackJob) => (await s().db.query<{ id: string }>(
+    `SELECT id::text AS id FROM gate_decisions WHERE canonical_job_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [target.canonicalJobId])).rows[0]!.id;
+
+  it("a lifted job on an unanswered check gets its decision from the lift's own step", async () => {
+    const target = await liftedOnce();
+    await rejectAgain(target);
+    await place(target, "UNKNOWN", "Singapore");
+    await runHardGates(s().db, { context: s().ctx, canonicalJobIds: [target.canonicalJobId], reprocess: true });
+    await s().db.query(
+      `UPDATE canonical_jobs SET rejection_reason = 'NEEDS_VERIFICATION_WORK_AUTHORIZATION, NEEDS_VERIFICATION',
+              recommendation_eligibility = 'INELIGIBLE', recommendation_outcome = 'SKIP' WHERE id = $1`,
+      [target.canonicalJobId]);
+    await pass(target, STAGES);
+    const { rows } = await s().db.query<{ n: number }>(
+      `SELECT COUNT(*)::int AS n FROM pipeline_tasks
+        WHERE payload->>'job_version_id' = $1 AND task_type = 'DECIDE_RECOMMENDATION'
+          AND payload->>'repair_generation' = $2 AND status = 'COMPLETED'`,
+      [target.jobVersionId, `GATE_LIFT:${(await latestGateId(target))}`]);
+    expect(rows[0]!.n).toBeGreaterThanOrEqual(1);
+    expect((await latestDecision(target))!.json.trace.notes).toContain("lifted_from_rejection");
+    expect(await listedAsWaiting(target)).toBe(true);
   }, 180_000);
 
   it.each(RESTORE_PATHS)("the re-match after a restore gives a fresh result: %s", async (_label, restore) => {
