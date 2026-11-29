@@ -16,6 +16,8 @@ export interface ReviewJobRow {
   workplace_type: string | null;
   processing_state: string | null;
   gate_decision: string | null;
+  /** The codes of the latest gate decision (of the current version, where it has one). */
+  gate_codes: unknown;
   archived: boolean;
   test_fixture: boolean;
   content_complete: boolean;
@@ -41,6 +43,10 @@ export async function selectReviewJobs(
             job.canonical_url, job.workplace_type,
             COALESCE(job.processing_state, job.processing_status) AS processing_state,
             job.gate_decision,
+            (SELECT gate.rejection_codes FROM gate_decisions gate
+              WHERE gate.workspace_id = job.workspace_id AND gate.canonical_job_id = job.id
+              ORDER BY (gate.job_version_id = job.latest_job_version_id) DESC NULLS LAST, gate.created_at DESC, gate.id DESC
+              LIMIT 1) AS gate_codes,
             job.archived_at IS NOT NULL AS archived,
             job.is_test_fixture IS TRUE AS test_fixture,
             content.content_complete IS TRUE AS content_complete,

@@ -1,6 +1,6 @@
 /**
  * Builds the review lists from the stored posting records. Reads only: no decision, state or table changes, and nothing
- * is rejected. A job is a candidate when it is live, passed the gates, has the full posting text (v_job_content_state,
+ * is rejected. A job is a candidate when it is live, passed the gates or only needs a fact verified (then labelled), has the full posting text (v_job_content_state,
  * the rule under which no job is decided) and a link, is not a lead
  * (the catalog's lead definition, also before migration 123 is applied), is not known closed and was not rated before.
  * A posting rated, removed or known closed under any of its records stays out; one saved under any record is saved.
@@ -26,6 +26,7 @@ import {
   type PostingRecordEntry,
   type ReviewLists,
 } from "../domain/reviewLists.js";
+import { unconfirmedLabels } from "../domain/openFacts.js";
 import { postingCanBeShown } from "../domain/postingText.js";
 import { safePostingLink } from "../domain/reviewSheet.js";
 
@@ -149,7 +150,8 @@ function exclusionOf(job: ReviewJobRow, leads: ReadonlySet<string>): ReviewExclu
   if (leads.has(job.id)) return "LEAD";
   if (availabilityOf(job) === "CLOSED") return "KNOWN_CLOSED";
   if (!job.content_complete || !job.description?.trim()) return "NO_FULL_TEXT";
-  if (job.gate_decision !== "PASS") return "NOT_GATE_PASSED";
+  // An unknown fact never excludes. A hard rejection does, and so does a job the gates have not decided.
+  if (job.gate_decision !== "PASS" && job.gate_decision !== "NEEDS_VERIFICATION") return "NOT_GATE_PASSED";
   return null;
 }
 
@@ -244,6 +246,7 @@ export async function buildReviewListsFromStore(db: DecisionQueryable, input: Re
         topK: topK.get(job.id) ?? null,
         description,
         sourceLinks: urls,
+        unconfirmed: job.gate_decision === "NEEDS_VERIFICATION" ? unconfirmedLabels(job.gate_codes) : [],
         workMode: knownWorkMode(job.workplace_type),
         classification: classifyJob(design, input.companyTags, {
           title,

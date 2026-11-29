@@ -16,6 +16,8 @@ import {
   sheetCompany,
   sheetLocation,
   MAX_REMOVED_SHARE,
+  OTHER_UNCONFIRMED,
+  unconfirmedLabels,
   postingCanBeShown,
   sheetPosting,
   EMPTY_DRAFT,
@@ -46,7 +48,7 @@ const classification = (overrides: Partial<JobClassification> = {}): JobClassifi
 const job = (id: string, overrides: Partial<PoolJob> = {}, kind: Partial<JobClassification> = {}): PoolJob => ({
   id, title: `invented role ${id}`, company: "Example Co", location: "Harbour", link: `https://jobs.example.test/${id}`,
   linkedInOnly: false, availability: "OPEN", topK: 50, saved: false, classification: classification(kind),
-  description: `Look after the quindles of ${id}.`, sourceLinks: [], workMode: null, ...overrides,
+  description: `Look after the quindles of ${id}.`, sourceLinks: [], unconfirmed: [], workMode: null, ...overrides,
 });
 
 const many = (prefix: string, count: number, roleType: string, saved: (index: number) => boolean = () => false) =>
@@ -403,6 +405,34 @@ describe("sheet and key", () => {
   it("fails on a key file without ids", () => {
     expect(() => idsFromKeyText("{}", "bad_key.json")).toThrow(/no items list/);
     expect(() => idsFromKeyText('{"items":[{}]}', "bad_key.json")).toThrow(/without an id/);
+  });
+});
+
+describe("facts that are not confirmed", () => {
+  it.each([
+    [["GATE_UNKNOWN_WORK_MODE", "NEEDS_VERIFICATION"], ["work mode not confirmed"]],
+    [["NEEDS_VERIFICATION", "NEEDS_VERIFICATION_HIRING_TERRITORY"], ["hiring territory not confirmed"]],
+    [["NEEDS_VERIFICATION_LOCATION_DETAIL"], ["location detail not confirmed"]],
+    [["NEEDS_VERIFICATION", "NEEDS_VERIFICATION_OFFICE_DAYS"], ["office days not confirmed"]],
+    [["NEEDS_VERIFICATION", "NEEDS_VERIFICATION_TRAVEL"], ["travel not confirmed"]],
+    [["NEEDS_VERIFICATION", "NEEDS_VERIFICATION_WORK_AUTHORIZATION"], ["work authorisation not confirmed"]],
+    [["NEEDS_VERIFICATION_TRAVEL", "GATE_UNKNOWN_WORK_MODE"], ["travel not confirmed", "work mode not confirmed"].sort()],
+    [["NEEDS_VERIFICATION", "GATE_SOMETHING_NEW"], [OTHER_UNCONFIRMED]],
+    [["NEEDS_VERIFICATION_TRAVEL", "GATE_SOMETHING_NEW", "toString"], ["travel not confirmed", OTHER_UNCONFIRMED]],
+    [["NEEDS_VERIFICATION"], [OTHER_UNCONFIRMED]],
+    [null, [OTHER_UNCONFIRMED]],
+  ])("words the codes %j as %j", (codes, labels) => {
+    expect(unconfirmedLabels(codes)).toEqual(labels);
+  });
+
+  it("names them on the sheet, the same way whatever the job's list, saved mark or score", () => {
+    const block = (overrides: Partial<PoolJob>) =>
+      renderReviewSheet(buildReviewLists(design, [job("h", overrides)]), "s").split("## Job 1")[1]!;
+    const labelled = block({ unconfirmed: ["work mode not confirmed", "travel not confirmed"] });
+    expect(labelled).toContain("\n    Work mode: not stated\n    Not confirmed: work mode not confirmed; travel not confirmed\n");
+    expect(block({ unconfirmed: ["work mode not confirmed", "travel not confirmed"], saved: true, topK: 1, linkedInOnly: true }))
+      .toBe(labelled);
+    expect(block({})).not.toContain("Not confirmed");
   });
 });
 

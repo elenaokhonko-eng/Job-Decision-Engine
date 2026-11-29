@@ -133,6 +133,33 @@ async function closedByCheck(name: string, checkByHand: boolean): Promise<void> 
   );
 }
 
+/** The unknown-fact kinds, as the gates store them. */
+const OPEN_FACTS: ReadonlyArray<readonly [string, string, readonly string[], string]> = [
+  ["openWorkMode", "Example Open Mode Co", ["GATE_UNKNOWN_WORK_MODE", "NEEDS_VERIFICATION"], "work mode not confirmed"],
+  ["openTerritory", "Example Open Territory Co", ["NEEDS_VERIFICATION", "NEEDS_VERIFICATION_HIRING_TERRITORY"], "hiring territory not confirmed"],
+  ["openLocation", "Example Open Location Co", ["NEEDS_VERIFICATION_LOCATION_DETAIL", "NEEDS_VERIFICATION"], "location detail not confirmed"],
+  ["openOffice", "Example Open Office Co", ["NEEDS_VERIFICATION", "NEEDS_VERIFICATION_OFFICE_DAYS"], "office days not confirmed"],
+  ["openTravel", "Example Open Travel Co", ["NEEDS_VERIFICATION", "NEEDS_VERIFICATION_TRAVEL"], "travel not confirmed"],
+  ["openAuthorisation", "Example Open Permit Co", ["NEEDS_VERIFICATION", "NEEDS_VERIFICATION_WORK_AUTHORIZATION"], "work authorisation not confirmed"],
+  ["openOther", "Example Open Other Co", ["NEEDS_VERIFICATION", "GATE_SOMETHING_NEW"], "another condition not confirmed"],
+];
+
+/** A job the gates left needing verification: the state on the job and a later gate decision with these codes. */
+async function needsVerification(name: string, codes: readonly string[]): Promise<void> {
+  await pool.query(
+    `UPDATE canonical_jobs SET gate_decision = 'NEEDS_VERIFICATION', processing_state = 'NEEDS_VERIFICATION',
+        processing_status = 'NEEDS_VERIFICATION', rejection_reason = NULL WHERE id = $1`,
+    [ids[name]],
+  );
+  await pool.query(
+    `INSERT INTO gate_decisions (workspace_id, canonical_job_id, job_version_id, decision, rejection_codes, evidence_quotes,
+       workability_facts, created_at)
+     SELECT workspace_id, id, latest_job_version_id, 'NEEDS_VERIFICATION', $2::jsonb, '[]'::jsonb, '{}'::jsonb, NOW() + INTERVAL '1 second'
+       FROM canonical_jobs WHERE id = $1`,
+    [ids[name], JSON.stringify(codes)],
+  );
+}
+
 /** Replaces the job's only sighting and link (the fixture's employer-board one). */
 async function onlySeenOn(name: string, source: string, url: string): Promise<void> {
   await pool.query(
@@ -182,7 +209,7 @@ describe.skipIf(skipReal)("review lists on the read models", () => {
       [ids.closed],
     );
     await seed("gated", { company: "Example Gated Co", title: "zorblat software engineer" });
-    await pool.query("UPDATE canonical_jobs SET gate_decision = 'NEEDS_VERIFICATION' WHERE id = $1", [ids.gated]);
+    await pool.query("UPDATE canonical_jobs SET gate_decision = 'HARD_REJECT' WHERE id = $1", [ids.gated]);
     await seed("incomplete", { company: "Example Short Co", title: "zorblat software engineer" });
     await pool.query("UPDATE canonical_jobs SET description_quality_status = 'INCOMPLETE' WHERE id = $1", [ids.incomplete]);
     await seed("fixture", { company: "Example Fixture Co", title: "zorblat software engineer" });
@@ -251,6 +278,10 @@ describe.skipIf(skipReal)("review lists on the read models", () => {
       company: "Example Link Only Co", title: "tovrik data scientist",
       description: `Apply: https://quindle.example.test/${"a/".repeat(200)}`,
     });
+    for (const [name, company, codes] of OPEN_FACTS) {
+      await seed(name, { company, title: "wibbet software engineer" });
+      await needsVerification(name, codes);
+    }
   }, 240_000);
 
   afterAll(async () => {
@@ -266,7 +297,7 @@ describe.skipIf(skipReal)("review lists on the read models", () => {
     const software = result.lists.byType.find((list) => list.type.key === "ALPHA")!;
     ids.byHandPosting = software.jobs.find((job) => job.id === ids.byHand || job.id === ids.byHandTwin)!.id;
     expect(software.jobs.map((job) => job.id).sort())
-      .toEqual(["best", "second", "noScore", "saved", "linkedIn", "oldSavedTwin", "checked", "byHandPosting", "byHandAlone", "reopened"].map((name) => ids[name]).sort());
+      .toEqual(["best", "second", "noScore", "saved", "linkedIn", "oldSavedTwin", "checked", "byHandPosting", "byHandAlone", "reopened"].concat(OPEN_FACTS.map(([name]) => name)).map((name) => ids[name]).sort());
     // Preferred sector first, then top-K from the stored similarity, then no score.
     expect(software.jobs.slice(0, 2).map((job) => job.id)).toEqual([ids.best, ids.second]);
     expect(software.jobs.at(-1)!.id).toBe(ids.noScore);
@@ -300,6 +331,23 @@ describe.skipIf(skipReal)("review lists on the read models", () => {
     expect(result.textNotShown).toEqual({ byRoleType: { BETA: 1 }, saved: 0, unsaved: 1 });
     expect(result.postings.map((job) => job.id)).not.toContain(ids.mostlyLink);
     expect(result.postings.find((job) => job.id === ids.best)!.sourceLinks.length).toBeGreaterThan(0);
+  });
+
+  it.each(OPEN_FACTS.map(([name, , , label]) => [name, label]))(
+    "lists a job that needs verification (%s) and labels it %s",
+    async (name, label) => {
+      const result = await run();
+      const posting = result.postings.find((job) => job.id === ids[name]);
+      expect(posting).toMatchObject({ unconfirmed: [label] });
+      expect(result.lists.byType.find((list) => list.type.key === "ALPHA")!.jobs.map((job) => job.id)).toContain(ids[name]);
+    },
+  );
+
+  it("labels no job that passed the gates, and keeps hard rejections out", async () => {
+    const result = await run();
+    expect(result.postings.find((job) => job.id === ids.best)).toMatchObject({ unconfirmed: [] });
+    expect(result.postings.map((job) => job.id)).not.toContain(ids.gated);
+    expect(result.excluded.NOT_GATE_PASSED).toBe(1);
   });
 
   it("names the closed records, for the draft to report", async () => {

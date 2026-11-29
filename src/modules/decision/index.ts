@@ -1,4 +1,5 @@
 /** Public file of the decision module: the only file other code may import. */
+export { OTHER_UNCONFIRMED, unconfirmedLabels } from "./domain/openFacts.js";
 export { classifyJob, classifySector, roleKindOfTitle, statedTravelPercent, type CompanyIndustryTags, type JobClassification } from "./domain/jobClassifier.js";
 export {
   FUNCTION_TAGS,
