@@ -5,11 +5,13 @@ import pytest
 from streamlit_formatters import (
     as_number,
     awaiting_rematch_label,
+    count_with_waiting,
     format_career_track,
     format_percent,
     format_score,
     format_signal,
     safe_http_url,
+    with_waiting_mark,
 )
 
 
@@ -130,4 +132,14 @@ def test_awaiting_rematch_label_marks_only_a_waiting_job():
     )
     assert awaiting_rematch_label(True, datetime(2026, 1, 5, 12, tzinfo=UTC)) == (
         "Awaiting re-match since 2026-01-05 (stored score and outcome)"
+    )
+
+
+def test_a_count_says_how_many_of_its_jobs_wait_for_a_re_match():
+    assert count_with_waiting(4, 0) == 4
+    assert count_with_waiting("Unavailable", 0) == "Unavailable"
+    assert count_with_waiting(4, 1) == "4 (1 awaiting re-match)"
+    assert with_waiting_mark("Synthetic role", "") == "Synthetic role"
+    assert with_waiting_mark("Synthetic role", "Awaiting re-match") == (
+        "Synthetic role - Awaiting re-match"
     )

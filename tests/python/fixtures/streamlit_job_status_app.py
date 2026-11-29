@@ -56,4 +56,5 @@ streamlit_job_status.render_support_issues(
     st.session_state.get("issues", ISSUES),
     fake_api_request,
     api_configured=st.session_state.get("api_configured", True),
+    waiting_mark=lambda issue: st.session_state.get("waiting_mark", ""),
 )

@@ -19,7 +19,13 @@ from streamlit_application_workflow import (
 from streamlit_archive import render_archive_hold_form, render_archive_jobs
 from streamlit_database import read_only_database_ssl_options
 from streamlit_formatters import as_number, format_percent, format_score, format_signal
-from streamlit_formatters import awaiting_rematch_label, format_career_track, safe_http_url
+from streamlit_formatters import (
+    awaiting_rematch_label,
+    count_with_waiting,
+    format_career_track,
+    safe_http_url,
+    with_waiting_mark,
+)
 from streamlit_job_review import (
     LEAD_LABEL,
     lead_job_ids,
@@ -301,6 +307,30 @@ AWAITING_REMATCH_QUERY = """
     SELECT canonical_job_id::text AS canonical_job_id, waiting_since
     FROM v_job_awaiting_rematch
     WHERE workspace_id = %s
+"""
+
+# How many of the jobs a view counts wait for a re-match. Counts of lists loaded in memory are made in memory.
+WAITING_COUNTS_QUERY = """
+    WITH waiting AS (
+      SELECT canonical_job_id::text AS canonical_job_id
+      FROM v_job_awaiting_rematch
+      WHERE workspace_id = %s
+    )
+    SELECT bucket.status_bucket AS list_key, COUNT(DISTINCT waiting.canonical_job_id)::int AS waiting_count
+    FROM v_job_status_buckets_scoped bucket
+    JOIN waiting ON waiting.canonical_job_id = bucket.canonical_job_id::text
+    WHERE bucket.workspace_id = %s
+    GROUP BY bucket.status_bucket
+    UNION ALL
+    SELECT 'APPLY_NOW_LIST', COUNT(DISTINCT waiting.canonical_job_id)::int
+    FROM v_apply_now_jobs_stage3_scoped listed
+    JOIN waiting ON waiting.canonical_job_id = listed.canonical_job_id::text
+    WHERE listed.workspace_id = %s
+    UNION ALL
+    SELECT 'ARCHIVE', COUNT(DISTINCT waiting.canonical_job_id)::int
+    FROM v_archived_jobs_scoped listed
+    JOIN waiting ON waiting.canonical_job_id = listed.canonical_job_id::text
+    WHERE listed.workspace_id = %s
 """
 
 REJECTED_READ_MODEL_QUERY = """
@@ -602,7 +632,12 @@ TRACK_JOBS_QUERY = """
 """
 
 TRACK_AWAITING_AVAILABILITY_COUNT_QUERY = """
-    SELECT COUNT(*)::int AS awaiting_count
+    SELECT COUNT(*)::int AS awaiting_count,
+      COUNT(*) FILTER (WHERE EXISTS (
+        SELECT 1 FROM v_job_awaiting_rematch waiting
+        WHERE waiting.workspace_id = jobs.workspace_id
+          AND waiting.canonical_job_id::text = jobs.canonical_job_id::text
+      ))::int AS rematch_waiting_count
     FROM v_track_jobs_scoped AS jobs
     LEFT JOIN v_job_availability_current AS availability
       ON availability.workspace_id = jobs.workspace_id
@@ -675,7 +710,12 @@ REVIEW_JOBS_QUERY = """
 """
 
 REVIEW_AWAITING_AVAILABILITY_COUNT_QUERY = """
-    SELECT COUNT(*)::int AS awaiting_count
+    SELECT COUNT(*)::int AS awaiting_count,
+      COUNT(*) FILTER (WHERE EXISTS (
+        SELECT 1 FROM v_job_awaiting_rematch waiting
+        WHERE waiting.workspace_id = jobs.workspace_id
+          AND waiting.canonical_job_id::text = jobs.canonical_job_id::text
+      ))::int AS rematch_waiting_count
     FROM v_canonical_shortlist_scoped AS jobs
     LEFT JOIN v_job_availability_current AS availability
       ON availability.workspace_id = jobs.workspace_id
@@ -901,6 +941,13 @@ def fetch_review_jobs():
     return _validate_workspace_rows(rows, workspace_id, validate_review_row)
 
 
+def _hidden_count(rows):
+    """(hidden jobs, how many of them wait for a re-match)."""
+    if not rows:
+        return 0, 0
+    return int(rows[0]["awaiting_count"]), int(rows[0].get("rematch_waiting_count") or 0)
+
+
 def fetch_review_awaiting_availability_count():
     connection = _open_read_only_connection()
     try:
@@ -908,7 +955,7 @@ def fetch_review_awaiting_availability_count():
     finally:
         connection.close()
     rows = _read_model_query(REVIEW_AWAITING_AVAILABILITY_COUNT_QUERY, (workspace_id,))
-    return int(rows[0]["awaiting_count"]) if rows else 0
+    return _hidden_count(rows)
 
 
 def fetch_track_jobs():
@@ -928,7 +975,7 @@ def fetch_track_awaiting_availability_count():
     finally:
         connection.close()
     rows = _read_model_query(TRACK_AWAITING_AVAILABILITY_COUNT_QUERY, (workspace_id,))
-    return int(rows[0]["awaiting_count"]) if rows else 0
+    return _hidden_count(rows)
 
 
 def fetch_applications_from_read_model(limit=250):
@@ -1042,6 +1089,22 @@ def fetch_awaiting_rematch():
         connection.close()
     rows = _read_model_query(AWAITING_REMATCH_QUERY, (workspace_id,))
     return {str(row["canonical_job_id"]): row["waiting_since"] for row in rows}
+
+
+def fetch_waiting_counts():
+    """Waiting jobs per status bucket, plus the Apply Now and Archive lists, as {list_key: count}."""
+    connection = _open_read_only_connection()
+    try:
+        workspace_id = _read_model_workspace_id(connection)
+    finally:
+        connection.close()
+    rows = _read_model_query(WAITING_COUNTS_QUERY, (workspace_id,) * 4)
+    return {str(row["list_key"]): int(row["waiting_count"]) for row in rows}
+
+
+def waiting_among(rows):
+    """How many distinct jobs of a loaded list wait for a re-match."""
+    return len({str(row.get("canonical_job_id")) for row in rows or ()} & set(awaiting_rematch))
 
 
 def awaiting_mark(job):
@@ -1869,6 +1932,11 @@ try:
 except Exception as exc:
     awaiting_rematch = {}
     st.error(f"The awaiting re-match mark is unavailable, so a stored result may be shown unmarked: {exc}")
+try:
+    waiting_counts = fetch_waiting_counts()
+except Exception as exc:
+    waiting_counts = {}
+    st.error(f"The awaiting re-match counts are unavailable, so a count may include waiting jobs unmarked: {exc}")
 
 for job in jobs_list:
     eligibility, outcome, req_score, cov_score, evidence_completeness = derive_deterministic_recommendation(job)
@@ -2150,19 +2218,6 @@ except Exception as exc:
     status_bucket_counts = None
     st.sidebar.error(f"Status bucket counts are unavailable: {exc}")
 
-st.sidebar.subheader("Application workspace")
-for metric_label, metric_value in metric_values.items():
-    st.sidebar.metric(metric_label, metric_value)
-
-st.sidebar.subheader("Passed the gates, not in Apply Now yet")
-for metric_label, metric_value in bucket_metrics(status_bucket_counts, IN_BETWEEN_BUCKETS):
-    st.sidebar.metric(metric_label, metric_value)
-
-st.sidebar.subheader("Closed out")
-for metric_label, metric_value in closed_out_values.items():
-    st.sidebar.metric(metric_label, metric_value)
-render_status_help()
-
 try:
     top_ten_ready_jobs = fetch_top_ten_ready_jobs()
 except Exception as exc:
@@ -2174,6 +2229,45 @@ try:
 except Exception as exc:
     application_records = None
     st.error(f"Application tracker is unavailable: {exc}")
+
+try:
+    support_issues, support_issues_error = fetch_support_issues(), None
+except Exception as exc:
+    support_issues, support_issues_error = None, str(exc)
+
+# Every count says how many of the counted jobs wait for a re-match.
+metric_waiting = {
+    "Top 10 Ready": waiting_among(top_ten_ready_jobs),
+    "Apply Now": waiting_counts.get("APPLY_NOW_LIST", 0),
+    "Applied": waiting_among(
+        [record for record in application_records or () if record.get("application_status") == "APPLIED"]
+    ),
+    "Technical Errors": waiting_among(support_issues),
+}
+metric_values = {
+    label: count_with_waiting(value, metric_waiting.get(label, 0)) for label, value in metric_values.items()
+}
+closed_out_values = {
+    label: count_with_waiting(value, waiting_counts.get(label.upper(), 0))
+    for label, value in closed_out_values.items()
+}
+processing_count = count_with_waiting(processing_count, waiting_counts.get("PROCESSING", 0))
+
+st.sidebar.subheader("Application workspace")
+for metric_label, metric_value in metric_values.items():
+    st.sidebar.metric(metric_label, metric_value)
+
+st.sidebar.subheader("Passed the gates, not in Apply Now yet")
+for (field, _label), (metric_label, metric_value) in zip(
+    IN_BETWEEN_BUCKETS, bucket_metrics(status_bucket_counts, IN_BETWEEN_BUCKETS)
+):
+    bucket_key = field.removesuffix("_count").upper()
+    st.sidebar.metric(metric_label, count_with_waiting(metric_value, waiting_counts.get(bucket_key, 0)))
+
+st.sidebar.subheader("Closed out")
+for metric_label, metric_value in closed_out_values.items():
+    st.sidebar.metric(metric_label, metric_value)
+render_status_help()
 
 application_by_job = None
 if application_records is not None:
@@ -2466,27 +2560,45 @@ with tab_dashboard:
         except Exception as exc:
             category_count = None
             st.error(f"Archive count is unavailable: {exc}")
-    st.subheader(f"{workspace_category} ({category_count if category_count is not None else 'unavailable'})")
+    if workspace_category == "Top 10":
+        category_waiting = waiting_among(top_ten_ready_jobs)
+    elif workspace_category == VERIFY_THEN_APPLY_CATEGORY:
+        category_waiting = waiting_among(verification_jobs)
+    elif workspace_category == REVIEW_CATEGORY:
+        category_waiting = waiting_among(review_jobs)
+    elif workspace_category == "Track":
+        category_waiting = waiting_among(track_jobs)
+    elif workspace_category == "Applied":
+        category_waiting = metric_waiting["Applied"]
+    elif workspace_category == "All":
+        category_waiting = waiting_among(jobs_list)
+    else:
+        category_key = "APPLY_NOW_LIST" if workspace_category == "Apply Now" else workspace_category.upper()
+        category_waiting = waiting_counts.get(category_key, 0)
+    category_label = count_with_waiting(
+        category_count if category_count is not None else "unavailable", category_waiting
+    )
+    st.subheader(f"{workspace_category} ({category_label})")
     if workspace_category == REVIEW_CATEGORY:
         try:
-            awaiting_recheck = fetch_review_awaiting_availability_count()
+            awaiting_recheck, hidden_waiting = fetch_review_awaiting_availability_count()
         except Exception as exc:
-            awaiting_recheck = None
+            awaiting_recheck, hidden_waiting = None, 0
             st.error(f"The count of Review jobs awaiting an availability re-check is unavailable: {exc}")
         if awaiting_recheck:
             st.caption(
-                f"{awaiting_recheck} more Review job(s) are hidden until their posting is confirmed open again "
+                f"{count_with_waiting(awaiting_recheck, hidden_waiting)} more Review job(s) are hidden until their posting is confirmed open again "
                 "(awaiting availability re-check)."
             )
     if workspace_category == "Track":
         try:
-            track_awaiting_recheck = fetch_track_awaiting_availability_count()
+            track_awaiting_recheck, track_hidden_waiting = fetch_track_awaiting_availability_count()
         except Exception as exc:
-            track_awaiting_recheck = None
+            track_awaiting_recheck, track_hidden_waiting = None, 0
             st.error(f"The count of Track jobs awaiting an availability re-check is unavailable: {exc}")
         if track_awaiting_recheck:
             st.caption(
-                f"{track_awaiting_recheck} more Track job(s) are hidden until their posting is confirmed open again "
+                f"{count_with_waiting(track_awaiting_recheck, track_hidden_waiting)} more Track job(s) are hidden until their posting is confirmed open again "
                 "(awaiting availability re-check)."
             )
     page_size = PAGE_SIZE
@@ -2571,13 +2683,6 @@ with tab_dashboard:
         job for job in jobs_list
         if job.get("pipeline_display_category") == "PROCESSING_AUTOMATICALLY"
     ]
-    support_issues_error = None
-    try:
-        support_issues = fetch_support_issues()
-    except Exception as exc:
-        support_issues = None
-        support_issues_error = str(exc)
-
     st.markdown("---")
     with st.expander(f"⚙️ Processing automatically ({processing_count})", expanded=False):
         st.caption("These jobs are advancing or retrying automatically. No user action is required.")
@@ -2588,6 +2693,7 @@ with tab_dashboard:
                     "Company": job.get("company"),
                     "State": job.get("processing_state"),
                     "Reason": job.get("current_artifact_reason") or "Automatic pipeline work",
+                    "Re-match": awaiting_mark(job),
                 }
                 for job in processing_jobs[:100]
             ], width="stretch")
@@ -2606,7 +2712,10 @@ with tab_dashboard:
         )
 
     support_job_count = support_issue_job_count(support_issues)
-    support_count_label = support_job_count if support_job_count is not None else "unavailable"
+    support_count_label = count_with_waiting(
+        support_job_count if support_job_count is not None else "unavailable",
+        metric_waiting["Technical Errors"],
+    )
     with st.expander(f"🛠️ Technical errors requiring support ({support_count_label})", expanded=False):
         st.caption(
             "Operational failures, never career decisions. Each row offers the actions that can "
@@ -2615,7 +2724,12 @@ with tab_dashboard:
         if support_issues is None:
             st.error(f"Technical errors are unavailable from the read model: {support_issues_error}")
         else:
-            render_support_issues(support_issues, api_request, api_configured=bool(get_api_base_url()))
+            render_support_issues(
+                support_issues,
+                api_request,
+                api_configured=bool(get_api_base_url()),
+                waiting_mark=awaiting_mark,
+            )
 
     # Interactive search filters inside the main tab
     search_col1, search_col2 = st.columns(2)
@@ -2707,6 +2821,7 @@ with tab_dashboard:
                 archive_rows,
                 restore_archived_job,
                 restore_enabled=bool(get_api_base_url()),
+                waiting_mark=awaiting_mark,
             )
         else:
             st.subheader(f"{workspace_category} opportunities")
@@ -2725,7 +2840,7 @@ with tab_dashboard:
         else:
             # Render Active (Green & Orange) Jobs
             if active_jobs:
-                st.write(f"Showing {len(active_jobs)} listings:")
+                st.write(f"Showing {count_with_waiting(len(active_jobs), waiting_among(active_jobs))} listings:")
                 for idx, job in enumerate(active_jobs):
                     status = job.get("processing_state") or "UNKNOWN"
                     company = job.get("company") or "Unknown"
@@ -2879,7 +2994,8 @@ with tab_dashboard:
             if rejected_jobs:
                 st.markdown("---")
                 is_search_active = bool(search_title or search_company or search_query)
-                with st.expander(f"🔴 View Rejected/Discarded Listings ({len(rejected_jobs)} jobs)", expanded=is_search_active):
+                rejected_label = count_with_waiting(len(rejected_jobs), waiting_among(rejected_jobs))
+                with st.expander(f"🔴 View Rejected/Discarded Listings ({rejected_label} jobs)", expanded=is_search_active):
                     # Limit rendering of rejected popovers to top 50 to prevent severe browser lag
                     display_limit = 50
                     for idx, job in enumerate(rejected_jobs[:display_limit]):
@@ -2894,6 +3010,8 @@ with tab_dashboard:
                             else:
                                 st.markdown("**Verification Link:** N/A")
                             st.markdown(f"**Status:** `{job.get('processing_state')}` | **Gate:** `{job.get('gate_status') or 'N/A'}`")
+                            if awaiting_mark(job):
+                                st.warning(awaiting_mark(job))
                             st.markdown(f"**Reason Codes:** {', '.join(job.get('rejection_codes') or []) or 'N/A'}")
                             st.markdown(f"**Evidence:** {'; '.join(job.get('gate_evidence_quotes') or []) or job.get('rejection_reason') or 'N/A'}")
                             st.markdown(
@@ -2936,7 +3054,9 @@ with tab_dashboard:
             selected_key = st.selectbox(
                 f"Select a job to review ({len(review_options)} in {workspace_category})",
                 list(review_options),
-                format_func=lambda key: review_option_label(review_options[key]),
+                format_func=lambda key: with_waiting_mark(
+                    review_option_label(review_options[key]), awaiting_mark(review_options[key])
+                ),
                 key=f"review_job_selector_{workspace_category}",
             )
             job_to_show = review_options.get(selected_key)
@@ -2946,6 +3066,8 @@ with tab_dashboard:
                 f"#### Selected: **{escape_markdown(job_to_show.get('title') or 'Untitled role')}** "
                 f"at *{escape_markdown(job_to_show.get('company') or 'Unknown company')}*"
             )
+            if awaiting_mark(job_to_show):
+                st.warning(awaiting_mark(job_to_show))
             url = safe_http_url(job_to_show.get("canonical_url"))
             if url:
                 st.markdown(f"🔗 [View Posting]({url})")
@@ -3090,7 +3212,10 @@ with tab_applications:
         ]
         st.dataframe(tracker_rows, hide_index=True, alt="Current and historical application tracker records")
         tracker_labels = {
-            f"{record.get('company') or 'Unknown company'} — {record.get('title') or 'Untitled role'} ({record.get('application_status')})": record
+            with_waiting_mark(
+                f"{record.get('company') or 'Unknown company'} — {record.get('title') or 'Untitled role'} ({record.get('application_status')})",
+                awaiting_mark(record),
+            ): record
             for record in application_records
         }
         selected_tracker_label = st.selectbox("Update application status", list(tracker_labels), key="application_tracker_record")
@@ -3324,7 +3449,10 @@ with tab_cv:
         st.info("No canonical shortlist jobs with version IDs are currently available.")
     else:
         def _job_label(j):
-            return f"{j.get('company')} - {j.get('title')} [{j.get('processing_state')}] ({str(j.get('job_version_id'))[:8]})"
+            return with_waiting_mark(
+                f"{j.get('company')} - {j.get('title')} [{j.get('processing_state')}] ({str(j.get('job_version_id'))[:8]})",
+                awaiting_mark(j),
+            )
 
         options = {_job_label(j): j for j in eligible_jobs}
         selected_label = st.selectbox("Select canonical job/version", list(options.keys()))

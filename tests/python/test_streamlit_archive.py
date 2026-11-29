@@ -68,3 +68,13 @@ def test_archive_hold_form_submits_a_temporary_agent_pilot_hold(
         "AGENT2_PILOT",
         21,
     )
+
+
+def test_a_waiting_archived_job_is_marked():
+    app = AppTest.from_file(str(_archive_app_path()))
+    app.session_state["waiting_mark"] = "Awaiting re-match (stored score and outcome)"
+    app.run()
+    assert not app.exception
+    assert [warning.value for warning in app.warning] == [
+        "Awaiting re-match (stored score and outcome)"
+    ]

@@ -62,6 +62,7 @@ def render_archive_jobs(
     on_restore: ArchiveRestoreHandler,
     *,
     restore_enabled: bool,
+    waiting_mark: Callable[[Mapping[str, object]], str] | None = None,
 ) -> None:
     """Render archived vacancy cards and invoke the restore handler on request.
 
@@ -69,6 +70,7 @@ def render_archive_jobs(
         rows: Validated rows from the workspace-scoped archive read model.
         on_restore: Callback receiving a selected row and an audit reason.
         restore_enabled: Whether the managed API is configured for mutations.
+        waiting_mark: Returns the awaiting re-match mark of a row, or "".
 
     Returns:
         None.
@@ -88,6 +90,9 @@ def render_archive_jobs(
             st.text(f"{title} at {company}")
             st.caption(f"Archived {format_archive_timestamp(row.get('archived_at'))}")
             st.text(f"Archive reason: {row.get('archive_reason') or 'Unknown'}")
+            mark = waiting_mark(row) if waiting_mark else ""
+            if mark:
+                st.warning(mark)
             st.text(
                 f"Age basis: {archive_age_basis_label(row.get('archive_age_basis'))}"
             )

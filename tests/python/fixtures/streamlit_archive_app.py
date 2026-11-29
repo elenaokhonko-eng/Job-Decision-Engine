@@ -38,5 +38,10 @@ def create_hold(job_id, reason, hold_type, expires_in_days):
     st.session_state["created_hold"] = (job_id, reason, hold_type, expires_in_days)
 
 
-render_archive_jobs([ARCHIVED_JOB], restore_job, restore_enabled=True)
+render_archive_jobs(
+    [ARCHIVED_JOB],
+    restore_job,
+    restore_enabled=True,
+    waiting_mark=lambda row: st.session_state.get("waiting_mark", ""),
+)
 render_archive_hold_form(create_hold, enabled=True)

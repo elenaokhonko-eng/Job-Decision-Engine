@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { regateJobIds } from "../../../scripts/regate_job_ids.js";
@@ -240,6 +241,38 @@ describe.skipIf(skipReal)("a re-run never clears a result (PostgreSQL)", { timeo
     expect((await decide(target)).errors).toBe(0);
     expect(await stored(target)).toMatchObject({ score: 0.9, coverage: 0.8, eligibility, outcome });
     expect(await latestDecision(target)).toMatchObject({ decider_version: DECIDER_VERSION, eligibility, outcome });
+  });
+
+  /** A query of the dashboard, read from streamlit_app.py itself so the test runs what the owner's screen runs. */
+  function dashboardQuery(name: string): string {
+    const source = readFileSync("streamlit_app.py", "utf8").replaceAll("\r\n", "\n");
+    const found = new RegExp(`^${name} = """([\\s\\S]*?)"""`, "m").exec(source);
+    if (!found) throw new Error(`streamlit_app.py has no ${name}.`);
+    let index = 0;
+    return found[1]!.replace(/%s/g, () => `$${++index}`);
+  }
+
+  it("the dashboard counts a waiting job in its status bucket and in the hidden Review count", async () => {
+    const target = await waitingJob("dashboard-count", "REVIEW");
+    const count = async (): Promise<Record<string, number>> => {
+      const { rows } = await s().db.query<{ list_key: string; waiting_count: number }>(
+        dashboardQuery("WAITING_COUNTS_QUERY"), Array(4).fill(s().ctx.workspaceId));
+      return Object.fromEntries(rows.map((row) => [row.list_key, row.waiting_count]));
+    };
+    const bucket = await s().db.query<{ status_bucket: string }>(
+      `SELECT status_bucket FROM v_job_status_buckets_scoped WHERE workspace_id = $1 AND canonical_job_id::text = $2`,
+      [s().ctx.workspaceId, target.canonicalJobId]);
+    expect((await count())[bucket.rows[0]!.status_bucket] ?? 0).toBeGreaterThanOrEqual(1);
+    const hidden = async () => (await s().db.query<{ awaiting_count: number; rematch_waiting_count: number }>(
+      dashboardQuery("REVIEW_AWAITING_AVAILABILITY_COUNT_QUERY"), [s().ctx.workspaceId])).rows[0]!;
+    const hiddenBefore = await hidden();
+    expect(hiddenBefore.rematch_waiting_count).toBeGreaterThanOrEqual(1);
+    await s().db.query(dashboardQuery("TRACK_AWAITING_AVAILABILITY_COUNT_QUERY"), [s().ctx.workspaceId]);
+
+    // A settled job leaves the counts with its mark.
+    await s().db.query(`UPDATE canonical_jobs SET routing_disposition = 'POLICY_NO_MATCH' WHERE id = $1`, [target.canonicalJobId]);
+    expect(await listedAsWaiting(target)).toBe(false);
+    expect((await hidden()).rematch_waiting_count).toBe(hiddenBefore.rematch_waiting_count - 1);
   });
 
   it("a real hard reject by the gate clears the stored score and ends at Skip", async () => {
