@@ -25,7 +25,8 @@
  * Apply re-gates eligible ids in batches with runHardGates({ canonicalJobIds,
  * reprocess: true }). It reports re-gated, skipped (with reasons) and errored
  * counts, and exits non-zero when the number of processed jobs differs from
- * the number of eligible ids or any job errors.
+ * the number of eligible ids or any job errors. It stops at the first batch that
+ * fails; the dry run gates every eligible job.
  *
  * The ids file holds one canonical job uuid per line; blank lines and lines
  * starting with # are ignored. Output prints ids, states and reason codes only,
@@ -244,6 +245,7 @@ export async function previewRegate(
 ): Promise<boolean> {
   console.log("Preview: no job page is requested. A job with unknown work mode and no cached answer is previewed without it, so an apply can give a different result; such jobs are marked [PAGE NOT REQUESTED].");
   console.log("Preview: next pipeline steps are queued by an apply only.");
+  console.log("Preview: every eligible job is gated. An apply stops at the first batch with a failed job and leaves later batches untouched.");
   if (ids.length === 0) return true;
   const { runHardGates } = await loadGateModules();
   const { rows } = await client.query<StoredResult>(
@@ -308,7 +310,14 @@ export async function executeRegateCommand(
     client = await pool.connect();
     const identity = await readConnectedIdentity(client);
     assertExpectedIdentity(identity, resolved);
-    if (resolved.target === "replay") deps.approveReplayTarget(url, identity, resolved.expectedBranchId);
+    if (resolved.target === "replay") {
+      try {
+        deps.approveReplayTarget(url, identity, resolved.expectedBranchId);
+      } catch {
+        // The guard's own text names the host, so it is replaced rather than printed.
+        throw new MigrationTargetError("The connected database is not an approved replay target (database name, host or branch id); refusing.");
+      }
+    }
 
     await client.query("BEGIN READ ONLY");
     const context = await resolveWorkspaceContext(client as any);
