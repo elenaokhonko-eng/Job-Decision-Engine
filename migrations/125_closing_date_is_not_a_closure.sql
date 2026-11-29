@@ -19,6 +19,7 @@
 -- Additive: no table changes, no row changes, the existing columns keep their names, order and types.
 --
 -- Rollback: DROP VIEW v_job_availability_current; then run the CREATE VIEW statement of migration 114.
+-- This view reads job_availability_recheck_events, so rolling back migration 119 needs this rollback first.
 
 CREATE OR REPLACE VIEW v_job_availability_current AS
 SELECT

@@ -419,7 +419,8 @@ describe.skipIf(skipReal)("review lists on the read models", () => {
     const result = await run();
     const listed = result.postings.map((job) => job.id);
     for (const name of ["removedTwin", "shutTwin", "longGoneTwin"]) expect(listed).not.toContain(ids[name]);
-    expect(result.dropped.dismissed).toBe(3);
+    // Three removed or closed, and the other record of the passed closing date.
+    expect(result.dropped.dismissed).toBe(4);
   });
 
   it("marks the live copy of a posting saved under an archived record", async () => {
