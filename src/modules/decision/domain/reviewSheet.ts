@@ -63,6 +63,8 @@ function sheetBlock(job: PoolJob, n: number, boardNames: ReadonlyMap<string, str
     `Company:   ${sheetCompany(job.company, boardNames, links)}`,
     `Location:  ${sheetLocation(job.location, links)}`,
     `Work mode: ${sheetWorkMode(job.workMode)}`,
+    // The only words on the sheet that come from a decision: the missing facts, and nothing about the list or the job.
+    ...(job.unconfirmed.length ? [`Not confirmed: ${job.unconfirmed.join("; ")}`] : []),
     "",
     sheetPosting(job.description, links).text,
   ];

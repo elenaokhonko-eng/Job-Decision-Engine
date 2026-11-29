@@ -21,6 +21,8 @@ export interface Candidate {
   readonly description: string;
   /** Every address the job was seen at: taken out of the text before the rating. */
   readonly sourceLinks: ReadonlyArray<string | null>;
+  /** What the gates could not confirm, as the sheet words it; empty for a job that passed them. */
+  readonly unconfirmed: readonly string[];
   readonly workMode: "REMOTE" | "HYBRID" | "ONSITE" | null;
 }
 
