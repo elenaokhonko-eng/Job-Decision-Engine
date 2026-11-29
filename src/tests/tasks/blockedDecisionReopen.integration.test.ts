@@ -27,7 +27,7 @@ const ALL: readonly Stage[] = ["PUBLISH_EMBEDDING", "ROUTE_LANE", "MATCH_PROFILE
 
 async function run(target: StackJob, taskTypes: readonly Stage[], seed: boolean) {
   const summary = await runPipelineStageTaskWorker(s().db, {
-    context: s().ctx, seed, includeTestFixtures: true, reconcileStalePending: false, heartbeatSeconds: 0,
+    context: s().ctx, seed, includeTestFixtures: true, reconcileStalePending: seed, heartbeatSeconds: 0,
     minTimeToStartTaskMs: 0, maxTasks: 30, taskTypes: [...taskTypes] as never, jobVersionIds: [target.jobVersionId],
   });
   await s().publishEmbeddings();
