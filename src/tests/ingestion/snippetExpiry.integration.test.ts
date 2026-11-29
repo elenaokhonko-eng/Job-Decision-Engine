@@ -44,6 +44,8 @@ interface JobOptions {
   /** More fetch tasks for the same observation (e.g. an old 404 and a newer timeout). */
   readonly extraFetchTasks?: readonly { readonly status: string; readonly error: string | null }[];
   readonly state?: string;
+  /** The alert's posting link. */
+  readonly sourceUrl?: string;
 }
 
 async function seedJob(label: string, options: JobOptions, workspaceId: string = context!.workspaceId): Promise<string> {
@@ -71,7 +73,7 @@ async function seedJob(label: string, options: JobOptions, workspaceId: string =
          company_name, title, description_raw, raw_payload, raw_payload_hash, processing_status, job_version_id
        ) VALUES ($1, $2, 'GMAIL_ALERT', $3, $4, $5, 'Expiry Fixture Co', $6, 'Short snippet.', $7::jsonb, $8, 'FETCH_PENDING', $9)`,
       [
-        observationId, workspaceId, `expiry-${observationId}`, `https://example.test/expiry/${observationId}`, ago(age), label,
+        observationId, workspaceId, `expiry-${observationId}`, options.sourceUrl ?? `https://example.test/expiry/${observationId}`, ago(age), label,
         JSON.stringify(options.alertContentStatus ? { source_content_status: options.alertContentStatus } : {}), `raw-${observationId}`, jobVersionId,
       ],
     );
@@ -134,6 +136,10 @@ describe.skipIf(skipReal)("snippet-only expiry (PostgreSQL)", () => {
     ids.saved = await seedJob("saved-export", { seen: [30 * DAY], extraSource: "LINKEDIN_SAVED" });
     ids.complete = await seedJob("complete-content", { seen: [30 * DAY], quality: "COMPLETE", alertContentStatus: "COMPLETE" });
     ids.removed = await seedJob("manually-removed", { seen: [30 * DAY], state: "MANUALLY_REMOVED" });
+    // LinkedIn jobs: by their link, by a short link, and by a fetch that stopped before a redirect into LinkedIn.
+    ids.linkedIn = await seedJob("linkedin-alert", { seen: [30 * DAY], sourceUrl: "https://www.linkedin.com/comm/jobs/view/4900000201" });
+    ids.linkedInShort = await seedJob("linkedin-short-link", { seen: [9 * DAY], sourceUrl: "https://lnkd.in/synthetic", fetchTask: "BLOCKED_DEPENDENCY", fetchError: "POSTING_CONTENT_BLOCKED: LINKEDIN_NOT_REQUESTED" });
+    ids.linkedInRedirect = await seedJob("redirects-into-linkedin", { seen: [9 * DAY], fetchTask: "BLOCKED_DEPENDENCY", fetchError: "POSTING_CONTENT_BLOCKED: LINKEDIN_NOT_REQUESTED" });
 
     await db().query(
       `INSERT INTO application_records (workspace_id, user_id, canonical_job_id, job_version_id, status)
@@ -166,7 +172,9 @@ describe.skipIf(skipReal)("snippet-only expiry (PostgreSQL)", () => {
   it("a dry run reports the candidates and writes nothing", async () => {
     const report = await run(false);
     expect(report.mode).toBe("DRY_RUN");
-    expect(report.candidates).toBe(8);
+    expect(report.candidates).toBe(11);
+    expect(report.linkedInSkipped).toBe(3);
+    expect(report.deferredInfraFailure).toBe(0);
     expect(report.toArchive).toBe(5);
     expect(report.protectedSkipped).toBe(2);
     expect(report.deferredFetchInFlight).toBe(1);
@@ -183,12 +191,12 @@ describe.skipIf(skipReal)("snippet-only expiry (PostgreSQL)", () => {
     for (const id of expected) expect(await archiveState(id)).toEqual({ archived: true, reason: "POSTING_NOT_CONFIRMABLE" });
 
     // Kept: seen too recently, protected, saved, complete, removed.
-    for (const key of ["pendingFetch", "lastSeen6", "resighted20", "applied", "held", "saved", "complete", "removed"]) {
+    for (const key of ["pendingFetch", "lastSeen6", "resighted20", "applied", "held", "saved", "complete", "removed", "linkedIn", "linkedInShort", "linkedInRedirect"]) {
       expect((await archiveState(ids[key]!)).archived, key).toBe(false);
     }
     // Nothing was deleted, and every archive left an audit event.
     const total = await db().query(`SELECT COUNT(*)::int AS n FROM canonical_jobs WHERE workspace_id = $1`, [context!.workspaceId]);
-    expect(Number(total.rows[0].n)).toBe(13);
+    expect(Number(total.rows[0].n)).toBe(16);
     const events = await db().query(`SELECT COUNT(*)::int AS n FROM job_archive_events WHERE canonical_job_id = ANY($1::uuid[])`, [expected]);
     expect(Number(events.rows[0].n)).toBe(5);
   });

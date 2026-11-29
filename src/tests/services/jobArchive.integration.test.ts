@@ -1218,7 +1218,7 @@ describe.skipIf(skipReal)("daily job archiving PostgreSQL integration", () => {
 
     async function createAlertSnippetJob(
       context: WorkspaceContext,
-      options: { readonly lastSeen?: string; readonly fetchTask?: boolean; readonly extraSource?: string; readonly complete?: boolean } = {},
+      options: { readonly lastSeen?: string; readonly fetchTask?: boolean; readonly extraSource?: string; readonly complete?: boolean; readonly sourceUrl?: string } = {},
     ): Promise<{ job: JobFixture; observationId: string }> {
       const job = await createJobFixture(context, { observationAt: null });
       await pool.query(
@@ -1236,7 +1236,7 @@ describe.skipIf(skipReal)("daily job archiving PostgreSQL integration", () => {
            company_name, title, description_raw, raw_payload, raw_payload_hash, processing_status, job_version_id
          ) VALUES ($1, $2, 'GMAIL_ALERT', $3, $4, $5, 'Alert Co', $6, $7, '{}'::jsonb, $8, 'PROCESSED', $9)`,
         [
-          observationId, job.workspaceId, `alert-${job.canonicalJobId}`, `https://www.linkedin.com/jobs/view/${job.canonicalJobId}`,
+          observationId, job.workspaceId, `alert-${job.canonicalJobId}`, options.sourceUrl ?? `https://alerts.example.test/jobs/${job.canonicalJobId}`,
           options.lastSeen ?? "2026-10-01T00:00:00.000Z", job.title, snippet, `raw-alert-${job.canonicalJobId}`, job.jobVersionId,
         ],
       );
@@ -1260,6 +1260,21 @@ describe.skipIf(skipReal)("daily job archiving PostgreSQL integration", () => {
         client.release();
       }
     }
+
+    it("flags a LinkedIn alert snippet, which is never archived for being unread", async () => {
+      const context = await createWorkspace("snippet-linkedin");
+      const linkedIn = await createAlertSnippetJob(context, { sourceUrl: "https://www.linkedin.com/jobs/view/4900000301" });
+      const other = await createAlertSnippetJob(context);
+      const client = await pool.connect();
+      try {
+        const rows = await findSnippetOnlyArchiveCandidates(client, { workspaceId: context.workspaceId, minAgeDays: 7 });
+        expect(new Map(rows.map((row) => [row.canonicalJobId, row.linkedIn]))).toEqual(
+          new Map([[linkedIn.job.canonicalJobId, true], [other.job.canonicalJobId, false]]),
+        );
+      } finally {
+        client.release();
+      }
+    });
 
     it("selects only old, unfetched, alert-only snippets; archives them reversibly; leaves everything else", async () => {
       const context = await createWorkspace("snippet-only");

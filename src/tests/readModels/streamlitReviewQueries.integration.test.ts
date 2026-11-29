@@ -9,6 +9,7 @@ import { runMigrations } from "../../db/migrate.js";
 import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
 import { CLOSING_DATE_STREAMLIT_LISTS, closingDateJobsInListOrQueue } from "../../tasks/integrityZeroChecks.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
+import { LINKEDIN_LINK_SQL_PATTERN } from "../../platform/security/index.js";
 
 // Runs the Streamlit Review, Verify-then-apply, Track and Apply Now read-model
 // queries against a migrated schema with seeded jobs. Fixtures are synthetic.
@@ -499,6 +500,28 @@ describe.skipIf(skipReal)("Streamlit review and verification read-model queries 
     // List plus count account for every REVIEW job.
     expect(visible.length + (await awaiting())).toBe(await allReview());
   });
+  it("counts the lapsed LinkedIn jobs the lists hide, and no open, closed or other-site job", async () => {
+    const database = db();
+    const { workspaceId } = workspace();
+    const count = async () => (await database.query<{ awaiting_count: number }>(
+      streamlitQuery("LINKEDIN_LAPSED_HIDDEN_COUNT_QUERY"), [workspaceId, LINKEDIN_LINK_SQL_PATTERN],
+    )).rows[0]!.awaiting_count;
+    const before = await count();
+    const seed = async (title: string, link: string, lapsed: boolean) => {
+      const job = await seedJob({ title, gate: "PASS", eligibility: "ELIGIBLE", outcome: "REVIEW", readiness: "READY" });
+      await database.query(`UPDATE canonical_jobs SET canonical_url = $2 WHERE id = $1`, [job.canonicalJobId, link]);
+      if (lapsed) await database.query(`UPDATE job_versions SET availability_recheck_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [job.jobVersionId]);
+      return job;
+    };
+    await seed("LinkedIn Lapsed Fixture", "https://www.linkedin.com/jobs/view/4900000401", true);
+    await seed("LinkedIn Short Link Fixture", "https://lnkd.in/synthetic", true);
+    await seed("LinkedIn Open Fixture", "https://sg.linkedin.com/jobs/view/4900000402", false);
+    const closed = await seed("LinkedIn Closed Fixture", "https://www.linkedin.com/jobs/view/4900000403", true);
+    await database.query(`UPDATE job_versions SET availability_status = 'CLOSED' WHERE id = $1`, [closed.jobVersionId]);
+    await seed("Other Site Lapsed Fixture", "https://notlinkedin.com/jobs/1", true);
+    expect(await count()).toBe(before + 2);
+  });
+
   it("hides TRACK jobs whose posting is not confirmed open, and counts them so nothing disappears silently", async () => {
     const database = db();
     const { workspaceId } = workspace();
