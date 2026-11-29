@@ -1,9 +1,10 @@
 import crypto from "crypto";
 import { ScrapedJob } from "./greenhouse.js";
+import { fetchRefusingLinkedIn } from "../../platform/security/index.js";
 
 export async function fetchAshbyJobs(companyName: string, boardSlug: string): Promise<ScrapedJob[]> {
   const url = `https://api.ashbyhq.com/posting-api/job-board/${boardSlug}`;
-  const response = await fetch(url);
+  const response = await fetchRefusingLinkedIn(url);
   if (!response.ok) {
     console.error(`Failed to fetch Ashby board for ${companyName} (${boardSlug}): ${response.status}`);
     return [];

@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { ScrapedJob } from "./greenhouse.js";
+import { fetchRefusingLinkedIn } from "../../platform/security/index.js";
 
 export async function fetchStartupJobs(): Promise<ScrapedJob[]> {
   const url = `https://startup.jobs/api/jobs`; // Assumed endpoint
@@ -12,7 +13,7 @@ export async function fetchStartupJobs(): Promise<ScrapedJob[]> {
   }
 
   try {
-    const response = await fetch(url, { headers });
+    const response = await fetchRefusingLinkedIn(url, { headers });
     if (!response.ok) {
       console.error(`Failed to fetch Startup Jobs: ${response.status}`);
       return [];

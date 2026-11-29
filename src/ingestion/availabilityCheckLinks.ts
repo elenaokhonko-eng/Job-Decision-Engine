@@ -11,11 +11,10 @@ import { SourcePluginSchema } from "../contracts/index.js";
 import { aggregatorHostOf } from "./aggregatorHosts.js";
 import { unwrapForClassification } from "./emailAlertExtractor.js";
 import { postingRequestUrl } from "./jobContentFetcher.js";
+import { isLinkedInHostname } from "../platform/security/index.js";
 
 export type BlockedLinkReason = "LINKEDIN_LINK" | "AGGREGATOR_LINK" | "JOB_BOARD_LINK";
 
-/** LinkedIn's own domains: the site (also in AGGREGATOR_HOSTS), its short links and its media CDN. */
-const LINKEDIN_DOMAINS = ["linkedin.com", "linkedin.cn", "lnkd.in", "licdn.com"];
 const JOB_BOARD_KINDS = new Set(["json_api", "rss"]);
 
 /** Listed aggregators that also run country domains (glassdoor.co.uk, indeed.fr, jobstreet.com.sg, monster.de). */
@@ -40,7 +39,7 @@ export async function loadJobBoardHosts(directory = path.resolve(process.cwd(), 
 
 function hostReason(hostname: string, jobBoardHosts: readonly string[]): BlockedLinkReason | null {
   const host = bareHost(hostname);
-  if (LINKEDIN_DOMAINS.some((domain) => onDomain(host, domain))) return "LINKEDIN_LINK";
+  if (isLinkedInHostname(host)) return "LINKEDIN_LINK";
   if (aggregatorHostOf(host) !== null || COUNTRY_VARIANT_AGGREGATOR.test(host)) return "AGGREGATOR_LINK";
   return jobBoardHosts.some((board) => onDomain(host, board)) ? "JOB_BOARD_LINK" : null;
 }

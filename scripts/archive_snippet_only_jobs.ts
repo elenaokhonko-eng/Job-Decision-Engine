@@ -5,6 +5,7 @@
  * description never reached the completeness rule, no FETCH_JOB_CONTENT task was ever queued for the job, and
  * nothing was seen for --min-age-days (default 7). Saved-export jobs and manually removed jobs are never touched.
  * Jobs with an active application, document run, lease, manual review or archive hold are skipped and counted.
+ * LinkedIn jobs are skipped and counted under both rules: LinkedIn is never requested, so they are unread by design.
  *
  * Archives under POSTING_NOT_CONFIRMABLE / POSTING_LINK_UNVERIFIABLE: not "closed" (the posting's state is
  * unknown) and reversible through restoreArchivedJob. Nothing is deleted.
@@ -98,13 +99,14 @@ try {
   const candidates = await findSnippetOnlyArchiveCandidates(client as unknown as pg.PoolClient, { workspaceId: context.workspaceId, minAgeDays });
   await client.query('ROLLBACK');
 
-  const eligible = candidates.filter((c) => !c.protected);
-  const protectedJobs = candidates.filter((c) => c.protected);
+  const eligible = candidates.filter((c) => !c.protected && !c.linkedIn);
+  const protectedJobs = candidates.filter((c) => c.protected && !c.linkedIn);
   const seen = eligible.map((c) => c.lastSeenAt).filter((d): d is Date => d instanceof Date).sort((a, b) => a.getTime() - b.getTime());
   console.log(JSON.stringify({
     candidates: candidates.length,
     to_archive: eligible.length,
     protected_skipped: protectedJobs.length,
+    linkedin_skipped: candidates.filter((c) => c.linkedIn).length,
     by_gate_decision: tally(eligible, (c) => c.gateDecision ?? 'none'),
     by_stored_recommendation: tally(eligible, (c) => c.recommendationOutcome ?? 'none'),
     max_snippet_chars: eligible.reduce((m, c) => Math.max(m, c.snippetChars), 0),
@@ -122,7 +124,7 @@ try {
     await client.query('BEGIN');
     try {
       // Re-read inside the write transaction: only jobs that are still candidates and still unprotected are archived.
-      const fresh = (await findSnippetOnlyArchiveCandidates(client as unknown as pg.PoolClient, { workspaceId: context.workspaceId, minAgeDays })).filter((c) => !c.protected);
+      const fresh = (await findSnippetOnlyArchiveCandidates(client as unknown as pg.PoolClient, { workspaceId: context.workspaceId, minAgeDays })).filter((c) => !c.protected && !c.linkedIn);
       const archived = await archiveJobsAsPostingNotConfirmable(client as unknown as pg.PoolClient, {
         workspaceId: context.workspaceId,
         canonicalJobIds: fresh.map((c) => c.canonicalJobId),

@@ -714,6 +714,28 @@ REVIEW_AWAITING_AVAILABILITY_COUNT_QUERY = """
       AND NOT COALESCE(availability.availability_current, FALSE)
 """
 
+# LinkedIn is never requested, so a lapsed LinkedIn job stays hidden until the next saved-jobs export. These are
+# the ranked outcomes the lists would show if the posting were confirmed open; a confirmed closure is not "lapsed".
+# The link pattern is LINKEDIN_LINK_SQL_PATTERN of src/platform/security (a test keeps the two equal).
+LINKEDIN_LINK_SQL_PATTERN = (
+    "^[[:space:]]*https?://([^/?#]*[.@])?(linkedin[.]com|linkedin[.]cn|lnkd[.]in|licdn[.]com)[.]*(:[0-9]*)?([/?#]|$)"
+)
+
+LINKEDIN_LAPSED_HIDDEN_COUNT_QUERY = """
+    SELECT COUNT(*)::int AS awaiting_count
+    FROM v_canonical_shortlist_scoped AS jobs
+    LEFT JOIN v_job_availability_current AS availability
+      ON availability.workspace_id = jobs.workspace_id
+     AND availability.canonical_job_id = jobs.canonical_job_id
+     AND availability.job_version_id::text = jobs.job_version_id::text
+    WHERE jobs.workspace_id = %s
+      AND jobs.recommendation_outcome IN ('PRIORITY', 'REVIEW', 'TRACK')
+      AND jobs.processing_state NOT IN ('HARD_REJECTED', 'MANUALLY_REMOVED')
+      AND NOT COALESCE(availability.availability_current, FALSE)
+      AND NOT COALESCE(availability.availability_confirmed_closed, FALSE)
+      AND jobs.canonical_url ~* %s
+"""
+
 APPLICATIONS_READ_MODEL_QUERY = """
     SELECT workspace_id, user_id, application_record_id, canonical_job_id,
            job_version_id, application_status, submission_url, cv_document_run_id,
@@ -926,6 +948,12 @@ def fetch_verify_hidden_by_closing_date_count():
     finally:
         connection.close()
     rows = _read_model_query(VERIFY_HIDDEN_BY_CLOSING_DATE_COUNT_QUERY, (workspace_id,))
+    return int(rows[0]["awaiting_count"]) if rows else 0
+
+
+def fetch_linkedin_lapsed_hidden_count():
+    workspace_id = _active_workspace_id()
+    rows = _read_model_query(LINKEDIN_LAPSED_HIDDEN_COUNT_QUERY, (workspace_id, LINKEDIN_LINK_SQL_PATTERN))
     return int(rows[0]["awaiting_count"]) if rows else 0
 
 
@@ -2505,6 +2533,17 @@ with tab_dashboard:
             category_count = None
             st.error(f"Archive count is unavailable: {exc}")
     st.subheader(f"{workspace_category} ({category_count if category_count is not None else 'unavailable'})")
+    # Shown on every category: these jobs are missing from the lists, so no one list can carry the number.
+    try:
+        linkedin_lapsed = fetch_linkedin_lapsed_hidden_count()
+    except Exception as exc:
+        linkedin_lapsed = None
+        st.error(f"The count of lapsed LinkedIn jobs is unavailable: {exc}")
+    if linkedin_lapsed is not None:
+        st.caption(
+            f"LinkedIn jobs hidden until your next saved-jobs export: {linkedin_lapsed}. LinkedIn is never "
+            "requested automatically; unsaved LinkedIn jobs and manual links are not in that export."
+        )
     if workspace_category == VERIFY_THEN_APPLY_CATEGORY:
         try:
             closing_date_hidden = fetch_verify_hidden_by_closing_date_count()
