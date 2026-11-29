@@ -109,6 +109,22 @@
           ],
           "default": null
         },
+        "awaiting_rematch": {
+          "type": "boolean",
+          "default": false
+        },
+        "awaiting_rematch_since": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "application_status": {
           "type": "string",
           "enum": [

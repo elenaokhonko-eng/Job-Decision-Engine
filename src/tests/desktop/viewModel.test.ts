@@ -3,6 +3,7 @@ import {
   jobOutcomeLabel,
   safeExternalHref,
   summarizeDesktopCounts,
+  waitingDetail,
 } from "../../desktop/viewModel.js";
 import type { ApplicationRecord, ShortlistRow } from "../../contracts/index.js";
 import type { PipelineTaskRow, SourceHealthRow } from "../../sdk/index.js";
@@ -80,6 +81,8 @@ const baseApplication: ApplicationRecord = {
   recommendation_outcome: "PRIORITY",
   primary_lane: "CORE_AI_DATA",
   secondary_lanes: [],
+  awaiting_rematch: false,
+  awaiting_rematch_since: null,
   application_status: "READY_TO_APPLY",
   submission_url: baseJob.canonical_url,
   cv_document_run_id: null,
@@ -188,5 +191,19 @@ describe("desktop view model", () => {
       runningTasks: 1,
       failingSources: 1,
     });
+  });
+});
+
+describe("desktop counts of waiting jobs", () => {
+  it("says how many of the jobs behind each count wait for a re-match", () => {
+    const counts = summarizeDesktopCounts(
+      [baseJob, { ...baseJob, canonical_job_id: "55555555-5555-4555-8555-555555555555", awaiting_rematch: true }],
+      [{ ...baseApplication, awaiting_rematch: true }],
+      [],
+      [],
+    );
+    expect(counts.waiting).toMatchObject({ totalJobs: 1, priorityJobs: 1, activeApplications: 1, submittedApplications: 0, technicalErrorJobs: 0 });
+    expect(waitingDetail("priority opportunities", counts.waiting.priorityJobs)).toBe("priority opportunities; 1 awaiting re-match");
+    expect(waitingDetail("support follow-up", 0)).toBe("support follow-up");
   });
 });

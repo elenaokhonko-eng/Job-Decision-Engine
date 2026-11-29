@@ -121,6 +121,8 @@ export const RejectedJobRowSchema = z.object({
   politics_stress_score: z.coerce.number().nullable(),
   sensory_overload_index: z.coerce.number().nullable(),
   observed_at: z.coerce.date().nullable(),
+  awaiting_rematch: z.boolean().default(false),
+  awaiting_rematch_since: z.coerce.date().nullable().default(null),
 });
 
 export const StreamlitJobDetailSchema = z.object({

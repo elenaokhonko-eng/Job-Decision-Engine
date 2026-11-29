@@ -20,6 +20,7 @@ import {
 import {
   formatRelativeTime,
   jobOutcomeLabel,
+  waitingDetail,
   safeExternalHref,
   summarizeDesktopCounts,
 } from "./desktop/viewModel.js";
@@ -404,11 +405,11 @@ export default function App() {
 
         {activeView === "overview" ? (
           <section className="overview-grid">
-            <Metric label="Recommended" value={counts.priorityJobs} detail="priority opportunities" />
-            <Metric label="Processing automatically" value={counts.processingAutomaticallyJobs} detail="no user action needed" />
-            <Metric label="User action" value={counts.manualActionJobs} detail="open verified questions only" />
-            <Metric label="Technical errors" value={counts.technicalErrorJobs} detail="support follow-up" />
-            <Metric label="Applications" value={counts.activeApplications} detail={`${counts.submittedApplications} submitted`} />
+            <Metric label="Recommended" value={counts.priorityJobs} detail={waitingDetail("priority opportunities", counts.waiting.priorityJobs)} />
+            <Metric label="Processing automatically" value={counts.processingAutomaticallyJobs} detail={waitingDetail("no user action needed", counts.waiting.processingAutomaticallyJobs)} />
+            <Metric label="User action" value={counts.manualActionJobs} detail={waitingDetail("open verified questions only", counts.waiting.manualActionJobs)} />
+            <Metric label="Technical errors" value={counts.technicalErrorJobs} detail={waitingDetail("support follow-up", counts.waiting.technicalErrorJobs)} />
+            <Metric label="Applications" value={counts.activeApplications} detail={waitingDetail(`${counts.submittedApplications} submitted`, counts.waiting.activeApplications + counts.waiting.submittedApplications)} />
             <Metric label="Tasks" value={counts.runningTasks} detail="active or waiting" />
             <div className="panel wide">
               <PanelHeader title="Priority Shortlist" actionLabel="View all" onAction={() => setActiveView("jobs")} />
@@ -651,6 +652,7 @@ function JobList({
             <small>{job.company}</small>
           </span>
           <span className={`pill ${statusTone(jobOutcomeLabel(job))}`}>{jobOutcomeLabel(job)}</span>
+          {job.awaiting_rematch ? <span className="pill warn">AWAITING RE-MATCH</span> : null}
         </button>
       ))}
     </div>
@@ -751,6 +753,7 @@ function ApplicationList({
             <small>{application.company} - {compactDate(application.updated_at)}</small>
           </div>
           <div className="row-actions">
+            {application.awaiting_rematch ? <span className="pill warn">AWAITING RE-MATCH</span> : null}
             <span className={`pill ${statusTone(application.application_status)}`}>{application.application_status}</span>
             {application.application_status !== "SUBMITTED" ? (
               <button type="button" className="button ghost" onClick={() => onStatusChange(application, "SUBMITTED")}>

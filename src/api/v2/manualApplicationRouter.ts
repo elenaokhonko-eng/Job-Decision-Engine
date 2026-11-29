@@ -5,6 +5,7 @@ import { z, ZodError } from "zod";
 import type { WorkspaceContext } from "../../workspace/context.js";
 import { runNormalization } from "../../pipeline/normalize.js";
 import { runRequirementsExtraction } from "../../pipeline/requirementsExtractor.js";
+import { markAwaitingRematch } from "../../modules/decision/index.js";
 import { checkModelRegistryPreflight } from "../../services/agent.js";
 import { loadProfileContactSnapshot, type DocumentContactInfo } from "../../documents/contactInfo.js";
 import {
@@ -545,7 +546,9 @@ async function loadCurrentInputs(
   if (quotedWarning) warnings.push(quotedWarning);
   if (job.gate_status) warnings.push(`Automatic suitability gate: ${job.gate_status}${job.rejection_codes?.length ? ` (${job.rejection_codes.join(", ")})` : ""}.`);
   if (job.recommendation_outcome || job.recommendation_eligibility) {
-    warnings.push(`Automatic recommendation remains ${job.recommendation_outcome ?? "unknown"} / ${job.recommendation_eligibility ?? "unknown"}. Manual preparation does not change it.`);
+    const [marked] = await markAwaitingRematch(client, ctx.workspaceId, [{ canonical_job_id: selected.canonicalJobId }]);
+    const waiting = marked?.awaiting_rematch ? " (awaiting re-match: this is the stored result)" : "";
+    warnings.push(`Automatic recommendation remains ${job.recommendation_outcome ?? "unknown"} / ${job.recommendation_eligibility ?? "unknown"}${waiting}. Manual preparation does not change it.`);
   }
   if (job.readiness_status && job.readiness_status !== "READY") {
     warnings.push(`Automatic document readiness remains ${job.readiness_status}${job.readiness_reason_codes?.length ? ` (${job.readiness_reason_codes.join(", ")})` : ""}. Manual preparation does not change it.`);

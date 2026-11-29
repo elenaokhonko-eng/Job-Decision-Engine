@@ -11,6 +11,17 @@ export interface DesktopCounts {
   submittedApplications: number;
   runningTasks: number;
   failingSources: number;
+  /** How many of the jobs behind each count wait for a re-match. */
+  waiting: Readonly<Record<
+    "totalJobs" | "priorityJobs" | "manualActionJobs" | "processingAutomaticallyJobs" | "technicalErrorJobs"
+    | "activeApplications" | "submittedApplications",
+    number
+  >>;
+}
+
+/** The detail line of a count, saying how many of the counted jobs wait for a re-match. */
+export function waitingDetail(detail: string, waiting: number): string {
+  return waiting > 0 ? `${detail}; ${waiting} awaiting re-match` : detail;
 }
 
 export function safeExternalHref(value: string | null | undefined): string | null {
@@ -55,22 +66,35 @@ export function summarizeDesktopCounts(
   sources: SourceHealthRow[]
 ): DesktopCounts {
   const activeApplicationStatuses = new Set(["INTENT", "READY_TO_APPLY", "FOLLOW_UP", "INTERVIEW", "OFFER"]);
-  return {
-    totalJobs: jobs.length,
+  const counted = {
+    totalJobs: jobs,
     priorityJobs: jobs.filter((job) =>
       job.pipeline_display_category === "COMPLETED" && job.recommendation_outcome === "PRIORITY"
-    ).length,
-    manualActionJobs: jobs.filter((job) => job.requires_user_action).length,
+    ),
+    manualActionJobs: jobs.filter((job) => job.requires_user_action),
     processingAutomaticallyJobs: jobs.filter((job) =>
       job.pipeline_display_category === "PROCESSING_AUTOMATICALLY"
-    ).length,
+    ),
     technicalErrorJobs: jobs.filter((job) =>
       job.pipeline_display_category === "TECHNICAL_ERROR"
-    ).length,
+    ),
     activeApplications: applications.filter((application) =>
       activeApplicationStatuses.has(application.application_status)
-    ).length,
-    submittedApplications: applications.filter((application) => application.application_status === "SUBMITTED").length,
+    ),
+    submittedApplications: applications.filter((application) => application.application_status === "SUBMITTED"),
+  };
+  const waiting = Object.fromEntries(
+    Object.entries(counted).map(([key, rows]) => [key, rows.filter((row) => row.awaiting_rematch).length]),
+  ) as DesktopCounts["waiting"];
+  return {
+    totalJobs: counted.totalJobs.length,
+    priorityJobs: counted.priorityJobs.length,
+    manualActionJobs: counted.manualActionJobs.length,
+    processingAutomaticallyJobs: counted.processingAutomaticallyJobs.length,
+    technicalErrorJobs: counted.technicalErrorJobs.length,
+    activeApplications: counted.activeApplications.length,
+    submittedApplications: counted.submittedApplications.length,
+    waiting,
     runningTasks: tasks.filter((task) => ["PENDING", "RUNNING", "RETRY_WAIT"].includes(task.status)).length,
     failingSources: sources.filter((source) => source.status !== "ACTIVE").length,
   };

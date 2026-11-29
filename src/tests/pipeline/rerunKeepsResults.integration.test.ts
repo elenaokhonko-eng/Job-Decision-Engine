@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { regateJobIds } from "../../../scripts/regate_job_ids.js";
 import { isLocalPostgresConnectionString } from "../../db/pgSsl.js";
 import { buildJobSourceEvidence } from "../../ingestion/jobSourceEvidence.js";
-import { AWAITING_REMATCH_LIMIT_DAYS } from "../../modules/decision/index.js";
+import { AWAITING_REMATCH_LIMIT_DAYS, markAwaitingRematch } from "../../modules/decision/index.js";
 import { DECIDER_VERSION } from "../../pipeline/deciderVersion.js";
 import { runDeterministicMatcher } from "../../pipeline/deterministicMatcher.js";
 import { runExplanationQueueEnqueuer } from "../../pipeline/explanationQueueEnqueuer.js";
@@ -273,6 +273,17 @@ describe.skipIf(skipReal)("a re-run never clears a result (PostgreSQL)", { timeo
     await s().db.query(`UPDATE canonical_jobs SET routing_disposition = 'POLICY_NO_MATCH' WHERE id = $1`, [target.canonicalJobId]);
     expect(await listedAsWaiting(target)).toBe(false);
     expect((await hidden()).rematch_waiting_count).toBe(hiddenBefore.rematch_waiting_count - 1);
+  });
+
+  it("an API list row says that its job waits, and since when", async () => {
+    const waiting = await waitingJob("api-mark");
+    const settled = await job("api-mark-none");
+    expect((await decide(waiting)).errors).toBe(0);
+    const rows = await markAwaitingRematch(s().db, s().ctx.workspaceId,
+      [{ canonical_job_id: waiting.canonicalJobId }, { canonical_job_id: settled.canonicalJobId }]);
+    expect(rows[0]).toMatchObject({ awaiting_rematch: true });
+    expect(rows[0]!.awaiting_rematch_since).toBe((await awaiting(waiting))!.toISOString());
+    expect(rows[1]).toMatchObject({ awaiting_rematch: false, awaiting_rematch_since: null });
   });
 
   it("a real hard reject by the gate clears the stored score and ends at Skip", async () => {

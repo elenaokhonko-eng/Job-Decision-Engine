@@ -261,3 +261,18 @@ export async function deleteEndedRematchWaits(
     [workspaceId, canonicalJobIds],
   );
 }
+
+/** Which of these jobs wait for a re-match now, and since when. */
+export async function selectAwaitingRematch(
+  db: DecisionQueryable,
+  workspaceId: string,
+  canonicalJobIds: readonly string[],
+): Promise<Array<{ canonical_job_id: string; waiting_since: Date | string | null }>> {
+  const { rows } = await db.query(
+    `SELECT canonical_job_id::text AS canonical_job_id, waiting_since
+       FROM v_job_awaiting_rematch
+      WHERE workspace_id = $1::uuid AND canonical_job_id = ANY($2::uuid[])`,
+    [workspaceId, canonicalJobIds],
+  );
+  return rows as Array<{ canonical_job_id: string; waiting_since: Date | string | null }>;
+}

@@ -60,4 +60,4 @@ export {
   type KeptOutcomeResult,
   type KeptResult,
 } from "./domain/keptOutcome.js";
-export { syncRematchWaits } from "./handlers/rematchWaits.js";
+export { markAwaitingRematch, syncRematchWaits, type AwaitingRematchMark } from "./handlers/rematchWaits.js";

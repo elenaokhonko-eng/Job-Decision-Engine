@@ -234,7 +234,7 @@ export const SHORTLIST_FIELD_LINEAGE: FieldLineageEntry[] = [
     sourceTable: "v_job_awaiting_rematch",
     sourceColumn: "canonical_job_id",
     producerStage: "124_awaiting_rematch_view.sql",
-    transformation: "True while the job holds a stored score with no current profile match",
+    transformation: "True while the job keeps a stored result until a re-match: shortlist, rejected and application rows of the API",
     nullable: false
   },
   {
