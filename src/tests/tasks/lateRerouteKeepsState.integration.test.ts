@@ -13,6 +13,7 @@ if (process.env.REQUIRE_POSTGRES_INTEGRATION === "true" && skipReal) {
   throw new Error("CI must run the late re-route tests against its PostgreSQL service.");
 }
 
+// The AI switch stays open so the worker's other steps behave as in a live pass.
 openAiWorkForSuite();
 
 let stack: PipelineStack | undefined;
