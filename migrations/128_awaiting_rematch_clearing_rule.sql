@@ -5,7 +5,8 @@
 --   DROP VIEW v_job_awaiting_rematch;
 --   run the CREATE OR REPLACE VIEW statement of migration 124;
 --   DELETE FROM schema_migrations WHERE version = '128_awaiting_rematch_clearing_rule.sql';
--- Needs migration 125 (v_job_availability_current.availability_confirmed_closed): roll this back before 125.
+-- Needs migration 125 (v_job_availability_current.availability_confirmed_closed): roll this back before 125. It also reads
+-- v_job_content_state (120): roll this back before 120.
 -- Reversing 124 as its header says drops this view too: delete this migration's ledger row as well.
 --
 -- Owner's rule: the waiting mark is cleared only by a new match, or by something real that replaces the result: a hard

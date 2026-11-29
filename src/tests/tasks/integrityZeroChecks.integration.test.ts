@@ -121,7 +121,7 @@ describe.skipIf(skipReal)("must-be-zero checks (PostgreSQL)", () => {
       "routable_verification_job_stranded", "protected_job_auto_archived", "terminal_outcome_conflict", "stage_result_older_than_rule_version",
       "lead_in_list_or_queue", "returned_lead_not_queued", "awaiting_rematch_over_limit", "closing_date_job_in_list_or_queue", "blocked_task_on_decided_job",
     ]);
-    expect(results.map((check) => check.total)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(results.map((check) => check.total)).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     expect(zeroChecksExitCode(results)).toBe(0);
     expect(zeroChecksExitCode([{ total: 0 }, { total: 2 }])).toBe(1);
   });
