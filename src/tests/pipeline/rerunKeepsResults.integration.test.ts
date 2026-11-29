@@ -241,6 +241,38 @@ describe.skipIf(skipReal)("a re-run never clears a result (PostgreSQL)", { timeo
     expect(await latestDecision(target)).toMatchObject({ decider_version: DECIDER_VERSION, eligibility, outcome });
   });
 
+  const passClosingDate = (target: StackJob, interval: string) =>
+    s().db.query(`UPDATE job_versions SET source_expires_at = NOW() + $2::interval WHERE canonical_job_id = $1`,
+      [target.canonicalJobId, interval]);
+  const availabilityCheck = async (target: StackJob) =>
+    (await s().db.query<{ readiness: any }>(
+      `SELECT d.readiness_json AS readiness FROM canonical_jobs c JOIN deterministic_decisions d ON d.id = c.latest_deterministic_decision_id
+        WHERE c.id = $1`, [target.canonicalJobId])).rows[0]!.readiness.checks.find((check: any) => check.key === "AVAILABILITY");
+
+  it("a passed closing date needs verification and never changes a stored outcome to Skip", async () => {
+    const target = await waitingJob("closing-date-passed");
+    await passClosingDate(target, "-1 hour");
+    expect((await decide(target)).errors).toBe(0);
+    expect(await stored(target)).toMatchObject({ score: 0.9, eligibility: "ELIGIBLE", outcome: "PRIORITY" });
+    expect(await availabilityCheck(target)).toMatchObject({ status: "NEEDS_VERIFICATION", reason_code: "CLOSING_DATE_PASSED" });
+  });
+
+  it("a date passing after a decision writes a new decision, and a readiness result does not outlive a date ahead", async () => {
+    const target = await waitingJob("closing-date-ahead");
+    await s().db.query(
+      `UPDATE job_versions SET availability_status = 'OPEN', availability_verified_at = NOW(),
+              availability_recheck_at = NOW() + INTERVAL '7 days', source_expires_at = NOW() + INTERVAL '2 days'
+        WHERE canonical_job_id = $1`, [target.canonicalJobId]);
+    // The stored source evidence, when there is one, states its own window; the job version's is used otherwise.
+    expect((await decide(target)).errors).toBe(0);
+    const ahead = await availabilityCheck(target);
+    expect(new Date(ahead.expires_at).getTime()).toBeLessThanOrEqual(Date.now() + 2 * 24 * 3_600_000);
+    await passClosingDate(target, "-1 hour");
+    expect(await decide(target)).toMatchObject({ errors: 0, decisionsInserted: 1 });
+    expect(await availabilityCheck(target)).toMatchObject({ reason_code: "CLOSING_DATE_PASSED" });
+    expect(await stored(target)).toMatchObject({ eligibility: "ELIGIBLE", outcome: "PRIORITY" });
+  });
+
   it("a real hard reject by the gate clears the stored score and ends at Skip", async () => {
     const target = await waitingJob("hard-reject");
     await s().db.query(`UPDATE canonical_jobs SET workplace_type = 'ONSITE', location = 'London', location_summary = 'London' WHERE id = $1`,

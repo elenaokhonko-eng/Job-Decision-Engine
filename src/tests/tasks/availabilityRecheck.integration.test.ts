@@ -299,6 +299,36 @@ describe.skipIf(skipReal)("RECHECK_AVAILABILITY (PostgreSQL)", () => {
     expect(again).toMatchObject({ candidates: 1, inserted: 0, existing: 1 });
   });
 
+  it("a passed closing date queues a re-check, closes nothing, and an open read after the date supersedes it", async () => {
+    const stillOpen = await createJob({ windowEndedDaysAgo: -3 });
+    const neverVerified = await createJob({ windowEndedDaysAgo: null });
+    const closed = await createJob({ windowEndedDaysAgo: 1 });
+    await db().query(`UPDATE job_versions SET availability_status = 'CLOSED' WHERE id = $1`, [closed.jobVersionId]);
+    const all = [stillOpen, neverVerified, closed];
+    for (const job of all) {
+      await db().query(`UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '2 hours' WHERE id = $1`, [job.jobVersionId]);
+    }
+    const scope = { jobVersionIds: all.map((job) => job.jobVersionId) };
+
+    expect(await availabilityState(stillOpen)).toBe("UNKNOWN");
+    expect(await seedAvailabilityRechecks(db(), ctx(), scope)).toMatchObject({ candidates: 2, inserted: 2 });
+    expect(await pendingTasks(closed, "RECHECK_AVAILABILITY")).toHaveLength(0);
+    expect(await seedAvailabilityRechecks(db(), ctx(), scope)).toMatchObject({ inserted: 0, existing: 2 });
+
+    const page = (result: JobContentResult) => deps({ now: new Date(), fetchJobContent: async () => result });
+    // A read that cannot tell neither closes the job nor supersedes the date.
+    await runAvailabilityRecheck(db(), ctx(), payload(neverVerified), null, page({ kind: "BLOCKED", reason: "BOT_BLOCKED" }));
+    expect(await availabilityState(neverVerified)).toBe("UNKNOWN");
+    // Seeding again finds the retry already queued under the same key and payload.
+    await seedAvailabilityRechecks(db(), ctx(), { jobVersionIds: [neverVerified.jobVersionId] });
+    expect(new Set((await pendingTasks(neverVerified, "RECHECK_AVAILABILITY")).map((task) => task.task_key)).size)
+      .toBe((await pendingTasks(neverVerified, "RECHECK_AVAILABILITY")).length);
+
+    await runAvailabilityRecheck(db(), ctx(), payload(stillOpen), null, page(pageComplete("OPEN")));
+    expect(await availabilityState(stillOpen)).toBe("OPEN");
+    expect(await seedAvailabilityRechecks(db(), ctx(), { jobVersionIds: [stillOpen.jobVersionId] })).toMatchObject({ candidates: 0 });
+  });
+
   it("feed read: absent once waits a day; absent twice in a row closes; the job is hidden, not archived", async () => {
     const job = await createJob({ windowEndedDaysAgo: 1 });
     const other = { id: "someone-else", title: "Another Role", location: { name: "Singapore" }, absolute_url: "https://boards.greenhouse.io/recheck-board/jobs/other", content: "Another synthetic posting with enough text to be valid.", status: "active" };

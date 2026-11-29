@@ -274,6 +274,18 @@ describe.skipIf(skipReal)("review lists on the read models", () => {
       [ids.byHandExpired],
     );
     // The full text is stored, and almost all of it is a link: the sheet could not show this posting.
+    // A passed closing date with a live second record, and one a later re-check confirmed open.
+    await seed("lapsed", { company: "Example Lapsed Co Pte Ltd", title: "zorblat software engineer" });
+    await seed("lapsedTwin", { company: "Example Lapsed Co", title: "zorblat software engineer" });
+    await seed("reconfirmed", { company: "Example Reconfirmed Co", title: "zorblat software engineer" });
+    for (const name of ["lapsed", "reconfirmed"]) {
+      await pool.query(
+        `UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 day'
+          WHERE id = (SELECT latest_job_version_id FROM canonical_jobs WHERE id = $1)`,
+        [ids[name]],
+      );
+    }
+    await checkEvent("reconfirmed", "MARK_OPEN", {});
     await seed("mostlyLink", {
       company: "Example Link Only Co", title: "tovrik data scientist",
       description: `Apply: https://quindle.example.test/${"a/".repeat(200)}`,
@@ -297,7 +309,7 @@ describe.skipIf(skipReal)("review lists on the read models", () => {
     const software = result.lists.byType.find((list) => list.type.key === "ALPHA")!;
     ids.byHandPosting = software.jobs.find((job) => job.id === ids.byHand || job.id === ids.byHandTwin)!.id;
     expect(software.jobs.map((job) => job.id).sort())
-      .toEqual(["best", "second", "noScore", "saved", "linkedIn", "oldSavedTwin", "checked", "byHandPosting", "byHandAlone", "reopened"].concat(OPEN_FACTS.map(([name]) => name)).map((name) => ids[name]).sort());
+      .toEqual(["best", "second", "noScore", "saved", "linkedIn", "oldSavedTwin", "checked", "byHandPosting", "byHandAlone", "reopened", "reconfirmed"].concat(OPEN_FACTS.map(([name]) => name)).map((name) => ids[name]).sort());
     // Preferred sector first, then top-K from the stored similarity, then no score.
     expect(software.jobs.slice(0, 2).map((job) => job.id)).toEqual([ids.best, ids.second]);
     expect(software.jobs.at(-1)!.id).toBe(ids.noScore);
@@ -309,7 +321,7 @@ describe.skipIf(skipReal)("review lists on the read models", () => {
     expect(byId.get(ids.linkedIn!)).toMatchObject({ saved: false, linkedInOnly: true });
     expect(result.lists.overall.map((job) => job.id)).toContain(ids.saved);
 
-    expect(result.excluded).toMatchObject({ LEAD: 1, KNOWN_CLOSED: 7, NOT_GATE_PASSED: 1, NO_FULL_TEXT: 3 });
+    expect(result.excluded).toMatchObject({ LEAD: 1, KNOWN_CLOSED: 6, CLOSING_DATE_PASSED: 2, NOT_GATE_PASSED: 1, NO_FULL_TEXT: 3 });
     expect(result.dropped).toMatchObject({ rated: 2, neverSector: 1 });
     expect(result.lists.byType.find((list) => list.type.key === "BETA")!.jobs.map((job) => job.id).sort())
       .toEqual([ids.placeholder, ids.unlisted].sort());
@@ -350,6 +362,16 @@ describe.skipIf(skipReal)("review lists on the read models", () => {
     expect(result.excluded.NOT_GATE_PASSED).toBe(1);
   });
 
+  it("hides a passed closing date, with its other records, without calling it closed", async () => {
+    const result = await run();
+    const listed = result.postings.map((job) => job.id);
+    for (const name of ["lapsed", "lapsedTwin", "byHandExpired"]) {
+      expect(listed).not.toContain(ids[name]);
+      expect(result.closedIds).not.toContain(ids[name]);
+    }
+    expect(listed).toContain(ids.reconfirmed);
+  });
+
   it("names the closed records, for the draft to report", async () => {
     const result = await run();
     expect(result.closedIds).toEqual(expect.arrayContaining([ids.closed, ids.shut, ids.shutTwin, ids.longGone, ids.longGoneTwin]));
@@ -362,12 +384,12 @@ describe.skipIf(skipReal)("review lists on the read models", () => {
     // The posting with a live second record stays, and so does the one without: neither closure is confirmed.
     expect(posting).toBeDefined();
     expect(result.postings.find((job) => job.id === ids.byHandAlone)).toMatchObject({ availability: "UNKNOWN" });
-    expect([...result.checkByHandIds].sort()).toEqual([ids.byHand, ids.byHandAlone, ids.reopened].sort());
+    expect([...result.checkByHandIds].sort()).toEqual([ids.byHand, ids.byHandAlone, ids.byHandExpired, ids.reopened].sort());
     expect(result.closedIds).not.toContain(ids.byHandAlone);
     expect(result.closedIds).not.toContain(ids.byHand);
     expect(result.closedIds).not.toContain(ids.byHandTwin);
     const listed = result.postings.map((job) => job.id);
-    for (const name of ["confirmed", "byHandThenSource", "byHandExpired", "byHandThenRead", "readThenByHand"]) {
+    for (const name of ["confirmed", "byHandThenSource", "byHandThenRead", "readThenByHand"]) {
       expect(listed).not.toContain(ids[name]);
       expect(result.closedIds).toContain(ids[name]);
     }

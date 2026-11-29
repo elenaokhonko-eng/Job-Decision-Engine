@@ -432,6 +432,7 @@ export async function runRecommendationDecider(
       source_published_at: Date | string | null;
       source_updated_at: Date | string | null;
       source_expires_at: Date | string | null;
+      availability_open_read_at: Date | string | null;
       reposted_at: Date | string | null;
       freshness_basis: string | null;
       availability_status: "OPEN" | "CLOSED" | "UNKNOWN" | null;
@@ -496,6 +497,9 @@ export async function runRecommendationDecider(
         lv.source_published_at,
         lv.source_updated_at,
         lv.source_expires_at,
+        (SELECT MAX(open_read.occurred_at) FROM job_availability_recheck_events open_read
+          WHERE open_read.workspace_id = c.workspace_id AND open_read.canonical_job_id = c.id
+            AND open_read.job_version_id = lv.id AND open_read.decision = 'MARK_OPEN') AS availability_open_read_at,
         lv.reposted_at,
         lv.freshness_basis,
         lv.availability_status,
@@ -857,39 +861,51 @@ export async function runRecommendationDecider(
         const availabilityExpiresAt = sourceEvidence
           ? sourceEvidence.availability.expires_at
           : asIso(job.availability_recheck_at);
-        const { current: availabilityCurrent, postingExpired } = assessAvailability({
+        const closingDate = asIso(job.source_expires_at);
+        const { current: availabilityCurrent, closingDatePassed } = assessAvailability({
           status: availabilityStatus,
           verifiedAt: availabilityVerifiedAt,
           expiresAt: availabilityExpiresAt,
-          sourceExpiresAt: asIso(job.source_expires_at),
+          sourceExpiresAt: closingDate,
+          openReadAt: asIso(job.availability_open_read_at),
         }, now);
+        const closingDateIsPast = closingDate !== null && new Date(closingDate).getTime() <= now.getTime();
+        // A readiness result must not outlive a closing date that is still ahead.
+        const availabilityCheckExpiresAt = closingDate !== null && !closingDateIsPast
+          && (availabilityExpiresAt === null || new Date(closingDate).getTime() < new Date(availabilityExpiresAt).getTime())
+          ? closingDate
+          : availabilityExpiresAt;
         const availabilityVerificationRevision = availabilityVerifiedAt
           ? sha256Json({
               status: availabilityStatus,
               verified_at: availabilityVerifiedAt,
               expires_at: availabilityExpiresAt,
               verification_method: sourceEvidence?.availability.verification_method ?? null,
+              // Added only once the date is past, so a date passing (or being superseded) is a new decision context.
+              ...(closingDateIsPast ? { closing_date_passed: closingDatePassed } : {}),
             })
           : null;
         readinessChecks.push(readinessCheck(
           "AVAILABILITY",
-          postingExpired || availabilityStatus === "CLOSED" ? "BLOCKED" : availabilityCurrent ? "MET" : "NEEDS_VERIFICATION",
-          postingExpired
-            ? "The authoritative source expiry date has passed."
-            : availabilityStatus === "CLOSED"
-              ? "The source currently marks this posting closed."
+          availabilityStatus === "CLOSED" ? "BLOCKED" : availabilityCurrent ? "MET" : "NEEDS_VERIFICATION",
+          availabilityStatus === "CLOSED"
+            ? "The source currently marks this posting closed."
+            : closingDatePassed
+              ? "The source closing date has passed; the posting has not been re-checked since."
               : availabilityCurrent
                 ? "Employer/source availability evidence is current."
                 : "Open status is missing or its verification TTL has expired.",
           readinessAssessedAt,
           {
-            reasonCode: postingExpired || availabilityStatus === "CLOSED" ? "JOB_NOT_OPEN" : availabilityCurrent ? null : "AVAILABILITY_NOT_VERIFIED",
+            reasonCode: availabilityStatus === "CLOSED" ? "JOB_NOT_OPEN"
+              : closingDatePassed ? "CLOSING_DATE_PASSED"
+                : availabilityCurrent ? null : "AVAILABILITY_NOT_VERIFIED",
             evidenceKeys: [
               ...(sourceEvidence?.availability.evidence.map((item) => item.evidence_key) ?? []),
               ...(availabilityVerificationRevision ? [`availability_verification_revision:${availabilityVerificationRevision}`] : []),
             ],
             policyReference: `availability_verification_v1:${availabilityVerifiedAt ?? "unknown"}:${availabilityExpiresAt ?? "unknown"}`,
-            expiresAt: availabilityExpiresAt,
+            expiresAt: availabilityCheckExpiresAt,
           },
         ));
 

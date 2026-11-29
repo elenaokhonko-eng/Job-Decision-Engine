@@ -29,7 +29,7 @@ export const BLIND_REVIEW_EXCLUSIONS = [
   "ARCHIVED", "TEST_FIXTURE", "NOT_GATE_PASSED", "MANUALLY_REMOVED", "SAVED_BY_USER", "HAS_APPLICATION", "ALREADY_LABELLED",
   "SAME_POSTING_AS_SAVED_APPLIED_OR_LABELLED", "LINKEDIN", "LEAD_JOB_BOARD_OR_AGGREGATOR", "AWAITING_CONTENT",
   "NO_POSTING_LINK", "NO_CURRENT_TOPK_MATCH",
-  "AWAITING_RECOMPUTE", "CONFIRMED_CLOSED", "NOT_VERIFIED_OPEN_ON_DRAW_DATE", "DUPLICATE_POSTING",
+  "AWAITING_RECOMPUTE", "CONFIRMED_CLOSED", "CLOSING_DATE_PASSED", "NOT_VERIFIED_OPEN_ON_DRAW_DATE", "DUPLICATE_POSTING",
 ] as const;
 export type BlindReviewExclusion = (typeof BLIND_REVIEW_EXCLUSIONS)[number];
 
@@ -50,6 +50,8 @@ export interface BlindReviewFacts {
   currentTopKMatch: boolean;
   awaitingRecompute: boolean;
   confirmedClosed: boolean;
+  /** A passed closing date that no re-check has superseded: left out, not as closed. */
+  closingDatePassed: boolean;
   availabilityCurrent: boolean;
   availabilityVerifiedAt: Date | null;
 }
@@ -70,6 +72,7 @@ export function blindReviewExclusion(facts: BlindReviewFacts, now: Date): BlindR
   if (!facts.currentTopKMatch) return "NO_CURRENT_TOPK_MATCH";
   if (facts.awaitingRecompute) return "AWAITING_RECOMPUTE";
   if (facts.confirmedClosed) return "CONFIRMED_CLOSED";
+  if (facts.closingDatePassed) return "CLOSING_DATE_PASSED";
   // Never verified, window run out, or verified on another day.
   if (!facts.availabilityCurrent || !verifiedOnReviewDate(facts.availabilityVerifiedAt, now)) return "NOT_VERIFIED_OPEN_ON_DRAW_DATE";
   return null;

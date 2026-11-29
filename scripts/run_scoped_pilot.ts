@@ -389,7 +389,7 @@ async function loadPilotTarget(
     throw new Error("The selected job already has application or document history.");
   }
   if (target.source_expires_at && new Date(target.source_expires_at).getTime() <= Date.now()) {
-    throw new Error("The selected job version has expired and cannot be used for a positive pilot.");
+    throw new Error("The selected job version's closing date has passed; it cannot be used for a positive pilot.");
   }
   return target;
 }

@@ -13,7 +13,8 @@
 // v5: posting age no longer blocks or holds application readiness (owner decision 2026-11-27).
 // v6: a re-run never clears a result (owner decision): a job without a current match keeps its stored score and
 // outcome, lowered only by facts that do not depend on the score.
-export const DECIDER_VERSION = "recommendation_decider_v6" as const;
+// v7: a passed closing date is not a closure (owner decision): it needs verification and never changes the outcome.
+export const DECIDER_VERSION = "recommendation_decider_v7" as const;
 
 /** SQL (alias `c` = canonical_jobs) true when the job's latest decision was made by another decider version. */
 export function deciderVersionRefreshSql(canonicalAlias = "c", options: { includeTestFixtures?: boolean } = {}): string {
