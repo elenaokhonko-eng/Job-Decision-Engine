@@ -451,6 +451,18 @@ describe.skipIf(skipReal)("review lists on the read models", () => {
     expect(seenIdentities).toEqual([{ databaseName: rows[0]!.name, branchId: null }]);
   });
 
+  it("marks a record that waits for a re-match, and no other", async () => {
+    const waiting = await seed("waiting-mark", { company: "Synthetic Zebra Works", title: "zebra buoy keeper" });
+    await pool.query(
+      `UPDATE canonical_jobs SET recommendation_requirement_score = 0.5, recommendation_outcome = 'REVIEW',
+              recommendation_eligibility = 'ELIGIBLE', latest_match_run_id = NULL WHERE id = $1`,
+      [waiting],
+    );
+    const records = await selectReviewJobs(pool, workspace.workspaceId, []);
+    expect(records.filter((record) => record.awaiting_rematch).map((record) => record.id)).toEqual([waiting]);
+    await pool.query("UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED' WHERE id = $1", [waiting]);
+  });
+
   it("reads archived records without their description and does not count them as excluded", async () => {
     const records = await selectReviewJobs(pool, workspace.workspaceId, []);
     const byId = new Map(records.map((record) => [record.id, record]));

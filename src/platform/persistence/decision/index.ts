@@ -24,6 +24,8 @@ export interface ReviewJobRow {
   availability_state: string | null;
   /** The closed state rests only on a manual check that read it from page wording and asked for it to be checked by hand. */
   closed_by_page_wording_only: boolean;
+  /** The job keeps a stored result until a re-match (v_job_awaiting_rematch). */
+  awaiting_rematch: boolean;
   description: string | null;
   identity_hashes: Array<string | null> | null;
 }
@@ -72,6 +74,8 @@ export async function selectReviewJobs(
                       WHERE seen.workspace_id = job.workspace_id AND seen.canonical_job_id = job.id
                         AND seen.job_version_id = version.id AND seen.decision = 'MARK_OPEN'), '-infinity'::timestamptz))
             ) IS TRUE AS closed_by_page_wording_only,
+            EXISTS (SELECT 1 FROM v_job_awaiting_rematch waiting
+                     WHERE waiting.workspace_id = job.workspace_id AND waiting.canonical_job_id = job.id) AS awaiting_rematch,
             CASE WHEN job.archived_at IS NULL THEN version.description_text END AS description,
             (SELECT ARRAY_AGG(any_version.source_posting_identity_hash) FROM job_versions any_version
               WHERE any_version.workspace_id = job.workspace_id AND any_version.canonical_job_id = job.id) AS identity_hashes

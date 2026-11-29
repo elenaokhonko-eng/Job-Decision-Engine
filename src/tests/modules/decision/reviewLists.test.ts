@@ -705,6 +705,26 @@ describe("command", () => {
   });
 });
 
+describe("waiting jobs", () => {
+  it("are marked on the sheet, in the reveal and in the counts, and no other job is", () => {
+    const lists = buildReviewLists(design, [job("h", { awaitingRematch: true })]);
+    const sheet = renderReviewSheet(lists, "s");
+    expect(sheet).toContain("\n    Awaiting re-match: yes\n");
+    expect(renderReviewSheet(buildReviewLists(design, [job("h")]), "s")).not.toContain("Awaiting re-match");
+    const key = buildReviewKey(lists, { name: "n", createdAt: "2026-01-05T00:00:00.000Z", seed: "s" });
+    const { details } = openReviewKey(JSON.stringify(key));
+    const revealed = renderReveal(sheet.replace("Answer (Y or N): ", "Answer (Y or N): Y"), details);
+    expect(revealed.text).toContain(" - awaiting re-match |");
+    const text = formatReviewSummary({
+      lists, textNotShown: { byRoleType: {}, saved: 0, unsaved: 0 }, withoutFullText: { byRoleType: {}, saved: 0, unsaved: 0 },
+      closedIds: [], checkByHandIds: [], eligible: 1,dropped: { rated: 0, dismissed: 0, duplicate: 0, neverRole: 0, neverSector: 0 }, ratedNotFound: 0, withoutTopK: 0,
+      postings: [job("h", { awaitingRematch: true })], leads: { total: 0, source: "READ_MODEL" as const },
+      excluded: { ARCHIVED_OR_FIXTURE: 0, MANUALLY_REMOVED_OR_REJECTED: 0, NOT_GATE_PASSED: 0, NO_FULL_TEXT: 0, NO_LINK: 0, LEAD: 0, KNOWN_CLOSED: 0, TEXT_CANNOT_BE_SHOWN: 0 },
+    });
+    expect(text).toContain("awaiting re-match: of eligible postings=1 of listed jobs=1");
+  });
+});
+
 describe("environment files", () => {
   it("are loaded by nothing the command imports", () => {
     const graph = buildImportGraph(listSourceFiles(process.cwd()));

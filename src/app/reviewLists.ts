@@ -210,6 +210,7 @@ export function formatReviewSummary(result: ReviewListResult): string {
     `left out because the sheet cannot show the text (empty after cleaning, or over ${MAX_REMOVED_SHARE * 100}% removed), by role type: ${counts(textNotShown.byRoleType) || "none"} (saved=${textNotShown.saved} not saved=${textNotShown.unsaved})`,
     ...lists.byType.map((list) => `list ${list.type.key}: eligible=${list.eligible} listed=${list.jobs.length}`),
     `overall: listed=${lists.overall.length}`,
+    `awaiting re-match: of eligible postings=${result.postings.filter((job) => job.awaitingRematch).length} of listed jobs=${new Set([...lists.byType.flatMap((list) => list.jobs), ...lists.overall, ...lists.comparison].filter((job) => job.awaitingRematch).map((job) => job.id)).size}`,
     `comparison: listed=${lists.comparison.length} unknown role=${lists.comparison.filter((job) => job.classification.roleType === null).length} other=${lists.comparison.filter((job) => job.classification.roleType !== null).length}`,
   ].join("\n");
 }

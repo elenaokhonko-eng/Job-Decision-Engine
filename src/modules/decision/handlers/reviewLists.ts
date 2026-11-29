@@ -248,6 +248,7 @@ export async function buildReviewListsFromStore(db: DecisionQueryable, input: Re
         sourceLinks: urls,
         unconfirmed: job.gate_decision === "NEEDS_VERIFICATION" ? unconfirmedLabels(job.gate_codes) : [],
         workMode: knownWorkMode(job.workplace_type),
+        awaitingRematch: job.awaiting_rematch === true,
         classification: classifyJob(design, input.companyTags, {
           title,
           company: job.company_name,
