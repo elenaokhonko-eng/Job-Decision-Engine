@@ -7,6 +7,7 @@ import pg from "pg";
 
 import { runMigrations } from "../../db/migrate.js";
 import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
+import { CLOSING_DATE_STREAMLIT_LISTS, closingDateJobsInListOrQueue } from "../../tasks/integrityZeroChecks.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
 
 // Runs the Streamlit Review, Verify-then-apply, Track and Apply Now read-model
@@ -292,6 +293,21 @@ function rowFor<T extends { canonical_job_id: string }>(rows: readonly T[], cano
 }
 
 describe.skipIf(skipReal)("Streamlit review and verification read-model queries (PostgreSQL)", () => {
+  // Defined here, run after the seeding of the first test through its own seed: a passed closing date hides.
+  const passedDate = async () => {
+    const database = db();
+    const { workspaceId } = workspace();
+    const job = await seedJob({ title: "closing date fixture", gate: "NEEDS_VERIFICATION", gateCodes: ["GATE_UNKNOWN_WORK_MODE"],
+      eligibility: "VERIFY", outcome: "REVIEW", readiness: "NEEDS_VERIFICATION" });
+    const listed = async (name: string) =>
+      (await database.query<{ canonical_job_id: string }>(streamlitQuery(name), [workspaceId])).rows
+        .some((row) => row.canonical_job_id === job.canonicalJobId);
+    const hiddenCount = async () =>
+      (await database.query<{ awaiting_count: number }>(streamlitQuery("VERIFY_HIDDEN_BY_CLOSING_DATE_COUNT_QUERY"), [workspaceId]))
+        .rows[0]!.awaiting_count;
+    return { database, workspaceId, job, listed, hiddenCount };
+  };
+
   beforeAll(async () => {
     pool = new pg.Pool(pgConnectionConfig(databaseUrl));
     client = await pool.connect();
@@ -608,5 +624,21 @@ describe.skipIf(skipReal)("Streamlit review and verification read-model queries 
     const mine = rows.filter((row) => ids.includes(row.canonical_job_id));
     expect(mine.map((row) => Number(row.overall_rank_score))).toEqual([90, 75, 75, 60]); // no hidden tie: ranks really differ
     expect(mine.map((row) => row.canonical_job_id)).toEqual([highRankLowAdjusted, tiedLowRaw, tiedHighRaw, lowRankHighAdjusted]);
+  });
+
+  it("a passed closing date leaves Verify then apply, is counted there, and the zero check sees a list that shows it", async () => {
+    const { database, workspaceId, job, listed, hiddenCount } = await passedDate();
+    expect(await listed("VERIFY_THEN_APPLY_JOBS_QUERY")).toBe(true);
+    expect(await hiddenCount()).toBe(0);
+
+    await database.query(`UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [job.jobVersionId]);
+    for (const name of CLOSING_DATE_STREAMLIT_LISTS) expect(await listed(name), name).toBe(false);
+    expect(await hiddenCount()).toBe(1);
+    expect((await closingDateJobsInListOrQueue(database, workspaceId)).total).toBe(0);
+
+    // A list without the exclusion is caught.
+    const source = readFileSync(streamlitAppPath, "utf8").replaceAll("AND hidden.availability_closing_date_passed", "AND FALSE");
+    const broken = await closingDateJobsInListOrQueue(database, workspaceId, source);
+    expect(broken.sample).toEqual([`VERIFY_THEN_APPLY_JOBS_QUERY:${job.canonicalJobId}`]);
   });
 });

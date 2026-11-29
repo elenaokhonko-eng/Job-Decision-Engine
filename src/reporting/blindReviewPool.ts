@@ -150,7 +150,7 @@ export async function loadBlindReviewPool(
             mr.id IS NOT NULL AS current_topk_match,
             COALESCE(cj.recommendation_outcome IS NOT NULL
                      AND COALESCE(cj.processing_state, cj.processing_status) IN ('PREQUALIFIED','NEEDS_VERIFICATION','RAW_STAGED','GATE_PASSED','LANE_ROUTED'), FALSE) AS awaiting_recompute,
-            av.availability_state IS NOT DISTINCT FROM 'CLOSED' AS confirmed_closed,
+            av.availability_confirmed_closed IS TRUE AS confirmed_closed,
             av.availability_current IS TRUE AS availability_current,
             av.availability_closing_date_passed IS TRUE AS closing_date_passed,
             av.availability_verified_at,

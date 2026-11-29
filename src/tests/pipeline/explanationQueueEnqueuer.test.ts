@@ -12,6 +12,7 @@ vi.mock("../../pipeline/laneConfigLoader.js", () => ({
 // The lead lookup (v_job_lead_state) is covered against PostgreSQL; here no job is a lead.
 vi.mock("../../modules/catalog/index.js", () => ({
   listLeadJobIds: vi.fn(async () => []),
+  listClosingDatePassedJobIds: vi.fn(async () => []),
 }));
 
 vi.mock("pg", () => {

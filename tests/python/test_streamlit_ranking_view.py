@@ -252,6 +252,7 @@ def test_the_app_marks_waiting_jobs_in_every_count_it_shows():
         "count_with_waiting(metric_value, waiting_counts.get(bucket_key, 0))",
         'st.subheader(f"{workspace_category} ({category_label})")',
         "count_with_waiting(awaiting_recheck, hidden_waiting)",
+        "count_with_waiting(closing_date_hidden, closing_date_waiting)",
         "count_with_waiting(track_awaiting_recheck, track_hidden_waiting)",
         "support_count_label = count_with_waiting(",
         "count_with_waiting(len(active_jobs), waiting_among(active_jobs))",

@@ -5,7 +5,7 @@ import pg from "pg";
 
 import { runMigrations } from "../../db/migrate.js";
 import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
-import type { JobContentResult } from "../../ingestion/jobContentFetcher.js";
+import { fetchJobContent, type JobContentResult } from "../../ingestion/jobContentFetcher.js";
 import { refreshCanonicalJobSourceEvidence } from "../../ingestion/sourceEvidenceRefresh.js";
 import { generateContentHash } from "../../services/criteria.js";
 import { buildJobSourceEvidence } from "../../ingestion/jobSourceEvidence.js";
@@ -336,6 +336,83 @@ describe.skipIf(skipReal)("RECHECK_AVAILABILITY (PostgreSQL)", () => {
     );
     expect(decided.rows).toEqual([{ reason: null, status: "MET" }]);
     expect(await seedAvailabilityRechecks(db(), ctx(), { jobVersionIds: [stillOpen.jobVersionId] })).toMatchObject({ candidates: 0 });
+  });
+
+  it("the cycle of a passed date starts when the job became due, the earlier of the date and a lapsed window", async () => {
+    const dateOnly = await createJob({ windowEndedDaysAgo: null });
+    const windowFirst = await createJob({ windowEndedDaysAgo: 3 });
+    for (const job of [dateOnly, windowFirst]) {
+      await db().query(`UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 day' WHERE id = $1`, [job.jobVersionId]);
+    }
+    await seedAvailabilityRechecks(db(), ctx(), { jobVersionIds: [dateOnly.jobVersionId, windowFirst.jobVersionId] });
+    const stored = async (job: Fixture) => (await db().query<{ source_expires_at: Date; availability_recheck_at: Date | null }>(
+      `SELECT source_expires_at, availability_recheck_at FROM job_versions WHERE id = $1`, [job.jobVersionId])).rows[0]!;
+    const cycle = async (job: Fixture) => (await pendingTasks(job, "RECHECK_AVAILABILITY"))[0]!.payload.cycle_started_at;
+    expect(await cycle(dateOnly)).toBe((await stored(dateOnly)).source_expires_at.toISOString());
+    expect(await cycle(windowFirst)).toBe((await stored(windowFirst)).availability_recheck_at!.toISOString());
+  });
+
+  it.each([
+    ["LinkedIn", "https://www.linkedin.com/jobs/view/4900000101"],
+    ["MyCareersFuture", "https://www.mycareersfuture.gov.sg/job/information-technology/synthetic-0000"],
+    ["a wrapped LinkedIn link", "https://www.google.com/url?q=https%3A%2F%2Fsg.linkedin.com%2Fjobs%2Fview%2F1"],
+  ])("%s is never queued and never requested, and counts as no failed read", async (_label, link) => {
+    const job = await createJob({ windowEndedDaysAgo: 2, pluginKey: "manual_import", sourceName: "MANUAL_IMPORT" });
+    await db().query(`UPDATE raw_job_observations SET source_url = $2, canonical_apply_url = $2 WHERE id = $1`, [job.observationId, link]);
+    await db().query(`UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 day' WHERE id = $1`, [job.jobVersionId]);
+    expect(await seedAvailabilityRechecks(db(), ctx(), { jobVersionIds: [job.jobVersionId] })).toMatchObject({ candidates: 0, inserted: 0 });
+
+    // A task queued before this rule: no request (the reader would throw), no event, no next read.
+    expect(await runAvailabilityRecheck(db(), ctx(), payload(job), null, deps({ now: new Date() })))
+      .toEqual({ status: "SKIPPED", reason: "LINK_NOT_READ" });
+    expect(await events(job)).toEqual([]);
+    expect(await pendingTasks(job, "RECHECK_AVAILABILITY")).toHaveLength(0);
+    expect((await archiveInfo(job)).archived).toBe(false);
+    expect(await availabilityState(job)).toBe("UNKNOWN");
+  });
+
+  it("a redirect to LinkedIn is not followed, and counts as no failed read", async () => {
+    const job = await createJob({ windowEndedDaysAgo: 2, pluginKey: "manual_import", sourceName: "MANUAL_IMPORT" });
+    const link = `https://careers.example.com/jobs/${job.observationId}`;
+    await db().query(`UPDATE raw_job_observations SET source_url = $2, canonical_apply_url = $2 WHERE id = $1`, [job.observationId, link]);
+    const requested: string[] = [];
+    const result = await runAvailabilityRecheck(db(), ctx(), payload(job), null, deps({
+      now: new Date(),
+      fetchJobContent,
+      pageFetcherDependencies: {
+        resolveAddresses: async () => [{ address: "93.184.216.34", family: 4 }],
+        fetchOnce: async (url) => {
+          requested.push(url.toString());
+          return { status: 302, headers: { location: "https://www.linkedin.com/jobs/view/4900000102" }, body: Buffer.from(""), url: url.toString() };
+        },
+      },
+    }));
+    expect(result).toEqual({ status: "SKIPPED", reason: "LINK_NOT_READ" });
+    expect(requested).toEqual([link]);
+    expect(await events(job)).toEqual([]);
+  });
+
+  it("a passed closing date never archives for being unreadable: the job stays hidden and is read again later", async () => {
+    const job = await createJob({ windowEndedDaysAgo: 1 });
+    const control = await createJob({ windowEndedDaysAgo: 1 });
+    await db().query(`UPDATE job_versions SET source_expires_at = $2 WHERE id = $1`, [job.jobVersionId, at(-1)]);
+    const unreadable = (day: number) => deps({ now: at(day), fetchJobContent: async () => ({ kind: "BLOCKED", reason: "BOT_BLOCKED" }) });
+    const last: Array<Awaited<ReturnType<typeof runAvailabilityRecheck>>> = [];
+    for (const target of [job, control]) {
+      let result: Awaited<ReturnType<typeof runAvailabilityRecheck>> | null = null;
+      for (let day = 0; day < 4; day += 1) {
+        await healthSignal(at(day));
+        result = await runAvailabilityRecheck(db(), ctx(), payload(target), null, unreadable(day));
+      }
+      last.push(result!);
+    }
+    expect(last[0]).toMatchObject({ action: "RETRY_LATER", nextTaskQueued: true });
+    expect((last[0] as { reasonCode: string }).reasonCode).toContain("KEPT:CLOSING_DATE_PASSED");
+    expect((await archiveInfo(job)).archived).toBe(false);
+    expect(await availabilityState(job)).toBe("UNKNOWN");
+    // Positive control: the same reads archive a job with no closing date.
+    expect(last[1]).toMatchObject({ action: "ARCHIVE_NOT_CONFIRMABLE" });
+    expect((await archiveInfo(control)).archived).toBe(true);
   });
 
   it("feed read: absent once waits a day; absent twice in a row closes; the job is hidden, not archived", async () => {

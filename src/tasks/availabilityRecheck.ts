@@ -11,7 +11,12 @@
  *               v_job_availability_current. Nothing is archived or deleted.
  *
  * A passed closing date is not a closure: it hides the job and queues a read here, and only that read
- * can close it. A read that confirms the posting open after the date supersedes the date.
+ * can close it. A read that confirms the posting open after the date supersedes the date. While the date
+ * stands, a posting that cannot be read is never archived for it: it stays hidden and is read again later.
+ *
+ * The automatic read never requests a link the manual check never requests (src/ingestion/availabilityCheckLinks.ts:
+ * LinkedIn, MyCareersFuture and the other aggregators, job boards), redirects included. Such a job is not queued; a
+ * task already queued ends without an event, so it counts as no read and no failure, and the job stays hidden.
  *   CANNOT TELL / WAIT -> the next read is queued (one day later); after 3 retries, or at day 10 of the
  *               cycle, the job is archived as POSTING_NOT_CONFIRMABLE through the archive service.
  *               A job the owner saved or applied to, or that a hold covers, is never auto-archived.
@@ -45,7 +50,9 @@ import {
   type RecheckReadKind,
   type RecheckReadOutcome,
 } from "../decision/availabilityRecheck.js";
+import { assessAvailability } from "../decision/availability.js";
 import { structuredWorkModeFromObservation, workdayRemoteTypeFromPayload } from "../decision/structuredWorkMode.js";
+import { blockedLinkReason, loadJobBoardHosts } from "../ingestion/availabilityCheckLinks.js";
 import { AshbyAdapter } from "../ingestion/adapters/ashbyAdapter.js";
 import type { BaseSourceAdapter } from "../ingestion/adapters/baseAdapter.js";
 import { GreenhouseAdapter } from "../ingestion/adapters/greenhouseAdapter.js";
@@ -108,12 +115,14 @@ export interface AvailabilityRecheckDependencies {
   readonly refreshSourceEvidence: typeof refreshCanonicalJobSourceEvidence;
   readonly createFeedAdapter: (sourcePluginKey: string, sourceUrl: string, posting?: FeedPostingContext) => BaseSourceAdapter | null;
   readonly requestsPerMinute: (sourcePluginKey: string | null) => Promise<number | null>;
+  /** Job-board hosts of the link rule; read from the source manifests when not given. */
+  readonly jobBoardHosts?: readonly string[];
   readonly throttle: HostThrottle;
   readonly now: () => Date;
 }
 
 export type AvailabilityRecheckResult =
-  | { readonly status: "SKIPPED"; readonly reason: "JOB_ARCHIVED" | "JOB_NOT_FOUND" | "STALE_VERSION" | "NOT_ELIGIBLE" }
+  | { readonly status: "SKIPPED"; readonly reason: "JOB_ARCHIVED" | "JOB_NOT_FOUND" | "STALE_VERSION" | "NOT_ELIGIBLE" | "LINK_NOT_READ" }
   | {
       readonly status: "RECORDED";
       readonly readKind: RecheckReadKind;
@@ -705,10 +714,10 @@ export async function seedAvailabilityRechecks(
   const limit = Math.max(1, Math.min(options.limit ?? 200, 2000));
   const scoped = options.jobVersionIds !== undefined;
   let candidates = 0;
-  const result = await seedPastQueuedWork(limit, async (readLimit, slots) => {
+  const jobBoardHosts = await loadJobBoardHosts();
     // `due_since` is the cycle start in the task payload. It must not move once a task is queued, so it is the earlier
     // of the two reasons.
-    const { rows } = await client.query<{ canonical_job_id: string; job_version_id: string; due_since: Date }>(
+  const due = await client.query<{ canonical_job_id: string; job_version_id: string; due_since: Date; link: string | null }>(
       `SELECT availability.canonical_job_id::text AS canonical_job_id,
               availability.job_version_id::text AS job_version_id,
               CASE
@@ -716,23 +725,35 @@ export async function seedAvailabilityRechecks(
                 WHEN availability.availability_status = 'OPEN'
                   THEN LEAST(availability.availability_recheck_at, availability.source_expires_at)
                 ELSE availability.source_expires_at
-              END AS due_since
+              END AS due_since,
+              COALESCE(observation.source_url, observation.canonical_apply_url, canonical.canonical_url) AS link
          FROM v_job_availability_current availability
          JOIN canonical_jobs canonical
            ON canonical.workspace_id = availability.workspace_id AND canonical.id = availability.canonical_job_id
+         -- The observation the read would take its link from (loadObservation).
+         LEFT JOIN LATERAL (
+           SELECT seen.source_url, seen.canonical_apply_url
+             FROM raw_job_observations seen
+            WHERE seen.workspace_id = availability.workspace_id AND seen.job_version_id::text = availability.job_version_id::text
+            ORDER BY (seen.source_name = 'GMAIL_ALERT') ASC, seen.retrieved_at DESC, seen.id ASC
+            LIMIT 1
+         ) observation ON TRUE
         WHERE availability.workspace_id = $1::uuid
           AND availability.availability_state = 'UNKNOWN'
           AND (availability.availability_closing_date_passed
                OR (availability.availability_status = 'OPEN' AND availability.availability_recheck_at <= NOW()))
           AND canonical.archived_at IS NULL
-          AND ($3::boolean OR canonical.is_test_fixture = FALSE)
+          AND ($2::boolean OR canonical.is_test_fixture = FALSE)
           AND COALESCE(canonical.processing_state, canonical.processing_status)
                 NOT IN ('MANUALLY_REMOVED', 'HARD_REJECTED')
-          AND (NOT $4::boolean OR availability.job_version_id::text = ANY($5::text[]))
-        ORDER BY due_since ASC, availability.canonical_job_id ASC
-        LIMIT $2`,
-      [context.workspaceId, readLimit, options.includeTestFixtures === true, scoped, [...(options.jobVersionIds ?? [])]],
-    );
+          AND (NOT $3::boolean OR availability.job_version_id::text = ANY($4::text[]))
+        ORDER BY due_since ASC, availability.canonical_job_id ASC`,
+    [context.workspaceId, options.includeTestFixtures === true, scoped, [...(options.jobVersionIds ?? [])]],
+  );
+  // A link that is never requested is not queued, and takes no place of the cap.
+  const readable = due.rows.filter((row) => row.link === null || blockedLinkReason(row.link, jobBoardHosts) === null);
+  const result = await seedPastQueuedWork(limit, async (readLimit, slots) => {
+    const rows = readable.slice(0, readLimit);
     if (rows.length === 0) return { read: 0, inserted: 0, reopened: 0, existing: 0 };
     const sequences = await countEventsByJob(client, context.workspaceId, rows.map((row) => row.canonical_job_id));
     const look = await enqueuePipelineTasks(
@@ -755,7 +776,8 @@ async function readOnce(
   context: WorkspaceContext,
   target: { canonicalJobId: string; jobVersionId: string; observation: RecheckObservation; titleForIdentity: string; companyForIdentity: string; fallbackUrl: string | null },
   deps: AvailabilityRecheckDependencies,
-): Promise<{
+  manual: boolean,
+): Promise<"LINK_NOT_READ" | {
   readKind: RecheckReadKind;
   outcome: RecheckReadOutcome | "STALE";
   page: Extract<JobContentResult, { kind: "COMPLETE" }> | null;
@@ -766,6 +788,10 @@ async function readOnce(
   const rpm = await deps.requestsPerMinute(observation.source_plugin_key);
   const interval = rpm ? Math.ceil(60_000 / rpm) : DEFAULT_PAGE_INTERVAL_MS;
   const host = hostOf(sourceUrl) ?? "unknown-host";
+
+  // The automatic read asks the link rule before every request; the manual check brings its own rule and plan.
+  const jobBoardHosts = manual ? null : deps.jobBoardHosts ?? await loadJobBoardHosts();
+  if (jobBoardHosts !== null && sourceUrl && blockedLinkReason(sourceUrl, jobBoardHosts) !== null) return "LINK_NOT_READ";
 
   const adapter = observation.source_plugin_key && sourceUrl
     ? deps.createFeedAdapter(observation.source_plugin_key, sourceUrl, {
@@ -796,11 +822,25 @@ async function readOnce(
     return { readKind: "NONE", outcome: { kind: "CANNOT_TELL", reason: "NO_POSTING_LINK" }, page: null, feedFactsAfter: null };
   }
   await deps.throttle.acquire(host, interval);
+  const fetcher = deps.pageFetcherDependencies ?? {};
+  let refused = false;
   const result = await deps.fetchJobContent(
     sourceUrl,
     { title: target.titleForIdentity, companyName: target.companyForIdentity, location: observation.location_raw },
-    deps.pageFetcherDependencies ?? {},
+    jobBoardHosts === null ? fetcher : {
+      ...fetcher,
+      // Asked before every request, redirect hops included.
+      refuseRequest: (url) => {
+        if (blockedLinkReason(url.toString(), jobBoardHosts) !== null) {
+          refused = true;
+          return true;
+        }
+        return fetcher.refuseRequest?.(url) ?? false;
+      },
+    },
   );
+  // A redirect led to a link that is never requested: nothing was learned, and nothing counts as a failed read.
+  if (refused) return "LINK_NOT_READ";
   return {
     readKind: "PAGE",
     outcome: outcomeFromPageRead(result),
@@ -894,6 +934,24 @@ function postingLinkOf(observation: RecheckObservation, fallbackUrl: string | nu
   return observation.source_url ?? observation.canonical_apply_url ?? fallbackUrl;
 }
 
+/** The closing date has passed and no re-check has confirmed the posting open since (the rule of assessAvailability). */
+async function closingDateStands(
+  client: Queryable,
+  workspaceId: string,
+  target: RecheckTarget,
+  jobVersionId: string,
+  now: Date,
+): Promise<boolean> {
+  const { rows } = await client.query<{ at: Date | null }>(
+    `SELECT MAX(occurred_at) AS at FROM job_availability_recheck_events
+      WHERE workspace_id = $1::uuid AND canonical_job_id = $2::uuid AND job_version_id = $3::uuid AND decision = 'MARK_OPEN'`,
+    [workspaceId, target.canonical_job_id, jobVersionId],
+  );
+  return assessAvailability({
+    status: null, verifiedAt: null, expiresAt: null, sourceExpiresAt: target.source_expires_at, openReadAt: rows[0]?.at ?? null,
+  }, now).closingDatePassed;
+}
+
 /**
  * Performs one availability re-check read for a job and acts on it. Idempotent per task: the event
  * log and counters are written in one step after the read, and the next read is queued only then.
@@ -937,7 +995,8 @@ export async function runAvailabilityRecheck(
   const beforeFacts = { workplaceTypeRaw: observation.workplace_type_raw, locationRaw: observation.location_raw };
 
   // A manual check reads the posting link itself, never a source feed: one link, one read.
-  const read = await readOnce(client, context, identity, manual ? { ...deps, createFeedAdapter: () => null } : deps);
+  const read = await readOnce(client, context, identity, manual ? { ...deps, createFeedAdapter: () => null } : deps, manual);
+  if (read === "LINK_NOT_READ") return { status: "SKIPPED", reason: "LINK_NOT_READ" };
   if (read.outcome === "STALE") return { status: "SKIPPED", reason: "STALE_VERSION" };
   const outcome = read.outcome;
   let decision: RecheckDecision = decideRecheck(counters, outcome, now, cycleStartedAt);
@@ -958,7 +1017,16 @@ export async function runAvailabilityRecheck(
 
   const details: Record<string, unknown> = { source_name: observation.source_name, host: readHost };
   if (manual) Object.assign(details, options.manualDetails?.() ?? {}, { trigger: "MANUAL" });
-  if (decision.action === "ARCHIVE_NOT_CONFIRMABLE") {
+  if (decision.action === "ARCHIVE_NOT_CONFIRMABLE"
+      && await closingDateStands(client, context.workspaceId, target, payload.job_version_id, now)) {
+    // Only a confirmed closure changes anything for a job with a passed date: it stays hidden and is read again later.
+    decision = {
+      ...decision,
+      action: "RETRY_LATER",
+      reasonCode: `${decision.reasonCode}|KEPT:CLOSING_DATE_PASSED`,
+      nextCheckAt: new Date(now.getTime() + PROTECTED_RECHECK_MS),
+    };
+  } else if (decision.action === "ARCHIVE_NOT_CONFIRMABLE") {
     // Failed reads archive a job only when they are not just an outage: another host must have been read
     // successfully in the last 24 hours (a health signal), and the failures must span two calendar days.
     const gate = await archiveHealthGate(client, context.workspaceId, payload.canonical_job_id, readHost, now);
