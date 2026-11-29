@@ -326,6 +326,15 @@ describe.skipIf(skipReal)("RECHECK_AVAILABILITY (PostgreSQL)", () => {
 
     await runAvailabilityRecheck(db(), ctx(), payload(stillOpen), null, page(pageComplete("OPEN")));
     expect(await availabilityState(stillOpen)).toBe("OPEN");
+    // The decision recompute that follows the stored event sees the date superseded.
+    const decided = await db().query<{ reason: string | null; status: string }>(
+      `SELECT item->>'reason_code' AS reason, item->>'status' AS status
+         FROM canonical_jobs job JOIN deterministic_decisions decision ON decision.id = job.latest_deterministic_decision_id
+        CROSS JOIN LATERAL jsonb_array_elements(decision.readiness_json->'checks') AS item
+        WHERE job.id = $1 AND item->>'key' = 'AVAILABILITY'`,
+      [stillOpen.canonicalJobId],
+    );
+    expect(decided.rows).toEqual([{ reason: null, status: "MET" }]);
     expect(await seedAvailabilityRechecks(db(), ctx(), { jobVersionIds: [stillOpen.jobVersionId] })).toMatchObject({ candidates: 0 });
   });
 
