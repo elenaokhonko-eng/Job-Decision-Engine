@@ -63,6 +63,20 @@ export async function selectJobVersionIsLead(
   return rows[0]?.is_lead === true;
 }
 
+export async function selectJobVersionClosingDatePassed(
+  db: CatalogQueryable,
+  workspaceId: string,
+  jobVersionId: string,
+): Promise<boolean> {
+  const { rows } = await db.query(
+    `SELECT availability.availability_closing_date_passed AS passed
+       FROM v_job_availability_current availability
+      WHERE availability.workspace_id = $1::uuid AND availability.job_version_id = $2::uuid`,
+    [workspaceId, jobVersionId],
+  );
+  return rows[0]?.passed === true;
+}
+
 /** Jobs hidden by a passed closing date (v_job_availability_current, migration 125). Read only. */
 export async function selectClosingDatePassedCanonicalJobIds(db: CatalogQueryable, workspaceId: string): Promise<string[]> {
   const { rows } = await db.query(
