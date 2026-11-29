@@ -1,6 +1,6 @@
 import type { AiScoreApproval } from "../platform/config/index.js";
 import pg from "pg";
-import { listLeadJobIds } from "../modules/catalog/index.js";
+import { listClosingDatePassedJobIds, listLeadJobIds } from "../modules/catalog/index.js";
 import { sourceContentEvidencePredicate } from "./descriptionQuality.js";
 
 export interface EvaluationQueueCandidate extends pg.QueryResultRow {
@@ -71,6 +71,11 @@ export async function selectEligibleEvaluationQueueRows(
   const leadFilter = leadIds.length > 0
     ? `AND NOT (c.id = ANY($${params.push(leadIds)}::uuid[]))`
     : "";
+  // A row queued before the job's closing date passed waits, unchanged, until a re-check.
+  const hiddenIds = await listClosingDatePassedJobIds(client, selection.workspaceId);
+  const closingDateFilter = hiddenIds.length > 0
+    ? `AND NOT (c.id = ANY($${params.push(hiddenIds)}::uuid[]))`
+    : "";
   const scoreFilter = selection.approval
     ? `AND c.recommendation_requirement_score > $${params.push(selection.approval.scoreCutoff)}::numeric
        AND c.recommendation_score_policy = $${params.push(selection.approval.scorePolicy)}::text`
@@ -113,6 +118,7 @@ export async function selectEligibleEvaluationQueueRows(
        ${jobVersionFilter}
        ${enqueuedAfterFilter}
        ${leadFilter}
+       ${closingDateFilter}
        ${scoreFilter}
        AND (
          eq.status = 'PENDING'

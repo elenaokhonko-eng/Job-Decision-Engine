@@ -547,11 +547,39 @@ VERIFY_THEN_APPLY_JOBS_QUERY = """
       AND jobs.recommendation_eligibility = 'VERIFY'
       AND jobs.recommendation_outcome = 'REVIEW'
       AND current_readiness.readiness_status = 'NEEDS_VERIFICATION'
+      -- A passed closing date hides the job until a re-check (migration 125); the count query says how many.
+      AND NOT EXISTS (
+        SELECT 1 FROM v_job_availability_current AS hidden
+        WHERE hidden.workspace_id = jobs.workspace_id
+          AND hidden.canonical_job_id = jobs.canonical_job_id
+          AND hidden.availability_closing_date_passed
+      )
     ORDER BY r.ranking_score DESC NULLS LAST,
              jobs.recommendation_coverage_score DESC NULLS LAST,
              jobs.lane_confidence DESC NULLS LAST,
              jobs.observed_at DESC NULLS LAST
     LIMIT 5000
+"""
+
+VERIFY_HIDDEN_BY_CLOSING_DATE_COUNT_QUERY = """
+    SELECT COUNT(*)::int AS awaiting_count
+    FROM v_canonical_shortlist_scoped AS jobs
+    JOIN v_application_readiness_current AS current_readiness
+      ON current_readiness.workspace_id = jobs.workspace_id
+     AND current_readiness.canonical_job_id = jobs.canonical_job_id
+     AND current_readiness.job_version_id::text = jobs.job_version_id::text
+    WHERE jobs.workspace_id = %s
+      AND jobs.gate_status = 'NEEDS_VERIFICATION'
+      AND jobs.processing_state = 'MATCHED'
+      AND jobs.recommendation_eligibility = 'VERIFY'
+      AND jobs.recommendation_outcome = 'REVIEW'
+      AND current_readiness.readiness_status = 'NEEDS_VERIFICATION'
+      AND EXISTS (
+        SELECT 1 FROM v_job_availability_current AS hidden
+        WHERE hidden.workspace_id = jobs.workspace_id
+          AND hidden.canonical_job_id = jobs.canonical_job_id
+          AND hidden.availability_closing_date_passed
+      )
 """
 
 TRACK_JOBS_QUERY = """
@@ -889,6 +917,16 @@ def fetch_verify_then_apply_jobs():
         connection.close()
     rows = _read_model_query(VERIFY_THEN_APPLY_JOBS_QUERY, (workspace_id,))
     return _validate_workspace_rows(rows, workspace_id, validate_verify_then_apply_row)
+
+
+def fetch_verify_hidden_by_closing_date_count():
+    connection = _open_read_only_connection()
+    try:
+        workspace_id = _read_model_workspace_id(connection)
+    finally:
+        connection.close()
+    rows = _read_model_query(VERIFY_HIDDEN_BY_CLOSING_DATE_COUNT_QUERY, (workspace_id,))
+    return int(rows[0]["awaiting_count"]) if rows else 0
 
 
 def fetch_review_jobs():
@@ -2467,6 +2505,17 @@ with tab_dashboard:
             category_count = None
             st.error(f"Archive count is unavailable: {exc}")
     st.subheader(f"{workspace_category} ({category_count if category_count is not None else 'unavailable'})")
+    if workspace_category == VERIFY_THEN_APPLY_CATEGORY:
+        try:
+            closing_date_hidden = fetch_verify_hidden_by_closing_date_count()
+        except Exception as exc:
+            closing_date_hidden = None
+            st.error(f"The count of verification jobs hidden by a passed closing date is unavailable: {exc}")
+        if closing_date_hidden:
+            st.caption(
+                f"{closing_date_hidden} more job(s) are hidden because their closing date has passed "
+                "(awaiting availability re-check)."
+            )
     if workspace_category == REVIEW_CATEGORY:
         try:
             awaiting_recheck = fetch_review_awaiting_availability_count()

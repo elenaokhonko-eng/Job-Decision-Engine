@@ -35,6 +35,9 @@ export function matchNotApplicable(stateOrReason: string): string {
 }
 
 
+/** A RECHECK_AVAILABILITY task whose link (or a redirect of it) is never requested: no read, no event, by design. */
+export const RECHECK_LINK_NOT_READ = "RECHECK_LINK_NOT_READ";
+
 /**
  * The repair_action values under which a COMPLETED stage task legitimately has no result row. The completed-without-result check
  * trusts only these (prefix match): a misspelled or arbitrary repair_action cannot hide a lost result.
@@ -45,6 +48,7 @@ export const DESIGNED_COMPLETION_REPAIR_ACTION_PREFIXES: readonly string[] = [
   "SUPERSEDED_BY_GATE_OUTCOME",
   "OUTCOME_CONFLICT_ON_TERMINAL_JOB",
   "SKIPPED_ARCHIVED_JOB",
+  RECHECK_LINK_NOT_READ,
   // Reconciled as satisfied or superseded by pipelineTaskCurrentness.
   "RECONCILED_",
 ];

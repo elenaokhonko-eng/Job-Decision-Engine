@@ -1197,6 +1197,14 @@ export async function runRecommendationDecider(
         }
         if (carriesScore) decisionNotes.push(STORED_SCORE_CARRIED_NOTE);
 
+        // An earlier decider blocked a passed date: a terminal job may still hold that INELIGIBLE Skip. A date never
+        // changes a stored outcome in either direction here, so its eligibility is kept instead of reported as a conflict.
+        if (preserveStoredOutcome && closingDateIsPast && adjustedOutcome === "SKIP" && job.recommendation_outcome === "SKIP"
+          && job.recommendation_eligibility === "INELIGIBLE" && adjustedEligibility !== "INELIGIBLE") {
+          adjustedEligibility = "INELIGIBLE";
+          decisionNotes.push("kept_stored_eligibility:closing_date_passed");
+        }
+
         if (preserveStoredOutcome
           && (job.recommendation_outcome !== adjustedOutcome || job.recommendation_eligibility !== adjustedEligibility)) {
           outcomeConflicts += 1;

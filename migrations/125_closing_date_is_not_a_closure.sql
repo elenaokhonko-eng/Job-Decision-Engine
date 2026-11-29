@@ -18,7 +18,10 @@
 --
 -- Additive: no table changes, no row changes, the existing columns keep their names, order and types.
 --
--- Rollback: DROP VIEW v_job_availability_current; then run the CREATE VIEW statement of migration 114.
+-- Rollback, in this order:
+--   1. Revert the code that reads the two new columns (with or before the view: it fails without them).
+--   2. DROP VIEW v_job_availability_current; then run migration 114 (its CREATE VIEW and its COMMENT).
+--   3. DELETE FROM schema_migrations for version 125_closing_date_is_not_a_closure.sql, or a later deploy skips it.
 -- This view reads job_availability_recheck_events, so rolling back migration 119 needs this rollback first.
 
 CREATE OR REPLACE VIEW v_job_availability_current AS

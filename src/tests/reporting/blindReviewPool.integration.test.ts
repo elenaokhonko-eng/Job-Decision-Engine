@@ -218,6 +218,22 @@ describe.skipIf(skipReal)("blind review pool (PostgreSQL)", () => {
     expect(result.notYetDecided).toBe(1);
   });
 
+  it("leaves out a passed closing date apart from closed ones, and does not call a page-wording closure confirmed", async () => {
+    const good = await seedJob();
+    const lapsed = await seedJob();
+    await db().query(`UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [lapsed.versionId]);
+    const byHand = await seedJob({ availability: "CLOSED" });
+    await db().query(
+      `INSERT INTO job_availability_recheck_events (workspace_id, canonical_job_id, job_version_id, occurred_at, read_kind,
+         outcome, decision, reason_code, consecutive_absent_reads_after, cannot_tell_attempts_after, details)
+       SELECT workspace_id, canonical_job_id, id, availability_verified_at, 'PAGE', 'CLOSED_BY_PAGE', 'MARK_CLOSED', 'INVENTED', 0, 0,
+              '{"check_by_hand": true}'::jsonb
+         FROM job_versions WHERE id = $1`,
+      [byHand.versionId],
+    );
+    await expectOnly(good, { CLOSING_DATE_PASSED: 1, NOT_VERIFIED_OPEN_ON_DRAW_DATE: 1 });
+  });
+
   it("draws only postings verified open on the Singapore date of the given clock", async () => {
     const now = new Date("2026-01-11T01:00:00Z"); // 11 Jan, 09:00 in Singapore
     const recheckAt = new Date("2100-01-01T00:00:00Z");

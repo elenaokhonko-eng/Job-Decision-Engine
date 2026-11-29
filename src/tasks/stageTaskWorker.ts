@@ -68,7 +68,7 @@ import { DECIDER_VERSION } from "../pipeline/deciderVersion.js";
 import { OUTCOME_CONFLICT_REPAIR_ACTION, applyLiveJobScope, deciderSeedableSql, scopeSeedQuery, seedPastQueuedWork, withSeedLimit } from "./seedQueryScope.js";
 import { decidableJobVersionSql } from "./completedWithoutResult.js";
 import { syncRematchWaits } from "../modules/decision/index.js";
-import { decisionNotStampable, matchNotApplicable } from "./designedNoOps.js";
+import { RECHECK_LINK_NOT_READ, decisionNotStampable, matchNotApplicable } from "./designedNoOps.js";
 import { deciderVersionReassessmentReason, deciderVersionRefreshSql } from "../pipeline/deciderVersion.js";
 import {
   pipelineTaskStageVersion,
@@ -3548,6 +3548,7 @@ async function executeStageTask(
     const recheckClient = ownsClient ? await clientOrPool.connect() : (clientOrPool as pg.PoolClient);
     try {
       const outcome = await runAvailabilityRecheck(recheckClient, ctx, task.payload, task.taskId, dependencies.availabilityRecheck);
+      if (outcome.status === "SKIPPED" && outcome.reason === "LINK_NOT_READ") onDesignedNoOp(RECHECK_LINK_NOT_READ);
       if (outcome.status === "SKIPPED") return;
     } finally {
       if (ownsClient) recheckClient.release();

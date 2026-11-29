@@ -3,12 +3,16 @@
  * short sample of ids (never titles or employers); any count above zero is an error. Read only.
  * Wired into scripts/reconcile_pipeline.ts and scripts/check_integrity.ts, so the scripts hold no SQL.
  */
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
 import { findReturnedLeadsNotQueued } from "../ingestion/nonterminalRecovery.js";
 import type pg from "pg";
 
 import { OWNER_SAVED_SOURCE_NAMES } from "../services/jobArchiveHardRejectedPolicy.js";
 import { GATE_VERSION } from "../contracts/version.js";
 import { leadReadModelAvailable } from "../modules/catalog/index.js";
+import { listClosingDatePassedJobIds } from "../modules/catalog/index.js";
 import { DECIDER_VERSION, deciderVersionRefreshSql } from "../pipeline/deciderVersion.js";
 import { sourceContentEvidencePredicate } from "../pipeline/descriptionQuality.js";
 import { AWAITING_REMATCH_LIMIT_DAYS } from "../modules/decision/index.js";
@@ -86,6 +90,49 @@ export async function listedJobsNotCurrentlyOpen(
     ids.push(...rows.map((row) => `${label}:${row.id}`));
   }
   return result("listed_job_not_currently_open", ids, detail);
+}
+
+/** The lists the owner reads. Each query is taken from the app's own source, so the check sees what the app shows. */
+export const CLOSING_DATE_STREAMLIT_LISTS: readonly string[] = [
+  "TOP_TEN_READY_QUERY", "APPLY_NOW_JOBS_QUERY", "VERIFY_THEN_APPLY_JOBS_QUERY", "REVIEW_JOBS_QUERY", "TRACK_JOBS_QUERY",
+];
+
+/**
+ * A job hidden by a passed closing date (availability_closing_date_passed) that is still in one of the app's lists, or
+ * got an AI queue row at or after that date. A row queued before the date is allowed: it waits and is not claimed.
+ */
+export async function closingDateJobsInListOrQueue(
+  db: Queryable,
+  workspaceId: string,
+  appSource: string = readFileSync(path.resolve(process.cwd(), "streamlit_app.py"), "utf8"),
+): Promise<ZeroCheckResult> {
+  const hidden = new Set(await listClosingDatePassedJobIds(db as never, workspaceId));
+  const ids: string[] = [];
+  const detail: Record<string, number> = {};
+  for (const name of CLOSING_DATE_STREAMLIT_LISTS) {
+    const query = new RegExp(`\\b${name}\\s*=\\s*"""([\\s\\S]*?)"""`).exec(appSource)?.[1];
+    if (!query || query.split("%s").length !== 2) throw new Error(`The list query ${name} was not found with one parameter.`);
+    const { rows } = await db.query<{ id: string }>(
+      `SELECT DISTINCT listed.canonical_job_id::text AS id FROM (${query.replace("%s", "$1")}) listed ORDER BY 1`,
+      [workspaceId],
+    );
+    const found = rows.filter((row) => hidden.has(row.id));
+    detail[name] = found.length;
+    ids.push(...found.map((row) => `${name}:${row.id}`));
+  }
+  const queued = await db.query<{ id: string }>(
+    `SELECT DISTINCT queue.canonical_job_id::text AS id
+       FROM evaluation_queue queue
+       JOIN v_job_availability_current availability
+         ON availability.workspace_id = queue.workspace_id AND availability.canonical_job_id = queue.canonical_job_id
+      WHERE queue.workspace_id = $1::uuid AND queue.status IN ('PENDING', 'RETRY_WAIT', 'EVALUATING')
+        AND availability.availability_closing_date_passed AND queue.enqueued_at >= availability.source_expires_at
+      ORDER BY 1`,
+    [workspaceId],
+  );
+  detail.evaluation_queue = queued.rows.length;
+  ids.push(...queued.rows.map((row) => `evaluation_queue:${row.id}`));
+  return result("closing_date_job_in_list_or_queue", ids, detail);
 }
 
 /** A task COMPLETED with no result row, including RECHECK_AVAILABILITY. */
@@ -399,6 +446,7 @@ export async function runZeroChecks(
     await leadsInListsOrQueue(db, workspaceId),
     await returnedLeadsNotQueued(db, workspaceId),
     await jobsAwaitingRematchOverLimit(db, workspaceId),
+    await closingDateJobsInListOrQueue(db, workspaceId),
   ];
   return [
     await rejectedJobsWithRecommendation(db, workspaceId),
