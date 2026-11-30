@@ -272,6 +272,10 @@
           ],
           "default": null
         },
+        "closing_date_passed": {
+          "type": "boolean",
+          "default": false
+        },
         "nd_friendly_score": {
           "anyOf": [
             {

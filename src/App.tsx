@@ -21,6 +21,8 @@ import {
   formatRelativeTime,
   jobOutcomeLabel,
   waitingDetail,
+  CLOSING_DATE_MARK,
+  pastClosingDateDetail,
   safeExternalHref,
   summarizeDesktopCounts,
 } from "./desktop/viewModel.js";
@@ -405,11 +407,11 @@ export default function App() {
 
         {activeView === "overview" ? (
           <section className="overview-grid">
-            <Metric label="Recommended" value={counts.priorityJobs} detail={waitingDetail("priority opportunities", counts.waiting.priorityJobs)} />
-            <Metric label="Processing automatically" value={counts.processingAutomaticallyJobs} detail={waitingDetail("no user action needed", counts.waiting.processingAutomaticallyJobs)} />
-            <Metric label="User action" value={counts.manualActionJobs} detail={waitingDetail("open verified questions only", counts.waiting.manualActionJobs)} />
-            <Metric label="Technical errors" value={counts.technicalErrorJobs} detail={waitingDetail("support follow-up", counts.waiting.technicalErrorJobs)} />
-            <Metric label="Applications" value={counts.activeApplications} detail={waitingDetail(`${counts.submittedApplications} submitted`, counts.waiting.activeApplications + counts.waiting.submittedApplications)} />
+            <Metric label="Recommended" value={counts.priorityJobs} detail={pastClosingDateDetail(waitingDetail("priority opportunities", counts.waiting.priorityJobs), counts.pastClosingDate.priorityJobs)} />
+            <Metric label="Processing automatically" value={counts.processingAutomaticallyJobs} detail={pastClosingDateDetail(waitingDetail("no user action needed", counts.waiting.processingAutomaticallyJobs), counts.pastClosingDate.processingAutomaticallyJobs)} />
+            <Metric label="User action" value={counts.manualActionJobs} detail={pastClosingDateDetail(waitingDetail("open verified questions only", counts.waiting.manualActionJobs), counts.pastClosingDate.manualActionJobs)} />
+            <Metric label="Technical errors" value={counts.technicalErrorJobs} detail={pastClosingDateDetail(waitingDetail("support follow-up", counts.waiting.technicalErrorJobs), counts.pastClosingDate.technicalErrorJobs)} />
+            <Metric label="Applications" value={counts.activeApplications} detail={pastClosingDateDetail(waitingDetail(`${counts.submittedApplications} submitted`, counts.waiting.applications), counts.pastClosingDate.applications)} />
             <Metric label="Tasks" value={counts.runningTasks} detail="active or waiting" />
             <div className="panel wide">
               <PanelHeader title="Priority Shortlist" actionLabel="View all" onAction={() => setActiveView("jobs")} />
@@ -653,6 +655,7 @@ function JobList({
           </span>
           <span className={`pill ${statusTone(jobOutcomeLabel(job))}`}>{jobOutcomeLabel(job)}</span>
           {job.awaiting_rematch ? <span className="pill warn">AWAITING RE-MATCH</span> : null}
+          {job.closing_date_passed ? <span className="pill warn">{CLOSING_DATE_MARK}</span> : null}
         </button>
       ))}
     </div>
@@ -685,6 +688,11 @@ function JobDetail({
         <Info label="Coverage" value={scorePercent(job.recommendation_coverage_score)} />
         <Info label="Observed" value={compactDate(job.observed_at)} />
       </div>
+      {job.closing_date_passed ? (
+        <div className="notice warning">
+          <strong>Closing date passed:</strong> not re-checked as open since. The outcome shown is the stored one.
+        </div>
+      ) : null}
       {job.awaiting_rematch ? (
         <div className="notice warning">
           <strong>Awaiting re-match{job.awaiting_rematch_since ? ` since ${compactDate(job.awaiting_rematch_since)}` : ""}:</strong> the score and outcome shown are the stored ones.
@@ -754,6 +762,7 @@ function ApplicationList({
           </div>
           <div className="row-actions">
             {application.awaiting_rematch ? <span className="pill warn">AWAITING RE-MATCH</span> : null}
+            {application.closing_date_passed ? <span className="pill warn">{CLOSING_DATE_MARK}</span> : null}
             <span className={`pill ${statusTone(application.application_status)}`}>{application.application_status}</span>
             {application.application_status !== "SUBMITTED" ? (
               <button type="button" className="button ghost" onClick={() => onStatusChange(application, "SUBMITTED")}>

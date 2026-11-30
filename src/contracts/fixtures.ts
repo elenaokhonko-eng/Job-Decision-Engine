@@ -202,6 +202,7 @@ export const sampleEvaluatedShortlistRow: ShortlistRow = {
   recommendation_decided_at: "2026-08-28T12:30:00.000Z",
   awaiting_rematch: false,
   awaiting_rematch_since: null,
+  closing_date_passed: false,
   nd_friendly_score: 75,
   politics_stress_score: 35,
   sensory_overload_index: 30,

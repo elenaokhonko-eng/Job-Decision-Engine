@@ -23,7 +23,12 @@
 -- no_rematch_reason names why nothing can re-match the job as it stands. Such jobs are reported by that name and do not
 -- fail the zero check; a waiting job without a name does. Only one reason is named:
 --   POSTING_CONTENT_INCOMPLETE : no matcher run selects a job without the full posting (v_job_content_state).
--- A job waiting on the owner's unanswered check is not a named reason (not decided).
+--   AWAITING_OWNER_CHECK : the owner has an open check on the job (v_current_user_actions) and its verification cannot
+--             be routed, so nothing matches it until she answers (owner decision). A routable verification is matched
+--             while the check is open, so it is not named.
+-- Manual review and processing errors get no name (owner decision): they keep failing the check.
+-- The routable test repeats routableWorkabilityVerificationSql (src/pipeline/verificationRouting.ts); a test compares
+-- them. This view reads v_current_user_actions (056, 057): roll it back before either.
 --
 -- waiting_since: the recorded start (job_rematch_waits), or the last restore from the archive if that is later, so
 -- time spent in the archive does not count. NULL until the first pass or decider run has recorded the job.
@@ -35,7 +40,19 @@ SELECT
   CASE WHEN recorded.waiting_since IS NOT NULL
        THEN GREATEST(recorded.waiting_since, restored.last_restored_at) END AS waiting_since,
   (job.archived_at IS NOT NULL) AS archived,
-  CASE WHEN content.content_complete IS NOT TRUE THEN 'POSTING_CONTENT_INCOMPLETE' END::text AS no_rematch_reason
+  CASE
+    WHEN content.content_complete IS NOT TRUE THEN 'POSTING_CONTENT_INCOMPLETE'
+    WHEN EXISTS (
+        SELECT 1 FROM v_current_user_actions open_check
+         WHERE open_check.workspace_id = job.workspace_id AND open_check.canonical_job_id = job.id
+           AND open_check.job_version_id = job.latest_job_version_id)
+      AND NOT COALESCE(
+        job.gate_decision = 'NEEDS_VERIFICATION'
+        AND regexp_split_to_array(COALESCE(job.rejection_reason, ''), E'\\s*,\\s*') <@ ARRAY['GATE_UNKNOWN_WORK_MODE', 'NEEDS_VERIFICATION', 'NEEDS_VERIFICATION_HIRING_TERRITORY', 'NEEDS_VERIFICATION_LOCATION_DETAIL', 'NEEDS_VERIFICATION_OFFICE_DAYS', 'NEEDS_VERIFICATION_TRAVEL']::text[]
+        AND regexp_split_to_array(COALESCE(job.rejection_reason, ''), E'\\s*,\\s*') && ARRAY['GATE_UNKNOWN_WORK_MODE', 'NEEDS_VERIFICATION_HIRING_TERRITORY', 'NEEDS_VERIFICATION_LOCATION_DETAIL', 'NEEDS_VERIFICATION_OFFICE_DAYS', 'NEEDS_VERIFICATION_TRAVEL']::text[],
+        FALSE)
+    THEN 'AWAITING_OWNER_CHECK'
+  END::text AS no_rematch_reason
 FROM canonical_jobs job
 LEFT JOIN job_versions version
   ON version.workspace_id = job.workspace_id

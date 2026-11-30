@@ -734,7 +734,7 @@ export async function seedAvailabilityRechecks(
          LEFT JOIN LATERAL (
            SELECT seen.source_url, seen.canonical_apply_url
              FROM raw_job_observations seen
-            WHERE seen.workspace_id = availability.workspace_id AND seen.job_version_id::text = availability.job_version_id::text
+            WHERE seen.workspace_id = availability.workspace_id AND seen.job_version_id = availability.job_version_id
             ORDER BY (seen.source_name = 'GMAIL_ALERT') ASC, seen.retrieved_at DESC, seen.id ASC
             LIMIT 1
          ) observation ON TRUE

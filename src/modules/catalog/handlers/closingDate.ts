@@ -1,4 +1,8 @@
-import { selectClosingDatePassedCanonicalJobIds, type CatalogQueryable } from "../../../platform/persistence/catalog/index.js";
+import {
+  selectClosingDatePassedCanonicalJobIds,
+  selectJobVersionClosingDatePassed,
+  type CatalogQueryable,
+} from "../../../platform/persistence/catalog/index.js";
 
 /**
  * Jobs whose closing date has passed with no re-check confirming them open since: hidden until a re-check. The
@@ -7,4 +11,13 @@ import { selectClosingDatePassedCanonicalJobIds, type CatalogQueryable } from ".
  */
 export async function listClosingDatePassedJobIds(db: CatalogQueryable, workspaceId: string): Promise<string[]> {
   return selectClosingDatePassedCanonicalJobIds(db, workspaceId);
+}
+
+/** The same for one job version: asked before an AI enqueue task is created or run. */
+export async function isClosingDatePassedJobVersion(
+  db: CatalogQueryable,
+  workspaceId: string,
+  jobVersionId: string,
+): Promise<boolean> {
+  return selectJobVersionClosingDatePassed(db, workspaceId, jobVersionId);
 }

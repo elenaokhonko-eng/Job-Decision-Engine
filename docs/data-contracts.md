@@ -168,7 +168,7 @@ PREFERENCES_PROD_ACTIVATION_ALLOWED=true npx tsx scripts/activate_workspace_pref
 
 In PowerShell, set `$env:PREFERENCES_PROD_ACTIVATION_ALLOWED = 'true'` before step 2 and remove it afterwards with `Remove-Item Env:PREFERENCES_PROD_ACTIVATION_ALLOWED`.
 
-**After activation.** New gate, routing and decision runs read the new revision at once. Stored rows are not re-processed automatically, so run the dry run's `followUps`, each from its own reviewed dry run. The re-gate step needs PR #173's scripts, `scripts/replay_hard_gate_policy_2026_11.ts` and `scripts/regate_job_ids.ts`.
+**After activation.** New gate, routing and decision runs read the new revision at once. Stored rows are not re-processed automatically, so run the dry run's `followUps`, each from its own reviewed dry run. The re-gate step needs PR #173's scripts, `scripts/replay_hard_gate_policy_2026_11.ts` and `scripts/regate_job_ids.ts`. `regate_job_ids.ts` needs `--target replay|production` (the target and branch rules of `scripts/run_migration.ts`) and loads no `.env` file; its dry run prints each outcome with every write rolled back and no job page requested.
 
 | Changed path | Follow-up |
 |---|---|

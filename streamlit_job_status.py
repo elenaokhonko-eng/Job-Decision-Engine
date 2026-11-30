@@ -216,6 +216,8 @@ def _render_issue(
             f"**{escape_markdown(str(issue.get('title') or 'Untitled role'))}** — "
             f"{escape_markdown(str(issue.get('company') or 'Unknown company'))}"
         )
+        if issue.get("closing_date_mark"):
+            st.warning(str(issue.get("closing_date_mark")))
         issue_class = str(issue.get("issue_class"))
         st.caption(
             f"{ISSUE_CLASS_LABELS.get(issue_class, issue_class)} · "

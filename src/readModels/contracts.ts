@@ -123,6 +123,7 @@ export const RejectedJobRowSchema = z.object({
   observed_at: z.coerce.date().nullable(),
   awaiting_rematch: z.boolean().default(false),
   awaiting_rematch_since: z.coerce.date().nullable().default(null),
+  closing_date_passed: z.boolean().default(false),
 });
 
 export const StreamlitJobDetailSchema = z.object({

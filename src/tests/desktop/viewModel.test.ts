@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   jobOutcomeLabel,
+  pastClosingDateDetail,
   safeExternalHref,
   summarizeDesktopCounts,
   waitingDetail,
@@ -38,6 +39,7 @@ const baseJob: ShortlistRow = {
   recommendation_decided_at: null,
   awaiting_rematch: false,
   awaiting_rematch_since: null,
+  closing_date_passed: false,
   nd_friendly_score: null,
   politics_stress_score: null,
   sensory_overload_index: null,
@@ -83,6 +85,7 @@ const baseApplication: ApplicationRecord = {
   secondary_lanes: [],
   awaiting_rematch: false,
   awaiting_rematch_since: null,
+  closing_date_passed: false,
   application_status: "READY_TO_APPLY",
   submission_url: baseJob.canonical_url,
   cv_document_run_id: null,
@@ -130,6 +133,17 @@ const baseSource: SourceHealthRow = {
 };
 
 describe("desktop view model", () => {
+  it("counts the jobs with a passed closing date under every count, and keeps them in it", () => {
+    const passed = { ...baseJob, closing_date_passed: true };
+    const counts = summarizeDesktopCounts([baseJob, passed], [{ ...baseApplication, closing_date_passed: true }], [], []);
+    expect(counts).toMatchObject({ totalJobs: 2, priorityJobs: 2, activeApplications: 1 });
+    expect(counts.pastClosingDate).toMatchObject({ totalJobs: 1, priorityJobs: 1, applications: 1, technicalErrorJobs: 0 });
+    // The mark changes no outcome label.
+    expect(jobOutcomeLabel(passed)).toBe(jobOutcomeLabel(baseJob));
+    expect(pastClosingDateDetail("priority opportunities", 1)).toBe("priority opportunities; 1 past closing date");
+    expect(pastClosingDateDetail("priority opportunities", 0)).toBe("priority opportunities");
+  });
+
   it("allows only safe external links", () => {
     expect(safeExternalHref("https://example.test/job")).toBe("https://example.test/job");
     expect(safeExternalHref("javascript:alert(1)")).toBeNull();
@@ -202,7 +216,7 @@ describe("desktop counts of waiting jobs", () => {
       [],
       [],
     );
-    expect(counts.waiting).toMatchObject({ totalJobs: 1, priorityJobs: 1, activeApplications: 1, submittedApplications: 0, technicalErrorJobs: 0 });
+    expect(counts.waiting).toMatchObject({ totalJobs: 1, priorityJobs: 1, applications: 1, technicalErrorJobs: 0 });
     expect(waitingDetail("priority opportunities", counts.waiting.priorityJobs)).toBe("priority opportunities; 1 awaiting re-match");
     expect(waitingDetail("support follow-up", 0)).toBe("support follow-up");
   });

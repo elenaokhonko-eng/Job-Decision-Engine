@@ -245,3 +245,41 @@ def with_waiting_mark(label: str, mark: str) -> str:
         'Synthetic role'
     """
     return f"{label} - {mark}" if mark else label
+
+
+CLOSING_DATE_MARK = "Closing date passed"
+
+
+def closing_date_passed_label(passed: bool) -> str:
+    """Mark for a job whose closing date has passed with no re-check confirming it open since.
+
+    Args:
+        passed: ``availability_closing_date_passed`` is true for the job.
+
+    Returns:
+        The mark, or an empty string.
+
+    Example:
+        >>> closing_date_passed_label(False)
+        ''
+    """
+    if not passed:
+        return ""
+    return f"{CLOSING_DATE_MARK}, not re-checked as open since (stored outcome)"
+
+
+def count_past_closing_date(value: object, passed: int) -> object:
+    """A count that also says how many of the counted jobs have a passed closing date.
+
+    Args:
+        value: The count as shown (a number or "Unavailable").
+        passed: How many of those jobs have a passed closing date.
+
+    Returns:
+        ``value`` unchanged when none has, otherwise a text naming both numbers.
+
+    Example:
+        >>> count_past_closing_date(7, 2)
+        '7 (2 past closing date)'
+    """
+    return f"{value} ({passed} past closing date)" if passed else value

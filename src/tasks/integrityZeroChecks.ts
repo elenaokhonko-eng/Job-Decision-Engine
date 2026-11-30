@@ -516,9 +516,9 @@ export async function runZeroChecks(
     await leadsInListsOrQueue(db, workspaceId),
     await returnedLeadsNotQueued(db, workspaceId),
     await jobsAwaitingRematchOverLimit(db, workspaceId),
-    await closingDateJobsInListOrQueue(db, workspaceId),
     // Post phase: the drain's own pass reopens the rows a run before it would report.
     await blockedTasksOnDecidedJobs(db, workspaceId),
+    await closingDateJobsInListOrQueue(db, workspaceId),
   ];
   return [
     await rejectedJobsWithRecommendation(db, workspaceId),

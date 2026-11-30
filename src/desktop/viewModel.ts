@@ -14,7 +14,13 @@ export interface DesktopCounts {
   /** How many of the jobs behind each count wait for a re-match. */
   waiting: Readonly<Record<
     "totalJobs" | "priorityJobs" | "manualActionJobs" | "processingAutomaticallyJobs" | "technicalErrorJobs"
-    | "activeApplications" | "submittedApplications",
+    | "applications",
+    number
+  >>;
+  /** How many of the jobs behind each count have a passed closing date. */
+  pastClosingDate: Readonly<Record<
+    "totalJobs" | "priorityJobs" | "manualActionJobs" | "processingAutomaticallyJobs" | "technicalErrorJobs"
+    | "applications",
     number
   >>;
 }
@@ -22,6 +28,13 @@ export interface DesktopCounts {
 /** The detail line of a count, saying how many of the counted jobs wait for a re-match. */
 export function waitingDetail(detail: string, waiting: number): string {
   return waiting > 0 ? `${detail}; ${waiting} awaiting re-match` : detail;
+}
+
+export const CLOSING_DATE_MARK = "CLOSING DATE PASSED";
+
+/** The detail line of a count, saying how many of the counted jobs have a passed closing date. */
+export function pastClosingDateDetail(detail: string, passed: number): string {
+  return passed > 0 ? `${detail}; ${passed} past closing date` : detail;
 }
 
 export function safeExternalHref(value: string | null | undefined): string | null {
@@ -66,35 +79,46 @@ export function summarizeDesktopCounts(
   sources: SourceHealthRow[]
 ): DesktopCounts {
   const activeApplicationStatuses = new Set(["INTENT", "READY_TO_APPLY", "FOLLOW_UP", "INTERVIEW", "OFFER"]);
-  const counted = {
-    totalJobs: jobs,
+  const waits = (rows: ReadonlyArray<{ awaiting_rematch?: boolean }>) =>
+    rows.filter((row) => row.awaiting_rematch).length;
+  const passed = (rows: ReadonlyArray<{ closing_date_passed?: boolean }>) =>
+    rows.filter((row) => row.closing_date_passed).length;
+  return {
+    waiting: {
+      totalJobs: waits(jobs),
+      priorityJobs: waits(jobs.filter((job) =>
+        job.pipeline_display_category === "COMPLETED" && job.recommendation_outcome === "PRIORITY")),
+      manualActionJobs: waits(jobs.filter((job) => job.requires_user_action)),
+      processingAutomaticallyJobs: waits(jobs.filter((job) => job.pipeline_display_category === "PROCESSING_AUTOMATICALLY")),
+      technicalErrorJobs: waits(jobs.filter((job) => job.pipeline_display_category === "TECHNICAL_ERROR")),
+      applications: waits(applications.filter((application) =>
+        activeApplicationStatuses.has(application.application_status) || application.application_status === "SUBMITTED")),
+    },
+    pastClosingDate: {
+      totalJobs: passed(jobs),
+      priorityJobs: passed(jobs.filter((job) =>
+        job.pipeline_display_category === "COMPLETED" && job.recommendation_outcome === "PRIORITY")),
+      manualActionJobs: passed(jobs.filter((job) => job.requires_user_action)),
+      processingAutomaticallyJobs: passed(jobs.filter((job) => job.pipeline_display_category === "PROCESSING_AUTOMATICALLY")),
+      technicalErrorJobs: passed(jobs.filter((job) => job.pipeline_display_category === "TECHNICAL_ERROR")),
+      applications: passed(applications.filter((application) =>
+        activeApplicationStatuses.has(application.application_status) || application.application_status === "SUBMITTED")),
+    },
+    totalJobs: jobs.length,
     priorityJobs: jobs.filter((job) =>
       job.pipeline_display_category === "COMPLETED" && job.recommendation_outcome === "PRIORITY"
-    ),
-    manualActionJobs: jobs.filter((job) => job.requires_user_action),
+    ).length,
+    manualActionJobs: jobs.filter((job) => job.requires_user_action).length,
     processingAutomaticallyJobs: jobs.filter((job) =>
       job.pipeline_display_category === "PROCESSING_AUTOMATICALLY"
-    ),
+    ).length,
     technicalErrorJobs: jobs.filter((job) =>
       job.pipeline_display_category === "TECHNICAL_ERROR"
-    ),
+    ).length,
     activeApplications: applications.filter((application) =>
       activeApplicationStatuses.has(application.application_status)
-    ),
-    submittedApplications: applications.filter((application) => application.application_status === "SUBMITTED"),
-  };
-  const waiting = Object.fromEntries(
-    Object.entries(counted).map(([key, rows]) => [key, rows.filter((row) => row.awaiting_rematch).length]),
-  ) as DesktopCounts["waiting"];
-  return {
-    totalJobs: counted.totalJobs.length,
-    priorityJobs: counted.priorityJobs.length,
-    manualActionJobs: counted.manualActionJobs.length,
-    processingAutomaticallyJobs: counted.processingAutomaticallyJobs.length,
-    technicalErrorJobs: counted.technicalErrorJobs.length,
-    activeApplications: counted.activeApplications.length,
-    submittedApplications: counted.submittedApplications.length,
-    waiting,
+    ).length,
+    submittedApplications: applications.filter((application) => application.application_status === "SUBMITTED").length,
     runningTasks: tasks.filter((task) => ["PENDING", "RUNNING", "RETRY_WAIT"].includes(task.status)).length,
     failingSources: sources.filter((source) => source.status !== "ACTIVE").length,
   };
