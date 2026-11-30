@@ -13,7 +13,9 @@ import {
   listArchivedJobsWithOperationalStatus,
   restoreArchivedJob,
   archiveJobsAsPostingNotConfirmable,
+  archiveEligibleSnippetOnlyJobs,
   findSnippetOnlyArchiveCandidates,
+  splitSnippetOnlyCandidates,
 } from "../../services/jobArchive.js";
 import { validatePersistedDocumentCurrentness } from "../../documents/provenanceCurrentness.js";
 import { pgConnectionConfig, isLocalPostgresConnectionString } from "../../db/pgSsl.js";
@@ -22,8 +24,10 @@ import { claimPipelineTasks } from "../../tasks/pipelineTasks.js";
 import { reconcileStalePendingPipelineTasks } from "../../tasks/pipelineTaskCurrentness.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
 import { subtractCalendarMonths } from "../../services/jobArchivePolicy.js";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 
-const databaseUrl = process.env.DATABASE_URL || "";
+const databaseUrl = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL || "";
 const skipReal = !databaseUrl || !isLocalPostgresConnectionString(databaseUrl);
 const runStartedAt = new Date("2026-10-27T19:15:00.000Z");
 const oldPublicationDate = "2026-06-01T00:00:00.000Z";
@@ -1218,7 +1222,7 @@ describe.skipIf(skipReal)("daily job archiving PostgreSQL integration", () => {
 
     async function createAlertSnippetJob(
       context: WorkspaceContext,
-      options: { readonly lastSeen?: string; readonly fetchTask?: boolean; readonly extraSource?: string; readonly complete?: boolean; readonly sourceUrl?: string } = {},
+      options: { readonly lastSeen?: string; readonly fetchTask?: boolean; readonly extraSource?: string; readonly complete?: boolean; readonly sourceUrl?: string; readonly applyUrl?: string; readonly jobUrl?: string } = {},
     ): Promise<{ job: JobFixture; observationId: string }> {
       const job = await createJobFixture(context, { observationAt: null });
       await pool.query(
@@ -1229,15 +1233,17 @@ describe.skipIf(skipReal)("daily job archiving PostgreSQL integration", () => {
         `UPDATE canonical_jobs SET description_quality_status = $2, gate_decision = 'PASS' WHERE id = $1`,
         [job.canonicalJobId, options.complete ? "COMPLETE" : "INCOMPLETE"],
       );
+      if (options.jobUrl) await pool.query(`UPDATE canonical_jobs SET canonical_url = $2 WHERE id = $1`, [job.canonicalJobId, options.jobUrl]);
       const observationId = randomUUID();
       await pool.query(
         `INSERT INTO raw_job_observations (
            id, workspace_id, source_name, source_external_id, source_url, retrieved_at,
-           company_name, title, description_raw, raw_payload, raw_payload_hash, processing_status, job_version_id
-         ) VALUES ($1, $2, 'GMAIL_ALERT', $3, $4, $5, 'Alert Co', $6, $7, '{}'::jsonb, $8, 'PROCESSED', $9)`,
+           company_name, title, description_raw, raw_payload, raw_payload_hash, processing_status, job_version_id,
+           canonical_apply_url
+         ) VALUES ($1, $2, 'GMAIL_ALERT', $3, $4, $5, 'Alert Co', $6, $7, '{}'::jsonb, $8, 'PROCESSED', $9, $10)`,
         [
           observationId, job.workspaceId, `alert-${job.canonicalJobId}`, options.sourceUrl ?? `https://alerts.example.test/jobs/${job.canonicalJobId}`,
-          options.lastSeen ?? "2026-10-01T00:00:00.000Z", job.title, snippet, `raw-alert-${job.canonicalJobId}`, job.jobVersionId,
+          options.lastSeen ?? "2026-10-01T00:00:00.000Z", job.title, snippet, `raw-alert-${job.canonicalJobId}`, job.jobVersionId, options.applyUrl ?? null,
         ],
       );
       if (options.extraSource) await addSourceObservation(job, options.extraSource);
@@ -1261,19 +1267,44 @@ describe.skipIf(skipReal)("daily job archiving PostgreSQL integration", () => {
       }
     }
 
-    it("flags a LinkedIn alert snippet, which is never archived for being unread", async () => {
+    it("never archives a LinkedIn snippet job, by any of its links, in the dry-run choice or in the write", async () => {
       const context = await createWorkspace("snippet-linkedin");
-      const linkedIn = await createAlertSnippetJob(context, { sourceUrl: "https://www.linkedin.com/jobs/view/4900000301" });
-      const other = await createAlertSnippetJob(context);
+      const linkedInLink = "https://www.linkedin.com/jobs/view/4900000301";
+      const linkedIn = [
+        await createAlertSnippetJob(context, { sourceUrl: linkedInLink }),
+        // Only the job's own link is on LinkedIn, then only the observation's apply link.
+        await createAlertSnippetJob(context, { jobUrl: linkedInLink }),
+        await createAlertSnippetJob(context, { applyUrl: linkedInLink }),
+      ].map((entry) => entry.job.canonicalJobId);
+      const other = (await createAlertSnippetJob(context)).job.canonicalJobId;
       const client = await pool.connect();
       try {
         const rows = await findSnippetOnlyArchiveCandidates(client, { workspaceId: context.workspaceId, minAgeDays: 7 });
-        expect(new Map(rows.map((row) => [row.canonicalJobId, row.linkedIn]))).toEqual(
-          new Map([[linkedIn.job.canonicalJobId, true], [other.job.canonicalJobId, false]]),
-        );
+        const split = splitSnippetOnlyCandidates(rows);
+        expect(split.eligible.map((row) => row.canonicalJobId)).toEqual([other]);
+        expect(split.linkedInJobs.map((row) => row.canonicalJobId).sort()).toEqual([...linkedIn].sort());
+        expect(split.protectedJobs).toEqual([]);
+
+        await client.query("BEGIN");
+        const written = await archiveEligibleSnippetOnlyJobs(client, {
+          workspaceId: context.workspaceId, minAgeDays: 7, actor: "test:snippet-linkedin", restorePoint: "test",
+        });
+        await client.query("COMMIT");
+        expect(written).toEqual({ selected: 1, archivedJobIds: [other] });
+        const archived = await pool.query<{ id: string }>(
+          `SELECT id::text AS id FROM canonical_jobs WHERE workspace_id = $1 AND archived_at IS NOT NULL`, [context.workspaceId]);
+        expect(archived.rows.map((row) => row.id)).toEqual([other]);
       } finally {
         client.release();
       }
+    });
+
+    it("the script takes its dry-run choice and its write from these two functions only", () => {
+      const source = readFileSync(path.resolve(process.cwd(), "scripts/archive_snippet_only_jobs.ts"), "utf8");
+      expect(source).toContain("splitSnippetOnlyCandidates(candidates)");
+      expect(source).toContain("await archiveEligibleSnippetOnlyJobs(");
+      expect(source).not.toContain("archiveJobsAsPostingNotConfirmable");
+      expect(source).not.toMatch(/candidates\.filter/);
     });
 
     it("selects only old, unfetched, alert-only snippets; archives them reversibly; leaves everything else", async () => {

@@ -979,6 +979,47 @@ export async function findSnippetOnlyArchiveCandidates(
   }));
 }
 
+/**
+ * The one choice of which snippet-only candidates the script archives, for its dry run and its apply: a protected
+ * job and a LinkedIn job are left alone. A LinkedIn job is counted as LinkedIn only.
+ */
+export function splitSnippetOnlyCandidates(candidates: readonly SnippetOnlyArchiveCandidate[]): {
+  eligible: SnippetOnlyArchiveCandidate[];
+  protectedJobs: SnippetOnlyArchiveCandidate[];
+  linkedInJobs: SnippetOnlyArchiveCandidate[];
+} {
+  return {
+    eligible: candidates.filter((candidate) => !candidate.linkedIn && !candidate.protected),
+    protectedJobs: candidates.filter((candidate) => !candidate.linkedIn && candidate.protected),
+    linkedInJobs: candidates.filter((candidate) => candidate.linkedIn),
+  };
+}
+
+/**
+ * The write of the snippet-only rule. Call it inside a transaction: it reads the candidates again there and
+ * archives only those still eligible.
+ */
+export async function archiveEligibleSnippetOnlyJobs(
+  client: pg.PoolClient,
+  input: { workspaceId: string; minAgeDays: number; actor: string; restorePoint: string },
+): Promise<{ selected: number; archivedJobIds: string[] }> {
+  const { eligible } = splitSnippetOnlyCandidates(
+    await findSnippetOnlyArchiveCandidates(client, { workspaceId: input.workspaceId, minAgeDays: input.minAgeDays }),
+  );
+  const archivedJobIds = await archiveJobsAsPostingNotConfirmable(client, {
+    workspaceId: input.workspaceId,
+    canonicalJobIds: eligible.map((candidate) => candidate.canonicalJobId),
+    actor: input.actor,
+    details: {
+      rule: "snippet-only-never-fetched",
+      min_age_days: input.minAgeDays,
+      restore_point: input.restorePoint,
+      reason: "Alert snippet only; the posting was never fetched and its state is unknown (not closed).",
+    },
+  });
+  return { selected: eligible.length, archivedJobIds };
+}
+
 async function archiveOne(
   client: pg.PoolClient,
   capabilities: ArchiveSchemaCapabilities,

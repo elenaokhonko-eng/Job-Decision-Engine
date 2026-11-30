@@ -36,7 +36,7 @@ import pg from 'pg';
 import { pgConnectionConfig } from '../src/db/pgSsl.js';
 import { requireApprovedReplayTarget } from '../src/reporting/replayGuard.js';
 import { resolveWorkspaceContext } from '../src/workspace/context.js';
-import { archiveJobsAsPostingNotConfirmable, findSnippetOnlyArchiveCandidates } from '../src/services/jobArchive.js';
+import { archiveEligibleSnippetOnlyJobs, findSnippetOnlyArchiveCandidates, splitSnippetOnlyCandidates } from '../src/services/jobArchive.js';
 import { expireSnippetOnlyJobs } from '../src/ingestion/snippetExpiry.js';
 
 dotenv.config({ path: '.env.local' });
@@ -99,14 +99,13 @@ try {
   const candidates = await findSnippetOnlyArchiveCandidates(client as unknown as pg.PoolClient, { workspaceId: context.workspaceId, minAgeDays });
   await client.query('ROLLBACK');
 
-  const eligible = candidates.filter((c) => !c.protected && !c.linkedIn);
-  const protectedJobs = candidates.filter((c) => c.protected && !c.linkedIn);
+  const { eligible, protectedJobs, linkedInJobs } = splitSnippetOnlyCandidates(candidates);
   const seen = eligible.map((c) => c.lastSeenAt).filter((d): d is Date => d instanceof Date).sort((a, b) => a.getTime() - b.getTime());
   console.log(JSON.stringify({
     candidates: candidates.length,
     to_archive: eligible.length,
     protected_skipped: protectedJobs.length,
-    linkedin_skipped: candidates.filter((c) => c.linkedIn).length,
+    linkedin_skipped: linkedInJobs.length,
     by_gate_decision: tally(eligible, (c) => c.gateDecision ?? 'none'),
     by_stored_recommendation: tally(eligible, (c) => c.recommendationOutcome ?? 'none'),
     max_snippet_chars: eligible.reduce((m, c) => Math.max(m, c.snippetChars), 0),
@@ -123,23 +122,14 @@ try {
     if (argValue('confirm-workspace') !== context.workspaceId) throw new Error('Refusing to apply: --confirm-workspace must equal the resolved workspace id.');
     await client.query('BEGIN');
     try {
-      // Re-read inside the write transaction: only jobs that are still candidates and still unprotected are archived.
-      const fresh = (await findSnippetOnlyArchiveCandidates(client as unknown as pg.PoolClient, { workspaceId: context.workspaceId, minAgeDays })).filter((c) => !c.protected && !c.linkedIn);
-      const archived = await archiveJobsAsPostingNotConfirmable(client as unknown as pg.PoolClient, {
-        workspaceId: context.workspaceId,
-        canonicalJobIds: fresh.map((c) => c.canonicalJobId),
-        actor: 'script:archive_snippet_only_jobs',
-        details: {
-          rule: 'snippet-only-never-fetched',
-          min_age_days: minAgeDays,
-          restore_point: restorePoint,
-          reason: 'Alert snippet only; the posting was never fetched and its state is unknown (not closed).',
-        },
+      // Re-read inside the write transaction: only jobs that are still candidates and still eligible are archived.
+      const { selected, archivedJobIds } = await archiveEligibleSnippetOnlyJobs(client as unknown as pg.PoolClient, {
+        workspaceId: context.workspaceId, minAgeDays, actor: 'script:archive_snippet_only_jobs', restorePoint,
       });
       await client.query('COMMIT');
-      console.log(`APPLIED: archived ${archived.length} of ${fresh.length} fresh candidates (${eligible.length} at dry run).`);
-      if (archived.length !== fresh.length) {
-        console.error(`${fresh.length - archived.length} candidate(s) were not archived by the archive transition.`);
+      console.log(`APPLIED: archived ${archivedJobIds.length} of ${selected} fresh candidates (${eligible.length} at dry run).`);
+      if (archivedJobIds.length !== selected) {
+        console.error(`${selected - archivedJobIds.length} candidate(s) were not archived by the archive transition.`);
         process.exitCode = 1;
       }
     } catch (error) {

@@ -15,6 +15,9 @@ import {
 import { fetchGreenhouseJobs } from "../../services/adapters/greenhouse.js";
 import { fetchStartupJobs } from "../../services/adapters/startupjobs.js";
 import { fetchCanonicalWorkMode } from "../../services/workModeEnrichment.js";
+import { fetchAshbyJobs } from "../../services/adapters/ashby.js";
+import { fetchHimalayasJobs } from "../../services/adapters/himalayas.js";
+import { fetchLeverJobs } from "../../services/adapters/lever.js";
 
 // No automated request goes to LinkedIn. Every transport here is a stub that records what it was asked for.
 const LINKEDIN_LINKS = [
@@ -52,16 +55,23 @@ function postingTransport(redirectTo: string | null): { deps: PostingFetcherDepe
   };
 }
 
-/** Global fetch that redirects the first request to `redirectTo` and answers 200 afterwards. */
+/**
+ * Global fetch that redirects the first request to `redirectTo` and answers 200 afterwards. Like `fetch`, it follows
+ * the redirect itself (recording the target) unless asked not to, so a reader on plain `fetch` fails these tests.
+ */
 function stubFetch(redirectTo: string | null, status = 302): { requested: string[]; inits: RequestInit[] } {
   const requested: string[] = [];
   const inits: RequestInit[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: string | URL, init: RequestInit = {}) => {
     requested.push(String(input));
     inits.push(init);
-    return requested.length === 1 && redirectTo
-      ? new Response(null, { status, headers: { location: redirectTo } })
-      : new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    if (requested.length === 1 && redirectTo) {
+      if (init.redirect === "manual" || init.redirect === "error") {
+        return new Response(null, { status, headers: { location: redirectTo } });
+      }
+      requested.push(new URL(redirectTo, String(input)).toString());
+    }
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
   }));
   return { requested, inits };
 }
@@ -172,13 +182,41 @@ describe("source adapters and legacy readers", () => {
     expect(requested).toHaveLength(1);
   });
 
-  it("the legacy adapters do not follow a redirect into LinkedIn", async () => {
-    const board = stubFetch(INTO_LINKEDIN);
-    await expect(fetchGreenhouseJobs("Example Analytics", "exampleanalytics")).rejects.toBeInstanceOf(LinkedInRequestRefusedError);
-    expect(board.requested).toHaveLength(1);
-    const startup = stubFetch(INTO_LINKEDIN);
+  it.each([
+    ["Ashby", () => fetchAshbyJobs("Example Analytics", "exampleanalytics")],
+    ["Greenhouse", () => fetchGreenhouseJobs("Example Analytics", "exampleanalytics")],
+    ["Himalayas", () => fetchHimalayasJobs()],
+    ["Lever", () => fetchLeverJobs("Example Analytics", "exampleanalytics")],
+  ])("the legacy %s adapter does not follow a redirect into LinkedIn", async (_name, read) => {
+    const { requested } = stubFetch(INTO_LINKEDIN);
+    await expect(read()).rejects.toBeInstanceOf(LinkedInRequestRefusedError);
+    expect(requested).toHaveLength(1);
+    expect(requested.some((url) => isLinkedInUrl(url))).toBe(false);
+  });
+
+  it("the legacy startup.jobs adapter does not follow a redirect into LinkedIn", async () => {
+    const { requested } = stubFetch(INTO_LINKEDIN);
     expect(await fetchStartupJobs()).toEqual([]);
-    expect(startup.requested).toHaveLength(1);
+    expect(requested).toHaveLength(1);
+    expect(requested.some((url) => isLinkedInUrl(url))).toBe(false);
+  });
+
+  // The two ingest scripts connect to a database when run, so their request line is checked as written.
+  it.each([
+    "src/services/adapters/ashby.ts",
+    "src/services/adapters/greenhouse.ts",
+    "src/services/adapters/himalayas.ts",
+    "src/services/adapters/lever.ts",
+    "src/services/adapters/startupjobs.ts",
+    "scripts/ingest_65labs.ts",
+    "scripts/ingest_ashbyhq.ts",
+    "src/services/workModeEnrichment.ts",
+    "src/ingestion/adapters/baseAdapter.ts",
+    "src/db/db.ts",
+  ])("%s reads outside links only through the guarded fetch", (file) => {
+    const source = readFileSync(path.resolve(process.cwd(), file), "utf8");
+    expect(source).toContain("fetchRefusingLinkedIn(");
+    expect(source).not.toMatch(/(?<![\w.])fetch\(/);
   });
 
   it("the legacy URL check never requests LinkedIn, directly or by redirect", async () => {
@@ -188,6 +226,7 @@ describe("source adapters and legacy readers", () => {
     const hop = stubFetch(INTO_LINKEDIN);
     expect(await verifyUrlLive("https://www.efinancialcareers.sg/jobs-synthetic")).toBe(true);
     expect(hop.requested).toEqual(["https://www.efinancialcareers.sg/jobs-synthetic"]);
+    expect(hop.inits[0]!.redirect).toBe("manual");
   });
 
   it.each(["scripts/cleanup_expired_jobs.ts", "scripts/sync_linkedin_saved.ts"])("%s refuses to run", (script) => {
