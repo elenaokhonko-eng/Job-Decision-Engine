@@ -35,6 +35,7 @@ import { resolveWorkspaceContext } from '../src/workspace/context.js';
 import { archiveJobsAsPostingNotConfirmable } from '../src/services/jobArchive.js';
 import { regateJobIds } from './regate_job_ids.js';
 
+dotenv.config();
 dotenv.config({ path: '.env.local' });
 
 const argv = process.argv.slice(2);
