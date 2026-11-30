@@ -941,6 +941,18 @@ async function classifyGateRefresh(
   return reset;
 }
 
+/** What one job would get from a gate run, read just before its preview writes are rolled back. */
+export interface GatePreviewResult {
+  readonly canonicalJobId: string;
+  readonly status: "PASS" | "HARD_REJECT" | "NEEDS_VERIFICATION";
+  readonly rejectionCodes: readonly string[];
+  /** A job page would have been requested; the real run may therefore store a different result. */
+  readonly workModeFetchSkipped: boolean;
+  readonly processingState: string | null;
+  readonly recommendationOutcome: string | null;
+  readonly recommendationEligibility: string | null;
+}
+
 export async function runHardGates(
   clientOrPool?: pg.Pool | pg.PoolClient,
   options?: {
@@ -956,6 +968,11 @@ export async function runHardGates(
      * normal reset path.
      */
     versionRefresh?: boolean;
+    /**
+     * Preview: the whole run is one transaction that is rolled back, each job inside its own savepoint, and no job page is
+     * requested. Nothing is written. The client must not already be in a transaction (the final rollback would end it).
+     */
+    preview?: (result: GatePreviewResult) => void;
     /** Optional immutable answer context supplied by a task caller. */
     verificationAnswerContext?: VerificationAnswerContext | null;
     /** Answer revision identity from the task payload; stale revisions are ignored. */
@@ -981,9 +998,14 @@ export async function runHardGates(
     typeof (value as pg.Pool).connect === 'function' && !('release' in value);
   const ownsClient = isPool(pool);
   const client = ownsClient ? await pool.connect() : pool;
+  const preview = options?.preview;
   // Everything after the connection is acquired is inside the try, so any failure (a missing
   // workability policy file, a failed query) gives the pooled client back.
   try {
+    // Opened before the preference context is resolved: that resolution stores a context row.
+    if (preview) await client.query("BEGIN");
+    const beginJob = () => client.query(preview ? "SAVEPOINT gate_job" : "BEGIN");
+    const rollbackJob = () => client.query(preview ? "ROLLBACK TO SAVEPOINT gate_job" : "ROLLBACK");
 
     const ctx = options?.context ?? (await resolveWorkspaceContext(client as any));
     const preferenceContext = await resolveWorkspacePreferenceContext(client as pg.PoolClient, ctx, ['stage3']);
@@ -1099,8 +1121,9 @@ export async function runHardGates(
 
     console.log(`Found ${stagedJobs.length} canonical jobs to gate.`);
     for (const job of stagedJobs) {
-      await client.query("BEGIN");
+      await beginJob();
       try {
+        let workModeFetchSkipped = false;
         const rawJobAdapter = {
           id: job.id,
           title: job.normalized_title,
@@ -1197,7 +1220,8 @@ export async function runHardGates(
             workplace_type: job.workplace_type,
             location: job.location,
             description_text: job.description_text,
-          });
+          }, { readOnly: preview !== undefined });
+          workModeFetchSkipped = enriched.fetch_skipped === true;
           if (enriched.workplace_type !== "UNKNOWN") {
             rawJobAdapter.workplace_type = enriched.workplace_type;
             await client.query(
@@ -1339,7 +1363,7 @@ export async function runHardGates(
           ]
         );
         if (canonicalUpdate.rowCount !== 1) {
-          await client.query("ROLLBACK");
+          await rollbackJob();
           continue;
         }
 
@@ -1382,19 +1406,39 @@ export async function runHardGates(
           ]
         );
 
-        await client.query("COMMIT");
+        if (preview) {
+          const { rows: [after] } = await client.query<{ state: string | null; outcome: string | null; eligibility: string | null }>(
+            `SELECT COALESCE(processing_state, processing_status) AS state, recommendation_outcome AS outcome,
+                    recommendation_eligibility AS eligibility
+               FROM canonical_jobs WHERE workspace_id = $1 AND id = $2`,
+            [ctx.workspaceId, job.id],
+          );
+          await rollbackJob();
+          preview({
+            canonicalJobId: job.id,
+            status: gateResult.status,
+            rejectionCodes: gateResult.rejection_codes,
+            workModeFetchSkipped,
+            processingState: after?.state ?? null,
+            recommendationOutcome: after?.outcome ?? null,
+            recommendationEligibility: after?.eligibility ?? null,
+          });
+        } else {
+          await client.query("COMMIT");
+        }
         if (stampOnly) stampedCount++;
 
         const codeStr = gateResult.rejection_codes.length ? ` [${gateResult.rejection_codes.join(", ")}]` : "";
         // Job ids only: Actions logs are public, so employer names and titles are not logged.
-        console.log(`-> job ${job.id} : ${gateResult.status}${codeStr}`);
+        console.log(`-> ${preview ? "[preview] " : ""}job ${job.id} : ${gateResult.status}${codeStr}`);
       } catch (err) {
-        await client.query("ROLLBACK");
+        await rollbackJob();
         errorCount++;
         console.error(`❌ Failed to gate job ${job.id}: ${publicErrorSummary(err, "pipeline")}`);
       }
     }
   } finally {
+    if (preview) await client.query("ROLLBACK");
     if (ownsClient && typeof client.release === 'function') {
       client.release();
     }

@@ -111,6 +111,8 @@ export interface ReplayDeadLetterPipelineTaskResult {
  * gate outcome it discharged nothing, so the same task identity is reopened when it is enqueued again.
  */
 export const JOB_IS_LEAD_NO_OP_REPAIR_ACTION = "SKIPPED_JOB_IS_LEAD";
+/** The same for a job hidden by a passed closing date: reopened once a re-check has opened it. */
+export const CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION = "SKIPPED_CLOSING_DATE_PASSED";
 
 async function reopenBlockedOrSupersededTasks(client: QueryClient, workspaceId: string, taskIds: readonly string[]): Promise<number> {
   if (taskIds.length === 0) return 0;
@@ -124,7 +126,7 @@ async function reopenBlockedOrSupersededTasks(client: QueryClient, workspaceId: 
           heartbeat_at = NULL,
           claimed_by = NULL,
           -- Skipping a lead is not a failed attempt, however often the job turns into one.
-          attempt_count = CASE WHEN repair_action = '${JOB_IS_LEAD_NO_OP_REPAIR_ACTION}' THEN 0 ELSE attempt_count END,
+          attempt_count = CASE WHEN repair_action IN ('${JOB_IS_LEAD_NO_OP_REPAIR_ACTION}', '${CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION}') THEN 0 ELSE attempt_count END,
           last_error = NULL,
           blocked_on = NULL,
           blocked_reason = NULL,
@@ -135,7 +137,7 @@ async function reopenBlockedOrSupersededTasks(client: QueryClient, workspaceId: 
         AND id = ANY($2::uuid[])
         AND (status = 'BLOCKED_DEPENDENCY'
              OR (status = 'COMPLETED'
-                 AND repair_action IN ('SUPERSEDED_BY_GATE_OUTCOME', '${JOB_IS_LEAD_NO_OP_REPAIR_ACTION}')))
+                 AND repair_action IN ('SUPERSEDED_BY_GATE_OUTCOME', '${JOB_IS_LEAD_NO_OP_REPAIR_ACTION}', '${CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION}')))
       RETURNING id
     `,
     [workspaceId, [...taskIds]],
@@ -324,7 +326,7 @@ export async function enqueuePipelineTask(
     // (a later gate version) the same task identity must run, so a re-enqueue reopens it just like a blocked task.
     const supersededByGate = existing.rows[0].status === "COMPLETED" && (await (client as QueryClient).query<{ id: string }>(
       `SELECT id FROM pipeline_tasks WHERE workspace_id = $1 AND id = $2
-          AND repair_action IN ('SUPERSEDED_BY_GATE_OUTCOME', '${JOB_IS_LEAD_NO_OP_REPAIR_ACTION}')`,
+          AND repair_action IN ('SUPERSEDED_BY_GATE_OUTCOME', '${JOB_IS_LEAD_NO_OP_REPAIR_ACTION}', '${CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION}')`,
       [ctx.workspaceId, existing.rows[0].id]
     )).rows.length > 0;
     if (existing.rows[0].status === "BLOCKED_DEPENDENCY" || supersededByGate) {
@@ -394,7 +396,8 @@ export async function enqueuePipelineTasks(
     }
     existing += 1;
     if (state.status === "BLOCKED_DEPENDENCY" || (state.status === "COMPLETED" &&
-        (state.repairAction === "SUPERSEDED_BY_GATE_OUTCOME" || state.repairAction === JOB_IS_LEAD_NO_OP_REPAIR_ACTION))) {
+        (state.repairAction === "SUPERSEDED_BY_GATE_OUTCOME" || state.repairAction === JOB_IS_LEAD_NO_OP_REPAIR_ACTION ||
+          state.repairAction === CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION))) {
       blockedOrSuperseded.push(state.id);
     } else if (state.status === "COMPLETED" && task.input.taskType === "DECIDE_RECOMMENDATION" &&
         state.reassessmentReason?.startsWith("DECIDER_VERSION:")) {

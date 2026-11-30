@@ -20,7 +20,7 @@ import { DETERMINISTIC_EXTRACTOR_VERSION } from "../requirements/deterministicEx
 import { LANE_ROUTER_RULE_VERSION, runLaneRouting as defaultRunLaneRouting } from "../pipeline/laneRouter.js";
 import { loadWorkspaceLanesConfig } from "../pipeline/laneConfigLoader.js";
 import { laneRoutingCurrentSql, workspaceActiveLaneRoutingSql } from "../lanes/laneRoutingCurrency.js";
-import { isLeadJobVersion, listLeadJobIds } from "../modules/catalog/index.js";
+import { isClosingDatePassedJobVersion, isLeadJobVersion, listClosingDatePassedJobIds, listLeadJobIds } from "../modules/catalog/index.js";
 import { LEAD_QUEUE_NOTE, supersedeLeadEvaluationQueueRows } from "../pipeline/evaluationQueueLineage.js";
 import {
   AI_EVALUATION_OUTCOMES,
@@ -89,6 +89,7 @@ import {
   type ClaimedPipelineTask,
   type EnqueuePipelineTaskInput,
   JOB_IS_LEAD_NO_OP_REPAIR_ACTION,
+  CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION,
 } from "./pipelineTasks.js";
 import {
   diffProviderCalls,
@@ -170,6 +171,71 @@ export const supersededProfileMatchSql = (): string => `(
   OR ${unmatchedParkedByOtherMatcherSql("c", "mr")}
 )`;
 
+/**
+ * The latest match run of a job that is LANE_ROUTED although that run COMPLETED for its current version, or NULL.
+ * The matcher never leaves a job LANE_ROUTED after a completed run, so a later route put it back and nothing else
+ * moves it on. NULL while a match task for the version is still outstanding.
+ */
+function strandedAfterMatchRunSql(canonicalAlias: string, versionAlias: string): string {
+  return `(
+    SELECT stranded.id
+      FROM match_runs stranded
+     WHERE COALESCE(${canonicalAlias}.processing_state, ${canonicalAlias}.processing_status) = 'LANE_ROUTED'
+       AND stranded.workspace_id = ${canonicalAlias}.workspace_id
+       AND stranded.id = ${canonicalAlias}.latest_match_run_id
+       AND stranded.job_version_id = ${versionAlias}.id
+       AND stranded.status = 'COMPLETED'
+       AND NOT EXISTS (
+         SELECT 1 FROM pipeline_tasks outstanding
+          WHERE outstanding.workspace_id = ${canonicalAlias}.workspace_id
+            AND outstanding.task_type = 'MATCH_PROFILE_EVIDENCE'
+            AND outstanding.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'BLOCKED_DEPENDENCY')
+            AND outstanding.payload->>'job_version_id' = ${versionAlias}.id::text
+       )
+  )`;
+}
+
+/** States in which a decision is made from a profile match; so is any job whose gate result is PASS. */
+const MATCH_DEPENDENT_STATES = ["LANE_ROUTED", "MATCHED", "QUEUED_FOR_AI", "EVALUATING", "AI_EVALUATED", "EVALUATED"] as const;
+/** States decided without a match whatever the gate said, or not decided at all. */
+const MATCH_FREE_STATES = ["ROUTING_DEFERRED", "UNMATCHED", "MANUALLY_REMOVED", "RAW_STAGED", "PREQUALIFIED"] as const;
+
+/**
+ * SQL form of the DECIDE_RECOMMENDATION handler's rule: the job (canonical alias) cannot be decided without a current
+ * match, so a decision task blocks while there is none. A restore decision never blocks and is not covered here.
+ */
+export function decisionRequiresMatchSql(canonicalAlias: string): string {
+  const state = `COALESCE(${canonicalAlias}.processing_state, ${canonicalAlias}.processing_status, '')`;
+  const list = (states: readonly string[]) => states.map((value) => `'${value}'`).join(", ");
+  return `(${state} NOT IN (${list(MATCH_FREE_STATES)})
+    AND (COALESCE(${canonicalAlias}.gate_decision, '') = 'PASS' OR ${state} IN (${list(MATCH_DEPENDENT_STATES)})))`;
+}
+
+/** SQL predicate: the job's latest match is current for this job version and the active profile. */
+export function currentMatchForVersionSql(canonicalAlias: string, jobVersionIdSql: string, extraSql = ""): string {
+  return `EXISTS (
+       SELECT 1
+       FROM job_versions jv
+       JOIN profile_versions pv
+         ON pv.workspace_id = jv.workspace_id
+        AND pv.status = 'ACTIVE'
+       JOIN match_runs mr
+         ON mr.workspace_id = jv.workspace_id
+        AND mr.canonical_job_id = jv.canonical_job_id
+        AND mr.id = ${canonicalAlias}.latest_match_run_id
+        AND mr.job_version_id = jv.id
+        AND mr.profile_version_id = pv.id
+        AND mr.requirement_set_id = jv.active_requirement_set_id
+        AND mr.job_content_hash = jv.content_hash
+        AND mr.context_fingerprint IS NOT NULL
+        AND mr.status = 'COMPLETED'
+        ${extraSql}
+       WHERE jv.workspace_id = ${canonicalAlias}.workspace_id
+         AND jv.canonical_job_id = ${canonicalAlias}.id
+         AND jv.id = ${jobVersionIdSql}
+     )`;
+}
+
 export type PipelineStageTaskType = (typeof PIPELINE_STAGE_TASK_TYPES)[number];
 
 export function parsePipelineTaskTypes(raw: string | undefined): PipelineStageTaskType[] {
@@ -248,6 +314,8 @@ export interface SeedPipelineTasksSummary {
    * active profile (inserted or already existing).
    */
   supersededProfileMatch?: number;
+  /** Blocked decision tasks put back to PENDING by this pass. */
+  reopenedBlockedDecisions?: number;
 }
 
 export type PipelineWorkerExitReason =
@@ -1191,6 +1259,8 @@ export async function seedRecoverablePipelineTasks(
 
     // Leads are filtered before the cap, so they take no seed slot.
     const leadIds = await listLeadJobIds(client as any, ctx.workspaceId);
+    // The seed leaves out jobs hidden by a passed closing date, so they take none of its slots.
+    const closingDatePassedIds = await listClosingDatePassedJobIds(client as any, ctx.workspaceId);
 
     const aiWork = readAiWorkSettings();
     // Seed AI enqueue first. Jobs matched and decided outside the task chain (rematch and replay
@@ -1294,7 +1364,7 @@ export async function seedRecoverablePipelineTasks(
         ctx.workspaceId,
         maxPerType,
         ...(aiWork.mode === "OPEN" ? [aiWork.scoreCutoff, aiWork.scorePolicy] : [null, null]),
-        leadIds,
+        [...leadIds, ...closingDatePassedIds],
         LEAD_QUEUE_NOTE,
       ],
       (row) => ({
@@ -1972,6 +2042,7 @@ export async function seedRecoverablePipelineTasks(
       `SELECT c.id AS canonical_job_id,
               COALESCE(c.latest_job_version_id, jv.id) AS job_version_id,
               active_profile.id AS profile_version_id,
+              ${strandedAfterMatchRunSql("c", "target_jv")} AS superseded_match_run_id,
               TRUE AS reprocess_existing_state
        FROM canonical_jobs c
        CROSS JOIN LATERAL (
@@ -2051,6 +2122,8 @@ export async function seedRecoverablePipelineTasks(
           job_version_id: requiredSeedValue(row, "job_version_id"),
           profile_version_id: row.profile_version_id,
           ...(row.reprocess_existing_state === true ? { reprocess_existing_state: true } : {}),
+          // A stranded job's re-match is named after the run it replaces, so the completed first match cannot suppress it.
+          ...(typeof row.superseded_match_run_id === "string" ? { superseded_match_run_id: row.superseded_match_run_id } : {}),
         },
       }),
       enabledTypes,
@@ -2058,6 +2131,11 @@ export async function seedRecoverablePipelineTasks(
     seedScope,
     maxPerType,
     );
+
+    // Before the seed: a blocked decision counts as outstanding and holds later work for its job version back.
+    if (!enabledTypes || enabledTypes.has("DECIDE_RECOMMENDATION")) {
+      summary.reopenedBlockedDecisions = await reopenBlockedDecisionTasks(client as any, ctx, { includeTestFixtures, jobVersionIds: seedScope.jobVersionIds });
+    }
 
     await selectAndEnqueue(
       client as any,
@@ -2338,27 +2416,8 @@ async function jobVersionHasCurrentMatch(
     : "";
   const { rows } = await (clientOrPool as QueryClient).query<{ exists: boolean }>(
     `SELECT EXISTS (
-       SELECT 1
-       FROM canonical_jobs c
-       JOIN job_versions jv
-         ON jv.workspace_id = c.workspace_id
-        AND jv.canonical_job_id = c.id
-        AND jv.id = $2
-       JOIN profile_versions pv
-         ON pv.workspace_id = c.workspace_id
-        AND pv.status = 'ACTIVE'
-       JOIN match_runs mr
-         ON mr.workspace_id = c.workspace_id
-        AND mr.canonical_job_id = c.id
-        AND mr.id = c.latest_match_run_id
-        AND mr.job_version_id = jv.id
-        AND mr.profile_version_id = pv.id
-        AND mr.requirement_set_id = jv.active_requirement_set_id
-        AND mr.job_content_hash = jv.content_hash
-        AND mr.context_fingerprint IS NOT NULL
-        AND mr.status = 'COMPLETED'
-        ${matcherRulesPredicate}
-       WHERE c.workspace_id = $1
+       SELECT 1 FROM canonical_jobs c
+        WHERE c.workspace_id = $1 AND ${currentMatchForVersionSql("c", "$2::uuid", matcherRulesPredicate)}
      ) AS exists`,
     [ctx.workspaceId, jobVersionId]
   );
@@ -2923,6 +2982,8 @@ async function reactivateBlockedDependencyTasks(
   jobVersionId: string,
   clientOrPool: pg.Pool | pg.PoolClient,
   ctx: WorkspaceContext,
+  /** Wake only tasks of this type; by default every task waiting for that repair. */
+  blockedTaskType?: PipelineStageTaskType,
 ): Promise<void> {
   await (clientOrPool as QueryClient).query(
     `UPDATE pipeline_tasks
@@ -2941,9 +3002,61 @@ async function reactivateBlockedDependencyTasks(
      WHERE workspace_id = $1
        AND status = 'BLOCKED_DEPENDENCY'
        AND repair_action = $2
-       AND payload->>'job_version_id' = $3`,
-    [ctx.workspaceId, repairTaskType, jobVersionId],
+       AND payload->>'job_version_id' = $3
+       AND ($4::text IS NULL OR task_type = $4)`,
+    [ctx.workspaceId, repairTaskType, jobVersionId, blockedTaskType ?? null],
   );
+}
+
+/**
+ * Decision tasks that wait for a match, including rows stored with a sentence as their repair_action. Each such row is
+ * given the value the unblock step looks for, and is woken when its handler would no longer block: the job has a current
+ * match, no longer needs one, or has moved to a newer version. A row that still has to wait stays blocked.
+ */
+async function reopenBlockedDecisionTasks(
+  client: QueryClient,
+  ctx: WorkspaceContext,
+  options: {
+    includeTestFixtures: boolean;
+    /** The pass's job-version scope. An observation scope never gets here: the canonical seeds cannot be scoped by one. */
+    jobVersionIds?: readonly string[];
+  },
+): Promise<number> {
+  const waiting = `blocked.workspace_id = $1
+       AND blocked.task_type = 'DECIDE_RECOMMENDATION'
+       AND blocked.status = 'BLOCKED_DEPENDENCY'
+       AND blocked.blocked_on = 'MATCH_PROFILE_EVIDENCE:' || (blocked.payload->>'job_version_id')
+       AND ($2::text[] IS NULL OR blocked.payload->>'job_version_id' = ANY($2::text[]))`;
+  const params = [ctx.workspaceId, options.jobVersionIds ? [...options.jobVersionIds] : null];
+  await client.query(
+    `UPDATE pipeline_tasks blocked
+        SET repair_action = 'MATCH_PROFILE_EVIDENCE', updated_at = NOW()
+      WHERE ${waiting}
+        AND blocked.repair_action IS DISTINCT FROM 'MATCH_PROFILE_EVIDENCE'`,
+    params,
+  );
+  const woken = await client.query<{ id: string }>(
+    `UPDATE pipeline_tasks blocked
+        SET status = 'PENDING', available_at = NOW(), lease_id = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
+            claimed_by = NULL, last_error = NULL, blocked_on = NULL, blocked_reason = NULL, repair_action = NULL,
+            completed_at = NULL, updated_at = NOW()
+       FROM job_versions blocked_version
+       JOIN canonical_jobs c
+         ON c.workspace_id = blocked_version.workspace_id AND c.id = blocked_version.canonical_job_id
+      WHERE ${waiting}
+        AND blocked_version.workspace_id = blocked.workspace_id
+        AND blocked_version.id::text = blocked.payload->>'job_version_id'
+        AND c.archived_at IS NULL
+        ${options.includeTestFixtures ? "" : "AND c.is_test_fixture IS NOT TRUE"}
+        AND (
+          c.latest_job_version_id IS DISTINCT FROM blocked_version.id
+          OR NOT ${decisionRequiresMatchSql("c")}
+          OR ${currentMatchForVersionSql("c", "blocked_version.id")}
+        )
+      RETURNING blocked.id`,
+    params,
+  );
+  return woken.rows.length;
 }
 
 class PipelineTaskRetryAtError extends Error {
@@ -3464,7 +3577,8 @@ async function maybeEnqueueAfterTask(
       // inputs, so the current match and decision stay authoritative. Resume AI enqueue for an
       // eligible job; the payload's routing version gives the task a fresh identity.
       if (
-        state.processingState === "LANE_ROUTED" &&
+        // The re-route leaves a matched job in its state, so these are the states the supersession seed selects.
+        ["LANE_ROUTED", "MATCHED", "DEFERRED_BUDGET"].includes(state.processingState || "") &&
         state.recommendationEligibility === "ELIGIBLE" &&
         isAiEvaluationOutcome(state.recommendationOutcome)
       ) {
@@ -3506,6 +3620,9 @@ async function maybeEnqueueAfterTask(
       return insertedSuccessors;
     }
     await enqueueSuccessor("DECIDE_RECOMMENDATION", jobVersionId, stagePayload);
+    // A decision that blocked for want of this match has another identity than that successor, so it is woken here.
+    // An AI enqueue waiting on the same match stays blocked until a decision completes.
+    await reactivateBlockedDependencyTasks("MATCH_PROFILE_EVIDENCE", jobVersionId, clientOrPool, ctx, "DECIDE_RECOMMENDATION");
     return insertedSuccessors;
   }
 
@@ -4024,9 +4141,11 @@ async function executeStageTask(
         "UNMATCHED",
         "MATCHED",
         "QUEUED_FOR_AI",
+        "DEFERRED_BUDGET",
         "EVALUATING",
         "AI_EVALUATED",
         "EVALUATED",
+        "NEEDS_MANUAL_REVIEW",
       ].includes(processingState ?? "")
     ) {
       if (rerouteSupersededLaneRouting && await findSupersededLaneRouting(clientOrPool, ctx, jobVersionId)) {
@@ -4251,14 +4370,8 @@ async function executeStageTask(
       }
       terminalWithOutcome = true;
     }
-    const matchDependentStates = new Set([
-      "LANE_ROUTED",
-      "MATCHED",
-      "QUEUED_FOR_AI",
-      "EVALUATING",
-      "AI_EVALUATED",
-      "EVALUATED",
-    ]);
+    // decisionRequiresMatchSql states this rule for the unblock step and the zero check.
+    const matchDependentStates = new Set<string>(MATCH_DEPENDENT_STATES);
     const isRoutingDeferred = decisionState.processingState === "ROUTING_DEFERRED";
     const isUnmatched = decisionState.processingState === "UNMATCHED";
     const requiresCurrentMatch =
@@ -4281,7 +4394,8 @@ async function executeStageTask(
       if (matchTaskInserted) onSuccessorTaskCreated();
       throw new PipelineTaskDependencyBlockedError(
         `MATCH_PROFILE_EVIDENCE:${jobVersionId}`,
-        "Run a current profile match, then resume DECIDE_RECOMMENDATION.",
+        // The task type the unblock step looks for, not a sentence.
+        "MATCH_PROFILE_EVIDENCE",
         `Recommendation decision is blocked until a current match exists for job_version_id=${jobVersionId}.`
       );
     }
@@ -4340,6 +4454,11 @@ async function executeStageTask(
     // A task created before its job became a lead completes without queueing: a lead waits for no cut-off approval.
     if (await isLeadJobVersion(clientOrPool, ctx.workspaceId, jobVersionId)) {
       onDesignedNoOp(JOB_IS_LEAD_NO_OP_REPAIR_ACTION);
+      return;
+    }
+    // A task whose job is hidden by a passed closing date completes with the reason, so it is reopened after a re-check.
+    if (await isClosingDatePassedJobVersion(clientOrPool, ctx.workspaceId, jobVersionId)) {
+      onDesignedNoOp(CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION);
       return;
     }
     // A task created before the cut-off applied waits, visibly, instead of completing without queueing anything.

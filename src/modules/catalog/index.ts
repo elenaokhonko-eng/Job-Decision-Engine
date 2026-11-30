@@ -9,5 +9,5 @@ export {
   listLeadJobsByDefinition,
   type LeadJobs,
 } from "./handlers/jobLead.js";
-export { listClosingDatePassedJobIds } from "./handlers/closingDate.js";
+export { isClosingDatePassedJobVersion, listClosingDatePassedJobIds } from "./handlers/closingDate.js";
 export { normalizeJobIdentity, type JobIdentityNames } from "./domain/jobIdentity.js";

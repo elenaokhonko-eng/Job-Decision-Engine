@@ -360,6 +360,16 @@ Stored in `canonical_jobs.processing_state` (`processing_status` holds the same 
 
 [`AGENTS.md`](../AGENTS.md) describes the flow with conceptual names. They map to stored values as follows: DISCOVERED is a row in `raw_job_observations`; NORMALIZED is `RAW_STAGED`; GATE_PASSED is `PREQUALIFIED`; EVALUATED is `AI_EVALUATED`.
 
+### Re-routing a matched job
+
+A routing task can finish after the job was matched: a routing replay after a router rule change, a late or repeated task, a re-route after lane content changed. The router then stores its lane decision and lane, and leaves the job state as it is when the job stays in a lane and is `MATCHED`, `QUEUED_FOR_AI`, `DEFERRED_BUDGET`, `EVALUATING`, `AI_EVALUATED`, `EVALUATED`, `NEEDS_MANUAL_REVIEW`, or `UNMATCHED` by the matcher. It keeps the stored reason too. A re-route that finds no lane still sets `UNMATCHED`.
+
+A job that is `LANE_ROUTED` while its latest match run is `COMPLETED` for the current version was put back by such a route. The match seed re-matches it once no match task is outstanding, under the identity of the run it replaces (`rematch-<match run id>`), so a completed earlier match task cannot suppress it.
+
+### Blocked decisions
+
+A `DECIDE_RECOMMENDATION` task that finds no current match it needs queues one and waits as `BLOCKED_DEPENDENCY`, with `repair_action = MATCH_PROFILE_EVIDENCE`. A completed match wakes it (an AI enqueue waiting on the same match still waits for the decision). The seeding pass covers every other case, rows stored earlier with a sentence as `repair_action` included: it wakes the task once the job has a current match, no longer needs one, or has a newer version. The post-drain zero check `blocked_task_on_decided_job` reports a blocked task of any type on a live job that has a current decision. The one exception, the AI score cut-off wait, is reported by name and count and does not fail the check. The pass reopens only decision tasks: another blocked task the check reports (for example one left on a replaced job version while waiting for posting content) waits for its own repair or for an operator.
+
 ### Decision values
 
 | Fact | Values | Owner |
@@ -392,7 +402,7 @@ Posting age decides nothing about whether a job is open (owner decision 2026-11-
 
 A passed closing date is not a closure (owner decision). The job is hidden (`availability_closing_date_passed`: not current, state `UNKNOWN`) and a re-check is queued, whether or not the posting was ever verified. Only a re-check can close it. The decider records the `AVAILABILITY` readiness check as `NEEDS_VERIFICATION` (`CLOSING_DATE_PASSED`), so the date never changes a stored outcome, and a readiness result expires no later than a closing date still ahead. A re-check that confirms the posting open at or after the date supersedes the date (an assumption, not an owner decision); a sighting by ingestion alone does not.
 
-While the date stands the job is also absent from Verify then apply (the list says how many), gets no new AI queue row, and a row queued earlier waits unclaimed; its state and outcome do not change. A re-check never archives it for being unreadable: it is read again every 7 days. The zero check `closing_date_job_in_list_or_queue` runs the app's own list queries and looks at the queue. Record views (All, status buckets, counts) still show the job under its stored outcome.
+While the date stands the job is also absent from Verify then apply (the list says how many), gets no new AI queue row, and a row queued earlier waits unclaimed; its state and outcome do not change. A re-check never archives it for being unreadable: it is read again every 7 days. The zero check `closing_date_job_in_list_or_queue` runs the app's own list queries and looks at the queue. All, the status buckets and the counts keep showing the job under its stored outcome, marked "closing date passed" (owner decision, 1 December): the dashboard reads `availability_closing_date_passed` from the view and writes nothing, the API adds `closing_date_passed` to shortlist, rejected and application rows, and the desktop app shows the mark. The Archive list and the legacy `/api/jobs` are not marked.
 
 The automatic re-check never requests a link the manual check never requests (`src/ingestion/availabilityCheckLinks.ts`: LinkedIn, MyCareersFuture and other aggregators, job boards), redirects included. Such a job is not queued, counts no failed read, is never archived by the re-check and stays hidden once its window or date has passed. Feed reads go to the employer's board API and are outside the aggregator and job-board part of this rule; the LinkedIn rule below covers them too, and a feed that leads to LinkedIn counts as no read.
 
