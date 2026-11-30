@@ -74,10 +74,9 @@ describe("the LinkedIn host rule", () => {
     for (const link of [...OTHER_LINKS, "not a url"]) expect(isLinkedInUrl(link), link).toBe(false);
   });
 
-  it("the app's SQL pattern is the same text", () => {
-    const source = readFileSync(path.resolve(process.cwd(), "streamlit_app.py"), "utf8");
-    const pattern = /LINKEDIN_LINK_SQL_PATTERN = \(\s*"([^"]*)"\s*\)/.exec(source)?.[1];
-    expect(pattern).toBe(LINKEDIN_LINK_SQL_PATTERN);
+  it("the view of migration 129 holds the same SQL pattern", () => {
+    const migration = readFileSync(path.resolve(process.cwd(), "migrations/129_job_recheck_link_view.sql"), "utf8");
+    expect(migration).toContain(`chosen.link ~* '${LINKEDIN_LINK_SQL_PATTERN}'`);
   });
 });
 
@@ -143,6 +142,14 @@ describe("fetchRefusingLinkedIn", () => {
     expect(inits[1]!.body).toBeUndefined();
     expect(new Headers(inits[1]!.headers).get("authorization")).toBeNull();
     expect(new Headers(inits[1]!.headers).get("accept")).toBe("application/json");
+  });
+
+  it("fails a redirect where fetch would: redirect error, or a hop that is not HTTP(S)", async () => {
+    for (const [target, init] of [["https://b.example.test/", { redirect: "error" }], ["data:text/plain,synthetic", {}]] as const) {
+      const { requested } = stubFetch(target);
+      await expect(fetchRefusingLinkedIn("https://a.example.test/", init)).rejects.toBeInstanceOf(TypeError);
+      expect(requested).toHaveLength(1);
+    }
   });
 
   it("gives a caller that asked for manual redirects the redirect itself, and stops after five hops", async () => {

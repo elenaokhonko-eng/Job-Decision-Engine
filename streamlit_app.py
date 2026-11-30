@@ -714,16 +714,21 @@ REVIEW_AWAITING_AVAILABILITY_COUNT_QUERY = """
       AND NOT COALESCE(availability.availability_current, FALSE)
 """
 
-# LinkedIn is never requested, so a lapsed LinkedIn job stays hidden until the next saved-jobs export. These are
-# the ranked outcomes the lists would show if the posting were confirmed open; a confirmed closure is not "lapsed".
-# The link pattern is LINKEDIN_LINK_SQL_PATTERN of src/platform/security (a test keeps the two equal).
-LINKEDIN_LINK_SQL_PATTERN = (
-    "^[[:space:]]*https?://([^/?#]*[.@])?(linkedin[.]com|linkedin[.]cn|lnkd[.]in|licdn[.]com)[.]*(:[0-9]*)?([/?#]|$)"
-)
-
+# LinkedIn is never requested, so a lapsed job whose re-check link is on LinkedIn (v_job_recheck_link, the link the
+# re-check would read) stays hidden until a saved-jobs export. These are the ranked outcomes the lists would show if
+# the posting were confirmed open; a confirmed closure is not "lapsed". A passed closing date is counted apart: only
+# a re-check supersedes it, so an export does not bring that job back.
 LINKEDIN_LAPSED_HIDDEN_COUNT_QUERY = """
-    SELECT COUNT(*)::int AS awaiting_count
+    SELECT COUNT(*) FILTER (WHERE NOT COALESCE(availability.availability_closing_date_passed, FALSE))::int
+             AS awaiting_count,
+           COUNT(*) FILTER (WHERE COALESCE(availability.availability_closing_date_passed, FALSE))::int
+             AS closing_date_count
     FROM v_canonical_shortlist_scoped AS jobs
+    JOIN v_job_recheck_link AS recheck
+      ON recheck.workspace_id = jobs.workspace_id
+     AND recheck.canonical_job_id = jobs.canonical_job_id
+     AND recheck.job_version_id::text = jobs.job_version_id::text
+     AND recheck.linkedin_link
     LEFT JOIN v_job_availability_current AS availability
       ON availability.workspace_id = jobs.workspace_id
      AND availability.canonical_job_id = jobs.canonical_job_id
@@ -733,7 +738,6 @@ LINKEDIN_LAPSED_HIDDEN_COUNT_QUERY = """
       AND jobs.processing_state NOT IN ('HARD_REJECTED', 'MANUALLY_REMOVED')
       AND NOT COALESCE(availability.availability_current, FALSE)
       AND NOT COALESCE(availability.availability_confirmed_closed, FALSE)
-      AND jobs.canonical_url ~* %s
 """
 
 APPLICATIONS_READ_MODEL_QUERY = """
@@ -951,10 +955,13 @@ def fetch_verify_hidden_by_closing_date_count():
     return int(rows[0]["awaiting_count"]) if rows else 0
 
 
-def fetch_linkedin_lapsed_hidden_count():
+def fetch_linkedin_lapsed_hidden_counts():
+    """(hidden until an export, hidden by a passed closing date) LinkedIn jobs."""
     workspace_id = _active_workspace_id()
-    rows = _read_model_query(LINKEDIN_LAPSED_HIDDEN_COUNT_QUERY, (workspace_id, LINKEDIN_LINK_SQL_PATTERN))
-    return int(rows[0]["awaiting_count"]) if rows else 0
+    rows = _read_model_query(LINKEDIN_LAPSED_HIDDEN_COUNT_QUERY, (workspace_id,))
+    if not rows:
+        return 0, 0
+    return int(rows[0]["awaiting_count"]), int(rows[0]["closing_date_count"])
 
 
 def fetch_review_jobs():
@@ -2535,14 +2542,20 @@ with tab_dashboard:
     st.subheader(f"{workspace_category} ({category_count if category_count is not None else 'unavailable'})")
     # Shown on every category: these jobs are missing from the lists, so no one list can carry the number.
     try:
-        linkedin_lapsed = fetch_linkedin_lapsed_hidden_count()
+        linkedin_lapsed, linkedin_closing_date = fetch_linkedin_lapsed_hidden_counts()
     except Exception as exc:
-        linkedin_lapsed = None
+        linkedin_lapsed = linkedin_closing_date = None
         st.error(f"The count of lapsed LinkedIn jobs is unavailable: {exc}")
     if linkedin_lapsed is not None:
+        closing_date_note = (
+            f" {linkedin_closing_date} more have a passed closing date and stay hidden even after an export."
+            if linkedin_closing_date
+            else ""
+        )
         st.caption(
-            f"LinkedIn jobs hidden until your next saved-jobs export: {linkedin_lapsed}. LinkedIn is never "
-            "requested automatically; unsaved LinkedIn jobs and manual links are not in that export."
+            "LinkedIn jobs hidden from Top 10, Apply Now, Review and Track until your next saved-jobs export: "
+            f"{linkedin_lapsed}.{closing_date_note} LinkedIn is never requested automatically; unsaved LinkedIn "
+            "jobs and manual links are not in that export."
         )
     if workspace_category == VERIFY_THEN_APPLY_CATEGORY:
         try:

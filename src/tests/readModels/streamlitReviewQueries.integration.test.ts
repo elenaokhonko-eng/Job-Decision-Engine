@@ -9,7 +9,8 @@ import { runMigrations } from "../../db/migrate.js";
 import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
 import { CLOSING_DATE_STREAMLIT_LISTS, closingDateJobsInListOrQueue } from "../../tasks/integrityZeroChecks.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
-import { LINKEDIN_LINK_SQL_PATTERN } from "../../platform/security/index.js";
+import { blockedLinkReason, loadJobBoardHosts } from "../../ingestion/availabilityCheckLinks.js";
+import { findRecheckCandidate } from "../../tasks/availabilityRecheck.js";
 
 // Runs the Streamlit Review, Verify-then-apply, Track and Apply Now read-model
 // queries against a migrated schema with seeded jobs. Fixtures are synthetic.
@@ -500,26 +501,76 @@ describe.skipIf(skipReal)("Streamlit review and verification read-model queries 
     // List plus count account for every REVIEW job.
     expect(visible.length + (await awaiting())).toBe(await allReview());
   });
-  it("counts the lapsed LinkedIn jobs the lists hide, and no open, closed or other-site job", async () => {
+  it("counts the lapsed jobs by the link the re-check would read, and a passed closing date apart", async () => {
     const database = db();
     const { workspaceId } = workspace();
-    const count = async () => (await database.query<{ awaiting_count: number }>(
-      streamlitQuery("LINKEDIN_LAPSED_HIDDEN_COUNT_QUERY"), [workspaceId, LINKEDIN_LINK_SQL_PATTERN],
-    )).rows[0]!.awaiting_count;
-    const before = await count();
-    const seed = async (title: string, link: string, lapsed: boolean) => {
+    const counts = async () => (await database.query<{ awaiting_count: number; closing_date_count: number }>(
+      streamlitQuery("LINKEDIN_LAPSED_HIDDEN_COUNT_QUERY"), [workspaceId],
+    )).rows[0]!;
+    const before = await counts();
+
+    const linkedIn = "https://www.linkedin.com/jobs/view/4900000401";
+    const employer = "https://careers.example.test/jobs/4900000401";
+    interface Sighting { readonly url: string | null; readonly applyUrl?: string; readonly source?: string; readonly daysAgo?: number }
+    const seed = async (title: string, canonicalUrl: string, sightings: readonly Sighting[], lapsed = true) => {
       const job = await seedJob({ title, gate: "PASS", eligibility: "ELIGIBLE", outcome: "REVIEW", readiness: "READY" });
-      await database.query(`UPDATE canonical_jobs SET canonical_url = $2 WHERE id = $1`, [job.canonicalJobId, link]);
+      await database.query(`UPDATE canonical_jobs SET canonical_url = $2 WHERE id = $1`, [job.canonicalJobId, canonicalUrl]);
       if (lapsed) await database.query(`UPDATE job_versions SET availability_recheck_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [job.jobVersionId]);
+      // Only the sightings of this case: seedJob stored one of its own.
+      await database.query(`DELETE FROM raw_job_observations WHERE job_version_id = $1`, [job.jobVersionId]);
+      for (const sighting of sightings) {
+        const id = crypto.randomUUID();
+        await database.query(
+          `INSERT INTO raw_job_observations (id, workspace_id, source_name, source_external_id, source_url, canonical_apply_url,
+             retrieved_at, company_name, title, description_raw, raw_payload, raw_payload_hash, processing_status, job_version_id)
+           VALUES ($1, $2, $3, $4, $5, $6, NOW() - make_interval(days => $7::int), 'Review Query Fixture Co', $8,
+             'Synthetic.', '{}'::jsonb, $9, 'PROCESSED', $10)`,
+          [id, workspaceId, sighting.source ?? "MANUAL_IMPORT", `link-${id}`, sighting.url, sighting.applyUrl ?? null,
+            sighting.daysAgo ?? 1, title, `raw-${id}`, job.jobVersionId],
+        );
+      }
       return job;
     };
-    await seed("LinkedIn Lapsed Fixture", "https://www.linkedin.com/jobs/view/4900000401", true);
-    await seed("LinkedIn Short Link Fixture", "https://lnkd.in/synthetic", true);
-    await seed("LinkedIn Open Fixture", "https://sg.linkedin.com/jobs/view/4900000402", false);
-    const closed = await seed("LinkedIn Closed Fixture", "https://www.linkedin.com/jobs/view/4900000403", true);
+
+    // The expected answer of each job: whether the link the re-check reads is on LinkedIn.
+    const cases = [
+      // Shape A: the job's link is an employer page, the observation the re-check reads is on LinkedIn.
+      { job: await seed("Shape A Fixture", employer, [{ url: linkedIn }]), linkedIn: true },
+      // Shape B: the job's link is on LinkedIn, the observation the re-check reads is an employer page.
+      { job: await seed("Shape B Fixture", linkedIn, [{ url: employer }]), linkedIn: false },
+      { job: await seed("Alert Card Is Second Fixture", linkedIn, [{ url: linkedIn, source: "GMAIL_ALERT", daysAgo: 0 }, { url: employer, daysAgo: 5 }]), linkedIn: false },
+      { job: await seed("Newest Posting Fixture", employer, [{ url: employer, daysAgo: 5 }, { url: "https://lnkd.in/synthetic", daysAgo: 1 }]), linkedIn: true },
+      { job: await seed("Apply Link Fixture", employer, [{ url: null, applyUrl: linkedIn }]), linkedIn: true },
+      { job: await seed("No Observation Fixture", linkedIn, []), linkedIn: true },
+      { job: await seed("Wrapped Link Fixture", employer, [{ url: "https://www.google.com/url?q=https%3A%2F%2Fsg.linkedin.com%2Fjobs%2Fview%2F1" }]), linkedIn: true },
+      { job: await seed("Look Alike Fixture", employer, [{ url: "https://notlinkedin.com/jobs/1" }]), linkedIn: false },
+      { job: await seed("Look Alike Suffix Fixture", employer, [{ url: "https://linkedin.com.example.test/jobs/1" }]), linkedIn: false },
+    ];
+    const jobBoardHosts = await loadJobBoardHosts();
+    for (const [index, expected] of cases.entries()) {
+      const view = await database.query<{ link: string; linkedin_link: boolean }>(
+        `SELECT link, linkedin_link FROM v_job_recheck_link WHERE workspace_id = $1 AND canonical_job_id = $2`,
+        [workspaceId, expected.job.canonicalJobId],
+      );
+      expect(view.rows[0]!.linkedin_link, `case ${index}`).toBe(expected.linkedIn);
+      expect(blockedLinkReason(view.rows[0]!.link, jobBoardHosts) === "LINKEDIN_LINK", `case ${index}`).toBe(expected.linkedIn);
+      // Parity with what the re-check would read (a job with no observation has no candidate).
+      const candidate = await findRecheckCandidate(database, workspaceId, expected.job.canonicalJobId);
+      if (candidate.skip === null) expect(view.rows[0]!.link, `case ${index}`).toBe(candidate.link);
+      else expect(candidate.skip).toBe("NO_OBSERVATION");
+    }
+    const expectedCount = cases.filter((entry) => entry.linkedIn).length;
+
+    await seed("LinkedIn Open Fixture", linkedIn, [{ url: linkedIn }], false);
+    const closed = await seed("LinkedIn Closed Fixture", linkedIn, [{ url: linkedIn }]);
     await database.query(`UPDATE job_versions SET availability_status = 'CLOSED' WHERE id = $1`, [closed.jobVersionId]);
-    await seed("Other Site Lapsed Fixture", "https://notlinkedin.com/jobs/1", true);
-    expect(await count()).toBe(before + 2);
+    expect(await counts()).toEqual({ awaiting_count: before.awaiting_count + expectedCount, closing_date_count: before.closing_date_count });
+
+    const dated = await seed("LinkedIn Passed Date Fixture", linkedIn, [{ url: linkedIn }], false);
+    await database.query(`UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [dated.jobVersionId]);
+    expect(await counts()).toEqual({ awaiting_count: before.awaiting_count + expectedCount, closing_date_count: before.closing_date_count + 1 });
+    // The fixture readiness was not recomputed for the date; leave no passed date for the later zero check.
+    await database.query(`UPDATE job_versions SET source_expires_at = NULL WHERE id = $1`, [dated.jobVersionId]);
   });
 
   it("hides TRACK jobs whose posting is not confirmed open, and counts them so nothing disappears silently", async () => {

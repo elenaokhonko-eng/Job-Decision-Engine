@@ -7,9 +7,13 @@
 /** The site, its country domain, its short links and its media CDN. */
 export const LINKEDIN_DOMAINS: readonly string[] = ["linkedin.com", "linkedin.cn", "lnkd.in", "licdn.com"];
 
-/** A stored link on a LinkedIn host, for SQL (`column ~* $n`). The same domains as LINKEDIN_DOMAINS. */
+/**
+ * A stored link that is on a LinkedIn host, or carries a LinkedIn URL inside it (a tracking wrapper), for SQL
+ * (`column ~* $n`). The view v_job_recheck_link (migration 129) holds the same text.
+ */
 export const LINKEDIN_LINK_SQL_PATTERN =
-  "^[[:space:]]*https?://([^/?#]*[.@])?(linkedin[.]com|linkedin[.]cn|lnkd[.]in|licdn[.]com)[.]*(:[0-9]*)?([/?#]|$)";
+  "^[[:space:]]*https?://([^/?#]*[.@])?(linkedin[.]com|linkedin[.]cn|lnkd[.]in|licdn[.]com)[.]*(:[0-9]*)?([/?#]|$)"
+  + "|([=?&#/]|%2f|%3d|%3f|%26)([a-z0-9-]+([.]|%2e))*(linkedin([.]|%2e)(com|cn)|lnkd([.]|%2e)in|licdn([.]|%2e)com)[.]*(:[0-9]+)?(/|%2f)";
 
 export function isLinkedInHostname(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/\.+$/, "");
@@ -41,8 +45,9 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECTS = 5;
 
 /**
- * `fetch` that follows redirects itself, so that every hop is checked before it is requested. A caller that
- * passes `redirect: "manual"` gets the first response back, as with `fetch`.
+ * `fetch` that follows redirects itself, so that every hop is checked before it is requested. As with `fetch`, a
+ * caller that passes `redirect: "manual"` gets the redirect back, `redirect: "error"` fails on it, and a redirect
+ * to anything but HTTP(S) is not followed.
  */
 export async function fetchRefusingLinkedIn(input: string | URL, init: RequestInit = {}): Promise<Response> {
   let url = String(input);
@@ -53,8 +58,10 @@ export async function fetchRefusingLinkedIn(input: string | URL, init: RequestIn
     if (init.redirect === "manual" || !REDIRECT_STATUSES.has(response.status)) return response;
     const location = response.headers.get("location");
     if (!location) return response;
+    if (init.redirect === "error") throw new TypeError("The request was redirected.");
     if (hop === MAX_REDIRECTS) throw new Error("The request exceeded the five-redirect limit.");
     const next = new URL(location, url);
+    if (next.protocol !== "http:" && next.protocol !== "https:") throw new TypeError("The redirect is not an HTTP(S) URL.");
     request = redirectedRequest(request, response.status, new URL(url).origin !== next.origin);
     url = next.toString();
   }
@@ -72,6 +79,7 @@ function redirectedRequest(init: RequestInit, status: number, crossOrigin: boole
   if (crossOrigin) {
     headers.delete("authorization");
     headers.delete("cookie");
+    headers.delete("proxy-authorization");
   }
   return { ...init, headers, ...(becomesGet ? { method: "GET", body: undefined } : {}) };
 }
