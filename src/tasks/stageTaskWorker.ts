@@ -171,6 +171,30 @@ export const supersededProfileMatchSql = (): string => `(
   OR ${unmatchedParkedByOtherMatcherSql("c", "mr")}
 )`;
 
+/**
+ * The latest match run of a job that is LANE_ROUTED although that run COMPLETED for its current version, or NULL.
+ * The matcher never leaves a job LANE_ROUTED after a completed run, so a later route put it back and nothing else
+ * moves it on. NULL while a match task for the version is still outstanding.
+ */
+function strandedAfterMatchRunSql(canonicalAlias: string, versionAlias: string): string {
+  return `(
+    SELECT stranded.id
+      FROM match_runs stranded
+     WHERE COALESCE(${canonicalAlias}.processing_state, ${canonicalAlias}.processing_status) = 'LANE_ROUTED'
+       AND stranded.workspace_id = ${canonicalAlias}.workspace_id
+       AND stranded.id = ${canonicalAlias}.latest_match_run_id
+       AND stranded.job_version_id = ${versionAlias}.id
+       AND stranded.status = 'COMPLETED'
+       AND NOT EXISTS (
+         SELECT 1 FROM pipeline_tasks outstanding
+          WHERE outstanding.workspace_id = ${canonicalAlias}.workspace_id
+            AND outstanding.task_type = 'MATCH_PROFILE_EVIDENCE'
+            AND outstanding.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'BLOCKED_DEPENDENCY')
+            AND outstanding.payload->>'job_version_id' = ${versionAlias}.id::text
+       )
+  )`;
+}
+
 export type PipelineStageTaskType = (typeof PIPELINE_STAGE_TASK_TYPES)[number];
 
 export function parsePipelineTaskTypes(raw: string | undefined): PipelineStageTaskType[] {
@@ -1975,6 +1999,7 @@ export async function seedRecoverablePipelineTasks(
       `SELECT c.id AS canonical_job_id,
               COALESCE(c.latest_job_version_id, jv.id) AS job_version_id,
               active_profile.id AS profile_version_id,
+              ${strandedAfterMatchRunSql("c", "target_jv")} AS superseded_match_run_id,
               TRUE AS reprocess_existing_state
        FROM canonical_jobs c
        CROSS JOIN LATERAL (
@@ -2054,6 +2079,8 @@ export async function seedRecoverablePipelineTasks(
           job_version_id: requiredSeedValue(row, "job_version_id"),
           profile_version_id: row.profile_version_id,
           ...(row.reprocess_existing_state === true ? { reprocess_existing_state: true } : {}),
+          // A stranded job's re-match is named after the run it replaces, so the completed first match cannot suppress it.
+          ...(typeof row.superseded_match_run_id === "string" ? { superseded_match_run_id: row.superseded_match_run_id } : {}),
         },
       }),
       enabledTypes,
@@ -3467,7 +3494,8 @@ async function maybeEnqueueAfterTask(
       // inputs, so the current match and decision stay authoritative. Resume AI enqueue for an
       // eligible job; the payload's routing version gives the task a fresh identity.
       if (
-        state.processingState === "LANE_ROUTED" &&
+        // The re-route leaves a matched job in its state, so these are the states the supersession seed selects.
+        ["LANE_ROUTED", "MATCHED", "DEFERRED_BUDGET"].includes(state.processingState || "") &&
         state.recommendationEligibility === "ELIGIBLE" &&
         isAiEvaluationOutcome(state.recommendationOutcome)
       ) {
@@ -4027,9 +4055,11 @@ async function executeStageTask(
         "UNMATCHED",
         "MATCHED",
         "QUEUED_FOR_AI",
+        "DEFERRED_BUDGET",
         "EVALUATING",
         "AI_EVALUATED",
         "EVALUATED",
+        "NEEDS_MANUAL_REVIEW",
       ].includes(processingState ?? "")
     ) {
       if (rerouteSupersededLaneRouting && await findSupersededLaneRouting(clientOrPool, ctx, jobVersionId)) {

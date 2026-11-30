@@ -1973,6 +1973,18 @@ export function routeLaneCandidates(input: LaneRoutingInput): LaneRoutingResult 
   };
 }
 
+/**
+ * A job the matcher has already finished with (alias-free: the canonical_jobs row being updated). A route
+ * that keeps such a job in a lane records the lane decision and leaves its state alone: setting it back to
+ * LANE_ROUTED strands it, because the follow-up match task of the same identity has already completed. An
+ * UNMATCHED job with routing_disposition ROUTED was parked by the matcher, not by the router.
+ */
+const MATCHED_OR_LATER_SQL = `(
+  COALESCE(processing_state, processing_status) IN
+    ('MATCHED', 'QUEUED_FOR_AI', 'DEFERRED_BUDGET', 'EVALUATING', 'AI_EVALUATED', 'EVALUATED', 'NEEDS_MANUAL_REVIEW')
+  OR (COALESCE(processing_state, processing_status) = 'UNMATCHED' AND routing_disposition = 'ROUTED')
+)`;
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 // Export under old name for backward-compat with tests
@@ -2695,8 +2707,14 @@ export async function runLaneRouter(
             `UPDATE canonical_jobs
              SET primary_lane       = $1,
                  semantic_score     = $2,
-                 processing_state   = $3::varchar,
-                 processing_status  = $3::varchar,
+                 processing_state   = CASE
+                   WHEN $3::varchar = 'LANE_ROUTED' AND ${MATCHED_OR_LATER_SQL} THEN processing_state
+                   ELSE $3::varchar
+                 END,
+                 processing_status  = CASE
+                   WHEN $3::varchar = 'LANE_ROUTED' AND ${MATCHED_OR_LATER_SQL} THEN processing_status
+                   ELSE $3::varchar
+                 END,
                  lane_confidence    = $4,
                  secondary_lanes    = $5::jsonb,
                  lane_evidence      = $6::jsonb,
@@ -2706,6 +2724,8 @@ export async function runLaneRouter(
                    ELSE 'TECHNICAL_DEFERRED'
                  END,
                  rejection_reason = CASE
+                   -- A kept state keeps its reason too (gate open questions, the matcher's parking reason).
+                   WHEN $3::varchar = 'LANE_ROUTED' AND ${MATCHED_OR_LATER_SQL} THEN rejection_reason
                    WHEN $3::varchar = 'LANE_ROUTED' THEN NULL
                    WHEN $10::boolean THEN 'NO_ACTIVE_LANE_MATCH'
                    ELSE rejection_reason

@@ -360,6 +360,12 @@ Stored in `canonical_jobs.processing_state` (`processing_status` holds the same 
 
 [`AGENTS.md`](../AGENTS.md) describes the flow with conceptual names. They map to stored values as follows: DISCOVERED is a row in `raw_job_observations`; NORMALIZED is `RAW_STAGED`; GATE_PASSED is `PREQUALIFIED`; EVALUATED is `AI_EVALUATED`.
 
+### Re-routing a matched job
+
+A routing task can finish after the job was matched: a routing replay after a router rule change, a late or repeated task, a re-route after lane content changed. The router then stores its lane decision and lane, and leaves the job state as it is when the job stays in a lane and is `MATCHED`, `QUEUED_FOR_AI`, `DEFERRED_BUDGET`, `EVALUATING`, `AI_EVALUATED`, `EVALUATED`, `NEEDS_MANUAL_REVIEW`, or `UNMATCHED` by the matcher. It keeps the stored reason too. A re-route that finds no lane still sets `UNMATCHED`.
+
+A job that is `LANE_ROUTED` while its latest match run is `COMPLETED` for the current version was put back by such a route. The match seed re-matches it once no match task is outstanding, under the identity of the run it replaces (`rematch-<match run id>`), so a completed earlier match task cannot suppress it.
+
 ### Decision values
 
 | Fact | Values | Owner |
