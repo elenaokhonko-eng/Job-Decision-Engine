@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { ExtractedJob, ExtractedJobSchema, SourceName } from "../../contracts/index.js";
 import { readJsonResponseBounded, readResponseTextBounded } from "../../security/boundedResponse.js";
 import { stripHtmlToText } from "../../security/sanitize.js";
+import { fetchRefusingLinkedIn, LinkedInRequestRefusedError } from "../../platform/security/index.js";
 
 export interface QuarantinedSourceCandidate {
   readonly identity: string;
@@ -98,6 +99,8 @@ export function stableAdapterIdentity(value: unknown): string {
 
 export abstract class BaseSourceAdapter {
   abstract sourceName: SourceName;
+  /** True once a request of this adapter was stopped before LinkedIn: its failure says nothing about the source. */
+  linkedInRequestRefused = false;
   private quarantinedCandidates: QuarantinedSourceCandidate[] = [];
 
   /** Default per-request timeout: 15 seconds */
@@ -121,7 +124,11 @@ export abstract class BaseSourceAdapter {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      return await fetch(url, { ...init, signal: controller.signal });
+      // Redirects are followed one hop at a time: no hop may lead to LinkedIn.
+      return await fetchRefusingLinkedIn(url, { ...init, signal: controller.signal });
+    } catch (error) {
+      if (error instanceof LinkedInRequestRefusedError) this.linkedInRequestRefused = true;
+      throw error;
     } finally {
       clearTimeout(timer);
     }

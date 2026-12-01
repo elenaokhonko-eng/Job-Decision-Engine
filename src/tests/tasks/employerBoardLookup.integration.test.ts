@@ -388,7 +388,7 @@ describe.skipIf(skipReal)("LinkedIn employer-board lookup in FETCH_JOB_CONTENT (
     } finally {
       delete process.env.EMPLOYER_BOARD_LOOKUP_ENABLED;
     }
-    expect((await taskState(taskId))?.last_error).toContain("POSTING_CONTENT_BLOCKED: AUTH_REQUIRED");
+    expect((await taskState(taskId))?.last_error).toContain("POSTING_CONTENT_BLOCKED: LINKEDIN_NOT_REQUESTED");
 
     const dryRun = await requeueLinkedInContentBlocks(getClient(), getContext(), { limit: 50, apply: false });
     expect(dryRun.taskIds).toContain(taskId);

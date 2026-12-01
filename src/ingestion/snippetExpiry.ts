@@ -3,10 +3,12 @@ import { z } from "zod";
 import {
   archiveJobsAsPostingNotConfirmable,
   isProtected,
+  linkedInJobSql,
   protectionColumnsSql,
   readSchemaCapabilities,
   type ArchiveProtectionFlags,
 } from "../services/jobArchive.js";
+import { LINKEDIN_LINK_SQL_PATTERN } from "../platform/security/index.js";
 
 const uuidSchema = z.string().uuid();
 
@@ -33,6 +35,8 @@ export interface ExpiredSnippetCandidate {
    * with a content outcome. A mix of a 404 and a later timeout therefore defers.
    */
   fetchInfraFailure: boolean;
+  /** A LinkedIn job (linkedInJobSql). Never archived: it is unread because LinkedIn is never requested. */
+  linkedIn: boolean;
 }
 
 /**
@@ -76,7 +80,7 @@ export async function findExpiredSnippetOnlyJobs(
   if (firstSeenDays < lastSeenDays) throw new RangeError("The first-seen limit cannot be shorter than the last-seen limit.");
   const capabilities = await readSchemaCapabilities(client);
   const result = await client.query<
-    ArchiveProtectionFlags & { canonical_job_id: string; first_seen_at: Date; last_seen_at: Date; last_seen_expired: boolean; fetch_in_flight: boolean; fetch_infra_failure: boolean }
+    ArchiveProtectionFlags & { canonical_job_id: string; first_seen_at: Date; last_seen_at: Date; last_seen_expired: boolean; fetch_in_flight: boolean; fetch_infra_failure: boolean; linked_in: boolean }
   >(
     `SELECT canonical.id::text AS canonical_job_id,
             seen.first_seen_at,
@@ -111,6 +115,7 @@ export async function findExpiredSnippetOnlyJobs(
                  AND fetch_version.canonical_job_id = canonical.id
                  AND NOT (COALESCE(NULLIF(fetch_task.blocked_reason, ''), fetch_task.last_error, '') ~ $5)
             ) AS fetch_infra_failure,
+            ${linkedInJobSql("$6")} AS linked_in,
             ${protectionColumnsSql(capabilities)}
        FROM canonical_jobs canonical
        JOIN v_job_content_state content_state
@@ -139,7 +144,7 @@ export async function findExpiredSnippetOnlyJobs(
              AND o.source_name <> 'GMAIL_ALERT'
         )
       ORDER BY canonical.id`,
-    [input.now ?? new Date(), input.workspaceId, lastSeenDays, firstSeenDays, CONTENT_OUTCOME_FETCH_ERROR_PATTERN],
+    [input.now ?? new Date(), input.workspaceId, lastSeenDays, firstSeenDays, CONTENT_OUTCOME_FETCH_ERROR_PATTERN, LINKEDIN_LINK_SQL_PATTERN],
   );
   return result.rows.map((row) => ({
     canonicalJobId: row.canonical_job_id,
@@ -149,6 +154,7 @@ export async function findExpiredSnippetOnlyJobs(
     protected: isProtected(row),
     fetchInFlight: row.fetch_in_flight,
     fetchInfraFailure: row.fetch_infra_failure,
+    linkedIn: row.linked_in,
   }));
 }
 
@@ -170,6 +176,8 @@ export interface SnippetExpiryReport {
   candidates: number;
   toArchive: number;
   protectedSkipped: number;
+  /** Candidates left alone because they are LinkedIn jobs; they are counted in no other figure but `candidates`. */
+  linkedInSkipped: number;
   /** Candidates left alone because their fetch task is still within its retry budget. */
   deferredFetchInFlight: number;
   /** Candidates left alone because their last fetch failed for an infrastructure reason (not about the posting). */
@@ -250,11 +258,13 @@ export async function expireSnippetOnlyJobsInTransaction(
   const firstSeenDays = input.firstSeenDays ?? SNIPPET_EXPIRY_FIRST_SEEN_DAYS;
   const candidates = await findExpiredSnippetOnlyJobs(client, { workspaceId: input.workspaceId, now: input.now, lastSeenDays, firstSeenDays });
   const isEligible = (candidate: ExpiredSnippetCandidate): boolean =>
-    !candidate.protected && !candidate.fetchInFlight && !candidate.fetchInfraFailure;
+    !candidate.linkedIn && !candidate.protected && !candidate.fetchInFlight && !candidate.fetchInfraFailure;
   const eligible = candidates.filter(isEligible);
-  const protectedSkipped = candidates.filter((candidate) => candidate.protected).length;
-  const deferredFetchInFlight = candidates.filter((candidate) => !candidate.protected && candidate.fetchInFlight).length;
-  const deferredInfraFailure = candidates.filter((candidate) => !candidate.protected && !candidate.fetchInFlight && candidate.fetchInfraFailure).length;
+  // A LinkedIn job is not a read failure and not a deferral: it is set aside first.
+  const readable = candidates.filter((candidate) => !candidate.linkedIn);
+  const protectedSkipped = readable.filter((candidate) => candidate.protected).length;
+  const deferredFetchInFlight = readable.filter((candidate) => !candidate.protected && candidate.fetchInFlight).length;
+  const deferredInfraFailure = readable.filter((candidate) => !candidate.protected && !candidate.fetchInFlight && candidate.fetchInfraFailure).length;
   const byTrigger: Record<SnippetExpiryTrigger, number> = { LAST_SEEN: 0, FIRST_SEEN: 0 };
   for (const candidate of eligible) byTrigger[candidate.trigger] += 1;
   const report: SnippetExpiryReport = {
@@ -262,6 +272,7 @@ export async function expireSnippetOnlyJobsInTransaction(
     candidates: candidates.length,
     toArchive: eligible.length,
     protectedSkipped,
+    linkedInSkipped: candidates.length - readable.length,
     deferredFetchInFlight,
     deferredInfraFailure,
     droppedAtApply: 0,
