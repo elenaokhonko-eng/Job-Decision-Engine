@@ -595,7 +595,7 @@ describe("command", () => {
           branch: "br-invented-branch",
           unchecked: state.unchecked,
           result: {
-            ...NO_TEXT, closedIds: state.closed, lists: buildReviewLists(design, state.pool), eligible: state.pool.length,
+            ...NO_TEXT, closedIds: state.closed, lists: buildReviewLists(design, state.pool), eligible: state.pool.length, eligibleAwaitingRematch: 0,
             dropped: { rated: 0, dismissed: state.closed.length, duplicate: 0, neverRole: 0, neverSector: 0 }, ratedNotFound: 0,
             withoutTopK: 0, postings: state.pool, leads: { total: 0, source: "READ_MODEL" as const },
             excluded: { ARCHIVED_OR_FIXTURE: 0, MANUALLY_REMOVED_OR_REJECTED: 0, NOT_GATE_PASSED: 0, NO_FULL_TEXT: 0,
@@ -691,7 +691,7 @@ describe("command", () => {
   it("prints counts without titles", () => {
     const lists = buildReviewLists(design, POOL);
     const text = formatReviewSummary({
-      lists, ...NO_TEXT, eligible: POOL.length, dropped: { rated: 0, dismissed: 0, duplicate: 0, neverRole: 0, neverSector: 0 }, ratedNotFound: 0, withoutTopK: 0, postings: [], leads: { total: 0, source: "READ_MODEL" as const },
+      lists, ...NO_TEXT, eligible: POOL.length, eligibleAwaitingRematch: 0, dropped: { rated: 0, dismissed: 0, duplicate: 0, neverRole: 0, neverSector: 0 }, ratedNotFound: 0, withoutTopK: 0, postings: [], leads: { total: 0, source: "READ_MODEL" as const },
       excluded: { ARCHIVED_OR_FIXTURE: 0, MANUALLY_REMOVED_OR_REJECTED: 0, NOT_GATE_PASSED: 0, NO_FULL_TEXT: 0, NO_LINK: 0, LEAD: 0, KNOWN_CLOSED: 0, CLOSING_DATE_PASSED: 0, TEXT_CANNOT_BE_SHOWN: 0 },
     });
     expect(text).toContain("list ALPHA: eligible=40 listed=3\n");
@@ -717,7 +717,7 @@ describe("waiting jobs", () => {
     expect(revealed.text).toContain(" - awaiting re-match |");
     const text = formatReviewSummary({
       lists, textNotShown: { byRoleType: {}, saved: 0, unsaved: 0 }, withoutFullText: { byRoleType: {}, saved: 0, unsaved: 0 },
-      closedIds: [], checkByHandIds: [], eligible: 1,dropped: { rated: 0, dismissed: 0, duplicate: 0, neverRole: 0, neverSector: 0 }, ratedNotFound: 0, withoutTopK: 0,
+      closedIds: [], checkByHandIds: [], eligible: 1, eligibleAwaitingRematch: 1, dropped: { rated: 0, dismissed: 0, duplicate: 0, neverRole: 0, neverSector: 0 }, ratedNotFound: 0, withoutTopK: 0,
       postings: [job("h", { awaitingRematch: true })], leads: { total: 0, source: "READ_MODEL" as const },
       excluded: { ARCHIVED_OR_FIXTURE: 0, MANUALLY_REMOVED_OR_REJECTED: 0, NOT_GATE_PASSED: 0, NO_FULL_TEXT: 0, NO_LINK: 0, LEAD: 0, KNOWN_CLOSED: 0, CLOSING_DATE_PASSED: 0, TEXT_CANNOT_BE_SHOWN: 0 },
     });

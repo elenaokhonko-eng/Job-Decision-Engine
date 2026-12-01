@@ -4,6 +4,7 @@ import {
   pastClosingDateDetail,
   safeExternalHref,
   summarizeDesktopCounts,
+  submittedDetail,
   waitingDetail,
 } from "../../desktop/viewModel.js";
 import type { ApplicationRecord, ShortlistRow } from "../../contracts/index.js";
@@ -241,5 +242,24 @@ describe("desktop counts of waiting jobs", () => {
     expect(counts.waiting).toMatchObject({ totalJobs: 1, priorityJobs: 1, applications: 1, technicalErrorJobs: 0 });
     expect(waitingDetail("priority opportunities", counts.waiting.priorityJobs)).toBe("priority opportunities; 1 awaiting re-match");
     expect(waitingDetail("support follow-up", 0)).toBe("support follow-up");
+  });
+
+  it("marks the applications value and the submitted count each from its own rows", () => {
+    const counts = summarizeDesktopCounts(
+      [],
+      [
+        baseApplication,
+        { ...baseApplication, application_status: "SUBMITTED", awaiting_rematch: true },
+        { ...baseApplication, application_status: "SUBMITTED" },
+      ],
+      [],
+      [],
+    );
+    // The one waiting application is submitted, so it is not among the active applications the card's value counts.
+    expect(counts).toMatchObject({ activeApplications: 1, submittedApplications: 2 });
+    expect(counts.waiting).toMatchObject({ applications: 0, submittedApplications: 1 });
+    expect(submittedDetail(counts.submittedApplications, counts.waiting.submittedApplications))
+      .toBe("2 submitted (1 awaiting re-match)");
+    expect(submittedDetail(2, 0)).toBe("2 submitted");
   });
 });

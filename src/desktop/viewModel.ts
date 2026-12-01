@@ -11,10 +11,10 @@ export interface DesktopCounts {
   submittedApplications: number;
   runningTasks: number;
   failingSources: number;
-  /** How many of the jobs behind each count wait for a re-match. */
+  /** How many of the jobs a count counts wait for a re-match: the same rows as the count. */
   waiting: Readonly<Record<
     "totalJobs" | "priorityJobs" | "manualActionJobs" | "processingAutomaticallyJobs" | "technicalErrorJobs"
-    | "applications",
+    | "applications" | "submittedApplications",
     number
   >>;
   /** How many of the jobs behind each count have a passed closing date. */
@@ -28,6 +28,11 @@ export interface DesktopCounts {
 /** The detail line of a count, saying how many of the counted jobs wait for a re-match. */
 export function waitingDetail(detail: string, waiting: number): string {
   return waiting > 0 ? `${detail}; ${waiting} awaiting re-match` : detail;
+}
+
+/** The submitted count of the Applications card, with its own waiting mark: its rows are not in the card's value. */
+export function submittedDetail(submitted: number, waiting: number): string {
+  return waiting > 0 ? `${submitted} submitted (${waiting} awaiting re-match)` : `${submitted} submitted`;
 }
 
 export const CLOSING_DATE_MARK = "CLOSING DATE PASSED";
@@ -92,7 +97,8 @@ export function summarizeDesktopCounts(
       processingAutomaticallyJobs: waits(jobs.filter((job) => job.pipeline_display_category === "PROCESSING_AUTOMATICALLY")),
       technicalErrorJobs: waits(jobs.filter((job) => job.pipeline_display_category === "TECHNICAL_ERROR")),
       applications: waits(applications.filter((application) =>
-        activeApplicationStatuses.has(application.application_status) || application.application_status === "SUBMITTED")),
+        activeApplicationStatuses.has(application.application_status))),
+      submittedApplications: waits(applications.filter((application) => application.application_status === "SUBMITTED")),
     },
     pastClosingDate: {
       totalJobs: passed(jobs),
