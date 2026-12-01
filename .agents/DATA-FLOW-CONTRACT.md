@@ -94,6 +94,12 @@ Listed jobs this run cannot re-decide keep their old or missing score policy and
 
 No seed code, check or workflow is changed for this.
 
+## Production run command (`scripts/production_run.ts`)
+
+- Boundary: reads the database in READ ONLY transactions (`src/platform/persistence/decision/`); every write is made by the pipeline worker it starts. No new table, column, view, state or task type.
+- The worker gets only system variables from the caller plus the run's fixed settings, the database URL and the provider key.
+- Reports and the console hold counts and ids. Pass logs are raw worker output with connection strings, hosts and the key removed; they can name jobs and stay in the private log folder.
+
 ## Contract implementation target
 
 Create runtime schemas under `src/contracts/` and use them at every boundary. Zod or another single TypeScript runtime validator is preferred. Export JSON Schema for the Python consumer where practical; otherwise add a Python-side validator generated from the same versioned schema.
