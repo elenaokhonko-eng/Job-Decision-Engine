@@ -17,10 +17,10 @@ export interface DesktopCounts {
     | "applications" | "submittedApplications",
     number
   >>;
-  /** How many of the jobs behind each count have a passed closing date. */
+  /** How many of the jobs a count counts have a passed closing date: the same rows as the count. */
   pastClosingDate: Readonly<Record<
     "totalJobs" | "priorityJobs" | "manualActionJobs" | "processingAutomaticallyJobs" | "technicalErrorJobs"
-    | "applications",
+    | "applications" | "submittedApplications",
     number
   >>;
 }
@@ -30,9 +30,11 @@ export function waitingDetail(detail: string, waiting: number): string {
   return waiting > 0 ? `${detail}; ${waiting} awaiting re-match` : detail;
 }
 
-/** The submitted count of the Applications card, with its own waiting mark: its rows are not in the card's value. */
-export function submittedDetail(submitted: number, waiting: number): string {
-  return waiting > 0 ? `${submitted} submitted (${waiting} awaiting re-match)` : `${submitted} submitted`;
+/** The submitted count of the Applications card, with its own marks: its rows are not in the card's value. */
+export function submittedDetail(submitted: number, waiting: number, passed: number): string {
+  const waitingMark = waiting > 0 ? ` (${waiting} awaiting re-match)` : "";
+  const passedMark = passed > 0 ? ` (${passed} past closing date)` : "";
+  return `${submitted} submitted${waitingMark}${passedMark}`;
 }
 
 export const CLOSING_DATE_MARK = "CLOSING DATE PASSED";
@@ -108,7 +110,8 @@ export function summarizeDesktopCounts(
       processingAutomaticallyJobs: passed(jobs.filter((job) => job.pipeline_display_category === "PROCESSING_AUTOMATICALLY")),
       technicalErrorJobs: passed(jobs.filter((job) => job.pipeline_display_category === "TECHNICAL_ERROR")),
       applications: passed(applications.filter((application) =>
-        activeApplicationStatuses.has(application.application_status) || application.application_status === "SUBMITTED")),
+        activeApplicationStatuses.has(application.application_status))),
+      submittedApplications: passed(applications.filter((application) => application.application_status === "SUBMITTED")),
     },
     totalJobs: jobs.length,
     priorityJobs: jobs.filter((job) =>

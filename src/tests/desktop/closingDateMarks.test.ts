@@ -2,9 +2,9 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { ApplicationList, JobDetail, JobList } from "../../App.js";
+import { ApplicationList, JobDetail, JobList, OverviewMetrics } from "../../App.js";
 import type { ApplicationRecord, ShortlistRow } from "../../contracts/index.js";
-import { CLOSING_DATE_MARK } from "../../desktop/viewModel.js";
+import { CLOSING_DATE_MARK, summarizeDesktopCounts } from "../../desktop/viewModel.js";
 
 // Renders the desktop components themselves with synthetic rows that carry only what they read.
 const job = (passed: boolean) => ({
@@ -37,5 +37,43 @@ describe("desktop passed closing date marks", () => {
   ])("marks a passed job in the %s, and only a passed one", (_name, render, mark) => {
     expect(renderToStaticMarkup(render(true))).toContain(mark);
     expect(renderToStaticMarkup(render(false))).not.toContain(mark);
+  });
+});
+
+describe("desktop overview cards", () => {
+  const rows = <T>(count: number, row: Record<string, unknown>) =>
+    Array.from({ length: count }, () => row as unknown as T);
+  const applications = (status: string, count: number, marks: Record<string, boolean>) =>
+    rows<ApplicationRecord>(count, { application_status: status, ...marks });
+  const card = (html: string, label: string) =>
+    new RegExp(`<span>${label}</span><strong>(\\d+)</strong><small>([^<]*)</small>`).exec(html)?.slice(1);
+
+  it("marks the Applications value and its submitted number each from their own rows", () => {
+    // Each of the four marked sets has its own size, so a mark taken from the wrong set shows another number.
+    const counts = summarizeDesktopCounts([], [
+      ...applications("INTERVIEW", 1, { awaiting_rematch: true }),
+      ...applications("READY_TO_APPLY", 2, { closing_date_passed: true }),
+      ...applications("SUBMITTED", 3, { awaiting_rematch: true }),
+      ...applications("SUBMITTED", 4, { closing_date_passed: true }),
+      ...applications("CLOSED", 5, { awaiting_rematch: true, closing_date_passed: true }),
+    ], [], []);
+    const html = renderToStaticMarkup(createElement(OverviewMetrics, { counts }));
+    expect(card(html, "Applications")).toEqual([
+      "3",
+      "7 submitted (3 awaiting re-match) (4 past closing date); 1 awaiting re-match; 2 past closing date",
+    ]);
+  });
+
+  it("marks each job card from the jobs it counts, and leaves an unmarked card plain", () => {
+    const counts = summarizeDesktopCounts([
+      ...rows<ShortlistRow>(1, { requires_user_action: true, awaiting_rematch: true }),
+      ...rows<ShortlistRow>(2, { requires_user_action: true, closing_date_passed: true }),
+      ...rows<ShortlistRow>(3, { pipeline_display_category: "TECHNICAL_ERROR", awaiting_rematch: true }),
+    ], [], [], []);
+    const html = renderToStaticMarkup(createElement(OverviewMetrics, { counts }));
+    expect(card(html, "User action")).toEqual(["3", "open verified questions only; 1 awaiting re-match; 2 past closing date"]);
+    expect(card(html, "Technical errors")).toEqual(["3", "support follow-up; 3 awaiting re-match"]);
+    expect(card(html, "Processing automatically")).toEqual(["0", "no user action needed"]);
+    expect(card(html, "Applications")).toEqual(["0", "0 submitted"]);
   });
 });

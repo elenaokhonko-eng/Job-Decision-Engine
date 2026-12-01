@@ -157,13 +157,17 @@ describe("desktop view model", () => {
     ];
     const applications = (["SUBMITTED", "INTERVIEW", "CLOSED"] as const).map((application_status) =>
       ({ ...baseApplication, application_status, closing_date_passed: true }));
-    expect(summarizeDesktopCounts(jobs, applications, [], []).pastClosingDate).toEqual({
+    const counts = summarizeDesktopCounts(jobs, applications, [], []);
+    expect(counts).toMatchObject({ activeApplications: 1, submittedApplications: 1 });
+    expect(counts.pastClosingDate).toEqual({
       totalJobs: 6,
       priorityJobs: 0,
       manualActionJobs: 1,
       processingAutomaticallyJobs: 2,
       technicalErrorJobs: 3,
-      applications: 2,
+      // The card's value counts the active application only; the submitted one is marked beside its own number.
+      applications: 1,
+      submittedApplications: 1,
     });
   });
 
@@ -258,8 +262,9 @@ describe("desktop counts of waiting jobs", () => {
     // The one waiting application is submitted, so it is not among the active applications the card's value counts.
     expect(counts).toMatchObject({ activeApplications: 1, submittedApplications: 2 });
     expect(counts.waiting).toMatchObject({ applications: 0, submittedApplications: 1 });
-    expect(submittedDetail(counts.submittedApplications, counts.waiting.submittedApplications))
+    expect(submittedDetail(counts.submittedApplications, counts.waiting.submittedApplications, 0))
       .toBe("2 submitted (1 awaiting re-match)");
-    expect(submittedDetail(2, 0)).toBe("2 submitted");
+    expect(submittedDetail(2, 1, 2)).toBe("2 submitted (1 awaiting re-match) (2 past closing date)");
+    expect(submittedDetail(2, 0, 0)).toBe("2 submitted");
   });
 });
