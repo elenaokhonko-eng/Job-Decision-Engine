@@ -41,16 +41,18 @@ const ENV_KEYS = [
 ] as const;
 
 // Zebra text points one way, everything else another.
-async function syntheticEmbedding(text: string): Promise<number[]> {
-  return text.toLowerCase().includes("zebra") ? [1, 0, 0, 0] : [0, 1, 0, 0];
-}
+const syntheticEmbeddingOf = (dimensions: number) => async (text: string): Promise<number[]> => {
+  const hot = text.toLowerCase().includes("zebra") ? 0 : 1;
+  return Array.from({ length: dimensions }, (_, index) => (index === hot ? 1 : 0));
+};
 
-export async function openPipelineStack(databaseUrl: string, label: string): Promise<PipelineStack> {
+export async function openPipelineStack(databaseUrl: string, label: string, dimensions = 4): Promise<PipelineStack> {
+  const syntheticEmbedding = syntheticEmbeddingOf(dimensions);
   const originalEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   process.env.REQUIREMENTS_ENABLE_QUOTED = "false";
   process.env.EMBEDDING_PRIMARY_PROVIDER = "gemini";
-  process.env.EMBEDDING_PRIMARY_DIMENSIONS = "4";
-  process.env.EMBEDDING_FALLBACK_DIMENSIONS = "4";
+  process.env.EMBEDDING_PRIMARY_DIMENSIONS = String(dimensions);
+  process.env.EMBEDDING_FALLBACK_DIMENSIONS = String(dimensions);
   const agent = await import("../../services/agent.js");
   vi.spyOn(agent, "generateEmbedding").mockImplementation(syntheticEmbedding);
   vi.spyOn(agent, "generateEmbeddingWithProvider").mockImplementation(syntheticEmbedding as any);

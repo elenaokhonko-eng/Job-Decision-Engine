@@ -24,6 +24,7 @@ import {
   type DecisionQueryable,
 } from "../../platform/persistence/decision/index.js";
 import { normalizeWorkMode } from "../../pipeline/workModeNormalizer.js";
+import { isLinkedInUrl } from "../../platform/security/index.js";
 import { OWNER_SAVED_SOURCE_NAMES } from "../../services/jobArchiveHardRejectedPolicy.js";
 import { enrichWorkModeIfNeeded } from "../../services/workModeEnrichment.js";
 import { runZeroChecks, staleStageResults } from "../../tasks/integrityZeroChecks.js";
@@ -134,9 +135,8 @@ export const countRatedYesFound = countJobsAmong;
 const requestablePage = (link: string): boolean => {
   try {
     const url = new URL(link.trim());
-    const host = url.hostname.toLowerCase();
     // The work-mode read never requests LinkedIn.
-    return (url.protocol === "https:" || url.protocol === "http:") && host !== "linkedin.com" && !host.endsWith(".linkedin.com");
+    return (url.protocol === "https:" || url.protocol === "http:") && !isLinkedInUrl(url);
   } catch {
     return false;
   }

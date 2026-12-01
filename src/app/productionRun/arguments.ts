@@ -144,7 +144,7 @@ export function readIdList(file: string, label: string): string[] {
       throw new ProductionRunRefusal(`The ${label} file is not valid JSON.`);
     }
   } else {
-    entries = text.split("\n").map((line) => line.replace(/#.*$/, "").trim()).filter(Boolean);
+    entries = text.split(/\r?\n/).map((line) => line.replace(/#.*$/, "").trim()).filter(Boolean);
   }
   if (!Array.isArray(entries) || !entries.every((entry) => typeof entry === "string" && UUID.test(entry))) {
     throw new ProductionRunRefusal(`The ${label} file must hold job ids only.`);
