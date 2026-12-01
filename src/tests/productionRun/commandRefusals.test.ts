@@ -127,7 +127,7 @@ describe("checkout", () => {
     expect(() => assertNoEnvFiles(repository, temp)).toThrow(/root of the checkout/);
     for (const name of [".env", ".env.local"]) {
       fs.writeFileSync(path.join(repository, name), "");
-      expect(() => assertNoEnvFiles(repository, repository)).toThrow(new RegExp(`holds ${name.replace(/\./g, "\\.")};`));
+      expect(() => assertNoEnvFiles(repository, repository)).toThrow(`holds ${name};`);
       fs.rmSync(path.join(repository, name));
     }
   });

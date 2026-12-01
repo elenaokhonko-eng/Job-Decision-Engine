@@ -131,7 +131,7 @@ export function parseRunArguments(argv: readonly string[], env: Readonly<Record<
 export function readIdList(file: string, label: string): string[] {
   let text: string;
   try {
-    text = fs.readFileSync(file, "utf8").replace(/^﻿/, "").trim();
+    text = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "").trim();
   } catch {
     throw new ProductionRunRefusal(`The ${label} file cannot be read.`);
   }
