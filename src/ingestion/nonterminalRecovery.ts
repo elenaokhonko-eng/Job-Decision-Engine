@@ -1,4 +1,4 @@
-import { listLeadJobIds } from "../modules/catalog/index.js";
+import { listClosingDatePassedJobIds, listLeadJobIds } from "../modules/catalog/index.js";
 import { LEAD_QUEUE_NOTE } from "../pipeline/evaluationQueueLineage.js";
 import { AI_EVALUATION_OUTCOMES_SQL } from "../pipeline/profileMatchCurrency.js";
 import { readAiWorkSettings, type AiWorkSettings } from "../platform/config/index.js";
@@ -15,6 +15,8 @@ import type { Queryable } from "./contentCompleteness.js";
  * It is not stranded while it is a lead, after the AI budget deferred it, or while the owner's switch or cut-off admits
  * no AI work for it. Otherwise it is counted until the seed has queued it. A job whose new enqueue task has completed
  * without queueing it cannot be queued by that task again, and is counted whatever the switch says.
+ *
+ * A QUEUED_FOR_AI job hidden by a passed closing date is also parked on purpose: nothing queues it before its re-check.
  */
 export const NONTERMINAL_STATES = ["RAW_STAGED", "PREQUALIFIED", "ROUTING_DEFERRED", "LANE_ROUTED", "QUEUED_FOR_AI", "EVALUATING", "RETRY_WAIT"] as const;
 
@@ -66,6 +68,7 @@ async function strandedJobIds(
 ): Promise<string[]> {
   const leadIds = await listLeadJobIds(client as never, workspaceId);
   const approval = aiWork.mode === "OPEN" ? aiWork : null;
+  const hiddenIds = await listClosingDatePassedJobIds(client as never, workspaceId);
   const { rows } = await client.query<{ id: string }>(
     `SELECT c.id::text AS id
        FROM canonical_jobs c
@@ -123,10 +126,11 @@ async function strandedJobIds(
                )
           )
         )
+        AND NOT (COALESCE(c.processing_state, c.processing_status) = 'QUEUED_FOR_AI' AND c.id = ANY($8::uuid[]))
         ${narrowing}
       ORDER BY c.id`,
     [workspaceId, [...NONTERMINAL_STATES], LEAD_QUEUE_NOTE, leadIds,
-      approval?.scoreCutoff ?? null, approval?.scorePolicy ?? null, JOB_IS_LEAD_NO_OP_REPAIR_ACTION],
+      approval?.scoreCutoff ?? null, approval?.scorePolicy ?? null, JOB_IS_LEAD_NO_OP_REPAIR_ACTION, hiddenIds],
   );
   return rows.map((row) => row.id);
 }

@@ -11,7 +11,7 @@ import { laneRoutingCurrentSql } from "../lanes/laneRoutingCurrency.js";
 import {
   AI_EVALUATION_OUTCOMES_SQL, carriedScoreDecisionSql, liftedAwaitingRematchSql, restoredAwaitingRematchSql,
 } from "./profileMatchCurrency.js";
-import { listLeadJobIds } from "../modules/catalog/index.js";
+import { listClosingDatePassedJobIds, listLeadJobIds } from "../modules/catalog/index.js";
 import { assertAiWorkSettingsValid, readAiWorkSettings, type AiWorkHoldReason } from "../platform/config/index.js";
 
 dotenv.config();
@@ -232,6 +232,11 @@ export async function runExplanationQueueEnqueuer(
       const leadFilter = leadIds.length > 0
         ? `AND NOT (c.id = ANY($${params.push(leadIds)}::uuid[]))`
         : "";
+      // A job hidden by a passed closing date waits for its re-check: no queue row, no deferral, no state change.
+      const hiddenIds = await listClosingDatePassedJobIds(client, ctx.workspaceId);
+      const closingDateFilter = hiddenIds.length > 0
+        ? `AND NOT (c.id = ANY($${params.push(hiddenIds)}::uuid[]))`
+        : "";
       // Jobs not above the approved cut-off, or scored under another score policy, are left alone: no queue row,
       // no deferral, no state change.
       const cutoffFilter = `AND c.recommendation_requirement_score > $${params.push(aiWork.scoreCutoff)}::numeric
@@ -421,6 +426,7 @@ export async function runExplanationQueueEnqueuer(
                 AND eq.status IN ('PENDING', 'EVALUATING', 'RETRY_WAIT')
             )
             ${leadFilter}
+            ${closingDateFilter}
             ${cutoffFilter}
             ${jobVersionFilter}
             ${canonicalJobFilter}

@@ -246,6 +246,14 @@ export const SHORTLIST_FIELD_LINEAGE: FieldLineageEntry[] = [
     nullable: true
   },
   {
+    field: "closing_date_passed",
+    sourceTable: "v_job_availability_current",
+    sourceColumn: "availability_closing_date_passed",
+    producerStage: "125_closing_date_is_not_a_closure.sql",
+    transformation: "True while the closing date has passed with no re-check confirming the posting open since; the stored outcome is unchanged",
+    nullable: false
+  },
+  {
     field: "nd_friendly_score",
     sourceTable: "ai_evaluations",
     sourceColumn: "nd_friendly_score",

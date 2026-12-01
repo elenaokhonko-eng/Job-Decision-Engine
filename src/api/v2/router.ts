@@ -1,4 +1,4 @@
-import { isLeadJobVersion, JOB_IS_LEAD_MESSAGE, JOB_IS_LEAD_REASON } from "../../modules/catalog/index.js";
+import { isLeadJobVersion, JOB_IS_LEAD_MESSAGE, JOB_IS_LEAD_REASON, listClosingDatePassedJobIds } from "../../modules/catalog/index.js";
 import crypto from "crypto";
 import express from "express";
 import pg from "pg";
@@ -165,6 +165,16 @@ async function withTransaction<T>(pool: pg.Pool, fn: (client: pg.PoolClient) => 
 export interface ApiV2RouterDeps {
   pool?: pg.Pool;
   resolveContext?: ResolveContextFn;
+}
+
+/** Says on each row whether the job's closing date has passed with no re-check confirming it open since. */
+async function markClosingDatePassed<Row extends { canonical_job_id?: unknown }>(
+  db: { query(sql: string, params?: unknown[]): Promise<{ rows: any[] }> },
+  workspaceId: string,
+  rows: readonly Row[],
+): Promise<Array<Row & { closing_date_passed: boolean }>> {
+  const passed = new Set(await listClosingDatePassedJobIds(db, workspaceId));
+  return rows.map((row) => ({ ...row, closing_date_passed: passed.has(String(row.canonical_job_id)) }));
 }
 
 export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
@@ -498,7 +508,8 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
         `,
         params
       );
-      const validatedRows = rows.map((row) => ShortlistRowV2Schema.parse(row));
+      const validatedRows = (await markClosingDatePassed(pool, ctx.workspaceId, rows))
+        .map((row) => ShortlistRowV2Schema.parse(row));
 
       const last = validatedRows.length > 0 ? validatedRows[validatedRows.length - 1] : null;
       const next_cursor =
@@ -542,7 +553,8 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
         `,
         [ctx.workspaceId, limit]
       );
-      const validatedRows = rows.map((row) => RejectedJobRowSchema.parse(row));
+      const validatedRows = (await markClosingDatePassed(pool, ctx.workspaceId, rows))
+        .map((row) => RejectedJobRowSchema.parse(row));
 
       res.json({ ok: true, jobs: validatedRows });
     })
@@ -914,7 +926,7 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
         [ctx.workspaceId, ctx.userId, status, limit]
       );
 
-      res.json({ ok: true, applications: rows });
+      res.json({ ok: true, applications: await markClosingDatePassed(pool, ctx.workspaceId, rows) });
     })
   );
 

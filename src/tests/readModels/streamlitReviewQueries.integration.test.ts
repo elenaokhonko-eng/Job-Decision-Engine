@@ -1,12 +1,18 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import crypto from "node:crypto";
+import express from "express";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 
+import { createApiV2Router } from "../../api/v2/router.js";
+
 import { runMigrations } from "../../db/migrate.js";
 import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
+import { CLOSING_DATE_STREAMLIT_LISTS, closingDateJobsInListOrQueue } from "../../tasks/integrityZeroChecks.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
 
 // Runs the Streamlit Review, Verify-then-apply, Track and Apply Now read-model
@@ -292,6 +298,21 @@ function rowFor<T extends { canonical_job_id: string }>(rows: readonly T[], cano
 }
 
 describe.skipIf(skipReal)("Streamlit review and verification read-model queries (PostgreSQL)", () => {
+  // Defined here, run after the seeding of the first test through its own seed: a passed closing date hides.
+  const passedDate = async () => {
+    const database = db();
+    const { workspaceId } = workspace();
+    const job = await seedJob({ title: "closing date fixture", gate: "NEEDS_VERIFICATION", gateCodes: ["GATE_UNKNOWN_WORK_MODE"],
+      eligibility: "VERIFY", outcome: "REVIEW", readiness: "NEEDS_VERIFICATION" });
+    const listed = async (name: string) =>
+      (await database.query<{ canonical_job_id: string }>(streamlitQuery(name), [workspaceId])).rows
+        .some((row) => row.canonical_job_id === job.canonicalJobId);
+    const hiddenCount = async () =>
+      (await database.query<{ awaiting_count: number }>(streamlitQuery("VERIFY_HIDDEN_BY_CLOSING_DATE_COUNT_QUERY"), [workspaceId]))
+        .rows[0]!.awaiting_count;
+    return { database, workspaceId, job, listed, hiddenCount };
+  };
+
   beforeAll(async () => {
     pool = new pg.Pool(pgConnectionConfig(databaseUrl));
     client = await pool.connect();
@@ -608,5 +629,84 @@ describe.skipIf(skipReal)("Streamlit review and verification read-model queries 
     const mine = rows.filter((row) => ids.includes(row.canonical_job_id));
     expect(mine.map((row) => Number(row.overall_rank_score))).toEqual([90, 75, 75, 60]); // no hidden tie: ranks really differ
     expect(mine.map((row) => row.canonical_job_id)).toEqual([highRankLowAdjusted, tiedLowRaw, tiedHighRaw, lowRankHighAdjusted]);
+  });
+
+  it("a passed closing date leaves Verify then apply, is counted there, and the zero check sees a list that shows it", async () => {
+    const { database, workspaceId, job, listed, hiddenCount } = await passedDate();
+    expect(await listed("VERIFY_THEN_APPLY_JOBS_QUERY")).toBe(true);
+    expect(await hiddenCount()).toBe(0);
+
+    await database.query(`UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [job.jobVersionId]);
+    for (const name of CLOSING_DATE_STREAMLIT_LISTS) expect(await listed(name), name).toBe(false);
+    expect(await hiddenCount()).toBe(1);
+    expect((await closingDateJobsInListOrQueue(database, workspaceId)).total).toBe(0);
+
+    // A list without the exclusion is caught.
+    const source = readFileSync(streamlitAppPath, "utf8").replaceAll("AND hidden.availability_closing_date_passed", "AND FALSE");
+    const broken = await closingDateJobsInListOrQueue(database, workspaceId, source);
+    expect(broken.sample).toEqual([`VERIFY_THEN_APPLY_JOBS_QUERY:${job.canonicalJobId}`]);
+  });
+
+  it("All, the status buckets, the counts and the API keep a passed-date job under its stored outcome and mark it", async () => {
+    const database = db();
+    const { workspaceId, userId } = workspace();
+    const job = await seedJob({ title: "marked fixture", gate: "PASS", eligibility: "ELIGIBLE", outcome: "TRACK", readiness: "READY" });
+    const app = express();
+    app.use("/api/v2", createApiV2Router({ pool: database as never, resolveContext: async () => workspace() }));
+    const server = createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v2`;
+    await database.query(
+      `INSERT INTO application_records (workspace_id, user_id, canonical_job_id, job_version_id, status)
+       VALUES ($1, $2, $3, $4, 'APPLIED')`,
+      [workspaceId, userId, job.canonicalJobId, job.jobVersionId],
+    );
+    const apiRow = async (route: string, key: string) =>
+      ((await (await fetch(`${baseUrl}/${route}`)).json()) as any)[key]
+        .find((row: any) => row.canonical_job_id === job.canonicalJobId);
+    const shortlistParams = [workspaceId, 5000];
+    const listed = async () => (await database.query<any>(streamlitQuery("SHORTLIST_READ_MODEL_QUERY"), shortlistParams)).rows
+      .find((row) => row.canonical_job_id === job.canonicalJobId);
+    const bucket = async () => (await database.query<{ status_bucket: string }>(
+      `SELECT status_bucket FROM v_job_status_buckets_scoped WHERE workspace_id = $1 AND canonical_job_id = $2`,
+      [workspaceId, job.canonicalJobId])).rows[0]!.status_bucket;
+    const marked = async () => (await database.query<{ canonical_job_id: string }>(
+      streamlitQuery("CLOSING_DATE_PASSED_QUERY"), [workspaceId])).rows.some((row) => row.canonical_job_id === job.canonicalJobId);
+    // The dashboard's one bucket read: each bucket's count and how many of those jobs are among the passed ids.
+    const bucketRows = async () => {
+      const passed = (await database.query<{ canonical_job_id: string }>(
+        streamlitQuery("CLOSING_DATE_PASSED_QUERY"), [workspaceId])).rows.map((row) => row.canonical_job_id);
+      return (await database.query<{ status_bucket: string; job_count: number; passed_count: number }>(
+        streamlitQuery("STATUS_BUCKET_COUNTS_QUERY"), [passed, workspaceId])).rows;
+    };
+    const bucketCounts = async () => Object.fromEntries((await bucketRows())
+      .filter((row) => row.passed_count > 0).map((row) => [row.status_bucket, row.passed_count]));
+    const totals = async () => Object.fromEntries((await bucketRows()).map((row) => [row.status_bucket, row.job_count]));
+
+    try {
+      const before = { bucket: await bucket(), totals: await totals(), counts: await bucketCounts(), row: await listed() };
+      expect(await marked()).toBe(false);
+      expect(await apiRow("shortlist", "jobs")).toMatchObject({ closing_date_passed: false });
+
+      await database.query(`UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [job.jobVersionId]);
+
+      expect(await marked()).toBe(true);
+      expect((await bucketCounts())[before.bucket]).toBe((before.counts[before.bucket] ?? 0) + 1);
+      // Still listed, same bucket, same totals, same stored outcome.
+      expect(await bucket()).toBe(before.bucket);
+      expect(await totals()).toEqual(before.totals);
+      expect(await listed()).toMatchObject({ recommendation_outcome: "TRACK", recommendation_eligibility: "ELIGIBLE" });
+      expect(await apiRow("shortlist", "jobs")).toMatchObject({ closing_date_passed: true, recommendation_outcome: "TRACK" });
+      expect(await apiRow("applications", "applications")).toMatchObject({ closing_date_passed: true });
+
+      // The rejected list marks it too.
+      await database.query(
+        `UPDATE canonical_jobs SET processing_state = 'HARD_REJECTED', processing_status = 'HARD_REJECTED',
+                gate_decision = 'HARD_REJECT' WHERE id = $1`, [job.canonicalJobId]);
+      expect(await apiRow("rejected", "jobs")).toMatchObject({ closing_date_passed: true });
+      expect((await bucketCounts()).REJECTED).toBeGreaterThanOrEqual(1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

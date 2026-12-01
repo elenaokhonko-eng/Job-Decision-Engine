@@ -599,7 +599,7 @@ describe("command", () => {
             dropped: { rated: 0, dismissed: state.closed.length, duplicate: 0, neverRole: 0, neverSector: 0 }, ratedNotFound: 0,
             withoutTopK: 0, postings: state.pool, leads: { total: 0, source: "READ_MODEL" as const },
             excluded: { ARCHIVED_OR_FIXTURE: 0, MANUALLY_REMOVED_OR_REJECTED: 0, NOT_GATE_PASSED: 0, NO_FULL_TEXT: 0,
-              NO_LINK: 0, LEAD: 0, KNOWN_CLOSED: state.closed.length, TEXT_CANNOT_BE_SHOWN: 0 },
+              NO_LINK: 0, LEAD: 0, KNOWN_CLOSED: state.closed.length, CLOSING_DATE_PASSED: 0, TEXT_CANNOT_BE_SHOWN: 0 },
           },
         };
       },
@@ -692,7 +692,7 @@ describe("command", () => {
     const lists = buildReviewLists(design, POOL);
     const text = formatReviewSummary({
       lists, ...NO_TEXT, eligible: POOL.length, dropped: { rated: 0, dismissed: 0, duplicate: 0, neverRole: 0, neverSector: 0 }, ratedNotFound: 0, withoutTopK: 0, postings: [], leads: { total: 0, source: "READ_MODEL" as const },
-      excluded: { ARCHIVED_OR_FIXTURE: 0, MANUALLY_REMOVED_OR_REJECTED: 0, NOT_GATE_PASSED: 0, NO_FULL_TEXT: 0, NO_LINK: 0, LEAD: 0, KNOWN_CLOSED: 0, TEXT_CANNOT_BE_SHOWN: 0 },
+      excluded: { ARCHIVED_OR_FIXTURE: 0, MANUALLY_REMOVED_OR_REJECTED: 0, NOT_GATE_PASSED: 0, NO_FULL_TEXT: 0, NO_LINK: 0, LEAD: 0, KNOWN_CLOSED: 0, CLOSING_DATE_PASSED: 0, TEXT_CANNOT_BE_SHOWN: 0 },
     });
     expect(text).toContain("list ALPHA: eligible=40 listed=3\n");
     expect(text).toContain("left out without the full posting text, by role type: ALPHA=2 UNKNOWN=1 (saved=2 not saved=1)");

@@ -7,6 +7,9 @@ import { buildJobSourceEvidence } from "../../ingestion/jobSourceEvidence.js";
 import { AWAITING_REMATCH_LIMIT_DAYS } from "../../modules/decision/index.js";
 import { DECIDER_VERSION } from "../../pipeline/deciderVersion.js";
 import { runDeterministicMatcher } from "../../pipeline/deterministicMatcher.js";
+import { selectEligibleEvaluationQueueRows } from "../../pipeline/evaluationQueueLineage.js";
+import { HostThrottle, runAvailabilityRecheck } from "../../tasks/availabilityRecheck.js";
+import { closingDateJobsInListOrQueue } from "../../tasks/integrityZeroChecks.js";
 import { runExplanationQueueEnqueuer } from "../../pipeline/explanationQueueEnqueuer.js";
 import { runHardGates } from "../../pipeline/hardGate.js";
 import { runNormalization } from "../../pipeline/normalize.js";
@@ -241,6 +244,38 @@ describe.skipIf(skipReal)("a re-run never clears a result (PostgreSQL)", { timeo
     expect(await latestDecision(target)).toMatchObject({ decider_version: DECIDER_VERSION, eligibility, outcome });
   });
 
+  const passClosingDate = (target: StackJob, interval: string) =>
+    s().db.query(`UPDATE job_versions SET source_expires_at = NOW() + $2::interval WHERE canonical_job_id = $1`,
+      [target.canonicalJobId, interval]);
+  const availabilityCheck = async (target: StackJob) =>
+    (await s().db.query<{ readiness: any }>(
+      `SELECT d.readiness_json AS readiness FROM canonical_jobs c JOIN deterministic_decisions d ON d.id = c.latest_deterministic_decision_id
+        WHERE c.id = $1`, [target.canonicalJobId])).rows[0]!.readiness.checks.find((check: any) => check.key === "AVAILABILITY");
+
+  it("a passed closing date needs verification and never changes a stored outcome to Skip", async () => {
+    const target = await waitingJob("closing-date-passed");
+    await passClosingDate(target, "-1 hour");
+    expect((await decide(target)).errors).toBe(0);
+    expect(await stored(target)).toMatchObject({ score: 0.9, eligibility: "ELIGIBLE", outcome: "PRIORITY" });
+    expect(await availabilityCheck(target)).toMatchObject({ status: "NEEDS_VERIFICATION", reason_code: "CLOSING_DATE_PASSED" });
+  });
+
+  it("a date passing after a decision writes a new decision, and a readiness result does not outlive a date ahead", async () => {
+    const target = await waitingJob("closing-date-ahead");
+    await s().db.query(
+      `UPDATE job_versions SET availability_status = 'OPEN', availability_verified_at = NOW(),
+              availability_recheck_at = NOW() + INTERVAL '7 days', source_expires_at = NOW() + INTERVAL '2 days'
+        WHERE canonical_job_id = $1`, [target.canonicalJobId]);
+    // The stored source evidence, when there is one, states its own window; the job version's is used otherwise.
+    expect((await decide(target)).errors).toBe(0);
+    const ahead = await availabilityCheck(target);
+    expect(new Date(ahead.expires_at).getTime()).toBeLessThanOrEqual(Date.now() + 2 * 24 * 3_600_000);
+    await passClosingDate(target, "-1 hour");
+    expect(await decide(target)).toMatchObject({ errors: 0, decisionsInserted: 1 });
+    expect(await availabilityCheck(target)).toMatchObject({ reason_code: "CLOSING_DATE_PASSED" });
+    expect(await stored(target)).toMatchObject({ eligibility: "ELIGIBLE", outcome: "PRIORITY" });
+  });
+
   it("a real hard reject by the gate clears the stored score and ends at Skip", async () => {
     const target = await waitingJob("hard-reject");
     await s().db.query(`UPDATE canonical_jobs SET workplace_type = 'ONSITE', location = 'London', location_summary = 'London' WHERE id = $1`,
@@ -288,6 +323,80 @@ describe.skipIf(skipReal)("a re-run never clears a result (PostgreSQL)", { timeo
     expect(["PRIORITY", "REVIEW"]).toContain((await stored(target)).outcome);
     await runExplanationQueueEnqueuer(s().db, { context: s().ctx, jobVersionIds: [target.jobVersionId] });
     expect(await queued(target)).toBe(1);
+
+    // A closing date that passes: the waiting row is not claimed, the job keeps its state, and no new row is made.
+    const claimable = async () => (await selectEligibleEvaluationQueueRows(s().db, {
+      workspaceId: s().ctx.workspaceId, jobVersionIds: [target.jobVersionId],
+    })).length;
+    expect(await claimable()).toBe(1);
+    const before = await stored(target);
+    await s().db.query(`UPDATE job_versions SET source_expires_at = NOW() WHERE id = $1`, [target.jobVersionId]);
+    expect(await claimable()).toBe(0);
+    const hiddenCheck = async () => (await closingDateJobsInListOrQueue(s().db, s().ctx.workspaceId)).sample
+      .filter((id) => id === `evaluation_queue:${target.canonicalJobId}`);
+    // Queued before the date: allowed. A row dated after it is a violation.
+    expect(await hiddenCheck()).toEqual([]);
+    await s().db.query(`UPDATE evaluation_queue SET enqueued_at = NOW() + INTERVAL '1 second' WHERE canonical_job_id = $1`, [target.canonicalJobId]);
+    expect(await hiddenCheck()).toHaveLength(1);
+    await s().db.query(`DELETE FROM evaluation_queue WHERE canonical_job_id = $1`, [target.canonicalJobId]);
+    await runExplanationQueueEnqueuer(s().db, { context: s().ctx, jobVersionIds: [target.jobVersionId] });
+    expect(await queued(target)).toBe(0);
+    expect(await stored(target)).toEqual(before);
+  });
+
+  it("an enqueue task that runs while the job is hidden is reopened after a re-check opens it, and the job is queued", async () => {
+    const target = await job("hidden-enqueue");
+    await drain(target);
+    await storeResult(target, "PRIORITY");
+    await s().db.query(
+      `UPDATE canonical_jobs SET deterministic_match_score = 95, deterministic_match_coverage = 100, profile_match_status = 'POSITIVE_MATCH' WHERE id = $1`,
+      [target.canonicalJobId]);
+    expect((await decide(target)).errors).toBe(0);
+    await s().db.query(`DELETE FROM evaluation_queue WHERE canonical_job_id = $1`, [target.canonicalJobId]);
+    await s().db.query(`DELETE FROM pipeline_tasks WHERE task_type = 'ENQUEUE_EXPLANATION' AND payload->>'job_version_id' = $1`,
+      [target.jobVersionId]);
+    await seedRecoverablePipelineTasks(s().db, {
+      context: s().ctx, taskTypes: ["ENQUEUE_EXPLANATION"], jobVersionIds: [target.jobVersionId], includeTestFixtures: true,
+    });
+    const enqueueTasks = async () => (await tasks(target)).filter((task) => task.task_type === "ENQUEUE_EXPLANATION");
+    expect(await enqueueTasks()).toMatchObject([{ status: "PENDING" }]);
+
+    // Hide, then run.
+    await s().db.query(`UPDATE job_versions SET source_expires_at = NOW() WHERE id = $1`, [target.jobVersionId]);
+    await runPipelineStageTaskWorker(s().db, {
+      context: s().ctx, seed: false, includeTestFixtures: true, reconcileStalePending: false, heartbeatSeconds: 0,
+      minTimeToStartTaskMs: 0, maxTasks: 5, taskTypes: ["ENQUEUE_EXPLANATION"], jobVersionIds: [target.jobVersionId],
+    });
+    expect(await enqueueTasks()).toMatchObject([{ status: "COMPLETED", repair_action: "SKIPPED_CLOSING_DATE_PASSED" }]);
+    expect(await queued(target)).toBe(0);
+
+    // Reopen: a real re-check reads the posting open (the page read is injected).
+    const recheck = await runAvailabilityRecheck(s().db as never, s().ctx,
+      { canonical_job_id: target.canonicalJobId, job_version_id: target.jobVersionId, cycle_started_at: new Date().toISOString() },
+      null, {
+        fetchJobContent: async () => ({ kind: "COMPLETE", posting: { availability: "OPEN", workplaceType: "UNKNOWN", location: null } }) as never,
+        refreshSourceEvidence: async () => { throw new Error("No feed read in this test."); },
+        createFeedAdapter: () => null,
+        requestsPerMinute: async () => null,
+        throttle: new HostThrottle(() => 0, async () => undefined),
+        now: () => new Date(),
+      });
+    expect(recheck).toMatchObject({ status: "RECORDED", action: "MARK_OPEN" });
+
+    // Queued.
+    await drain(target, 3, STAGES);
+    expect(await queued(target)).toBe(1);
+  });
+
+  it("a terminal unmatched job already stored Skip for a passed date is no outcome conflict", async () => {
+    const target = await waitingJob("terminal-no-lane", "SKIP", "UNMATCHED");
+    await s().db.query(
+      `UPDATE canonical_jobs SET recommendation_eligibility = 'INELIGIBLE', routing_disposition = 'POLICY_NO_MATCH',
+              recommendation_requirement_score = NULL, recommendation_coverage_score = NULL WHERE id = $1`,
+      [target.canonicalJobId]);
+    await s().db.query(`UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [target.jobVersionId]);
+    expect(await decide(target, { preserveStoredOutcome: true })).toMatchObject({ errors: 0, outcomeConflicts: 0 });
+    expect(await stored(target)).toMatchObject({ eligibility: "INELIGIBLE", outcome: "SKIP" });
   });
 
   it("the career-track cap applies to a kept outcome", async () => {

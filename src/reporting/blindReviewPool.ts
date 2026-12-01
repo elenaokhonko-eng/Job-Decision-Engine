@@ -77,6 +77,7 @@ interface JobRow {
   awaiting_recompute: boolean;
   confirmed_closed: boolean;
   availability_current: boolean;
+  closing_date_passed: boolean;
   availability_verified_at: Date | null;
   identity_hashes: Array<string | null> | null;
 }
@@ -149,8 +150,9 @@ export async function loadBlindReviewPool(
             mr.id IS NOT NULL AS current_topk_match,
             COALESCE(cj.recommendation_outcome IS NOT NULL
                      AND COALESCE(cj.processing_state, cj.processing_status) IN ('PREQUALIFIED','NEEDS_VERIFICATION','RAW_STAGED','GATE_PASSED','LANE_ROUTED'), FALSE) AS awaiting_recompute,
-            av.availability_state IS NOT DISTINCT FROM 'CLOSED' AS confirmed_closed,
+            av.availability_confirmed_closed IS TRUE AS confirmed_closed,
             av.availability_current IS TRUE AS availability_current,
+            av.availability_closing_date_passed IS TRUE AS closing_date_passed,
             av.availability_verified_at,
             (SELECT ARRAY_AGG(v.source_posting_identity_hash) FROM job_versions v
               WHERE v.workspace_id = cj.workspace_id AND v.canonical_job_id = cj.id) AS identity_hashes
@@ -215,6 +217,7 @@ export async function loadBlindReviewPool(
       currentTopKMatch: job.current_topk_match,
       awaitingRecompute: job.awaiting_recompute,
       confirmedClosed: job.confirmed_closed,
+      closingDatePassed: job.closing_date_passed,
       availabilityCurrent: job.availability_current,
       availabilityVerifiedAt: job.availability_verified_at,
     }, input.now);

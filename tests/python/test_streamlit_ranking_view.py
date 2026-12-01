@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from streamlit_formatters import closing_date_passed_label, count_past_closing_date
 from streamlit_job_review import (
     degree_asked_for_label,
     low_confidence_label,
@@ -235,3 +236,29 @@ def test_the_app_marks_a_waiting_job_wherever_its_outcome_is_shown():
         assert shown in source, shown
     # The "still processing" placeholder must not replace the stored result of a waiting job.
     assert 'in awaiting_rematch and job.get("recommendation_outcome")' in source
+
+
+def test_the_app_marks_a_passed_closing_date_wherever_a_job_or_a_count_is_shown():
+    source = APP_PATH.read_text(encoding="utf-8")
+    assert "FROM v_job_availability_current" in source
+    # Top 10, the card of every category, the review panel and picker, the tracker, the document picker,
+    # the processing list and the technical errors.
+    for shown in (
+        "closing_date_mark(ranked_job)",
+        "closing_date_mark(job)",
+        "closing_date_mark(job_to_show)",
+        "closing_date_mark(review_options[key])",
+        "closing_date_mark(record)",
+        "closing_date_mark(selected_job)",
+        "closing_date_mark(j)",
+        "closing_date_mark(issue)",
+        "count_past_closing_date(",
+    ):
+        assert shown in source, shown
+
+
+def test_closing_date_labels_mark_without_replacing_the_count():
+    assert closing_date_passed_label(False) == ""
+    assert "Closing date passed" in closing_date_passed_label(True)
+    assert count_past_closing_date(7, 0) == 7
+    assert count_past_closing_date(7, 2) == "7 (2 past closing date)"

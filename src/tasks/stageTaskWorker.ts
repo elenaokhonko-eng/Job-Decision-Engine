@@ -20,7 +20,7 @@ import { DETERMINISTIC_EXTRACTOR_VERSION } from "../requirements/deterministicEx
 import { LANE_ROUTER_RULE_VERSION, runLaneRouting as defaultRunLaneRouting } from "../pipeline/laneRouter.js";
 import { loadWorkspaceLanesConfig } from "../pipeline/laneConfigLoader.js";
 import { laneRoutingCurrentSql, workspaceActiveLaneRoutingSql } from "../lanes/laneRoutingCurrency.js";
-import { isLeadJobVersion, listLeadJobIds } from "../modules/catalog/index.js";
+import { isClosingDatePassedJobVersion, isLeadJobVersion, listClosingDatePassedJobIds, listLeadJobIds } from "../modules/catalog/index.js";
 import { LEAD_QUEUE_NOTE, supersedeLeadEvaluationQueueRows } from "../pipeline/evaluationQueueLineage.js";
 import {
   AI_EVALUATION_OUTCOMES,
@@ -68,7 +68,7 @@ import { DECIDER_VERSION } from "../pipeline/deciderVersion.js";
 import { OUTCOME_CONFLICT_REPAIR_ACTION, applyLiveJobScope, deciderSeedableSql, scopeSeedQuery, seedPastQueuedWork, withSeedLimit } from "./seedQueryScope.js";
 import { decidableJobVersionSql } from "./completedWithoutResult.js";
 import { syncRematchWaits } from "../modules/decision/index.js";
-import { decisionNotStampable, matchNotApplicable } from "./designedNoOps.js";
+import { RECHECK_LINK_NOT_READ, decisionNotStampable, matchNotApplicable } from "./designedNoOps.js";
 import { deciderVersionReassessmentReason, deciderVersionRefreshSql } from "../pipeline/deciderVersion.js";
 import {
   pipelineTaskStageVersion,
@@ -89,6 +89,7 @@ import {
   type ClaimedPipelineTask,
   type EnqueuePipelineTaskInput,
   JOB_IS_LEAD_NO_OP_REPAIR_ACTION,
+  CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION,
 } from "./pipelineTasks.js";
 import {
   diffProviderCalls,
@@ -1258,6 +1259,8 @@ export async function seedRecoverablePipelineTasks(
 
     // Leads are filtered before the cap, so they take no seed slot.
     const leadIds = await listLeadJobIds(client as any, ctx.workspaceId);
+    // The seed leaves out jobs hidden by a passed closing date, so they take none of its slots.
+    const closingDatePassedIds = await listClosingDatePassedJobIds(client as any, ctx.workspaceId);
 
     const aiWork = readAiWorkSettings();
     // Seed AI enqueue first. Jobs matched and decided outside the task chain (rematch and replay
@@ -1361,7 +1364,7 @@ export async function seedRecoverablePipelineTasks(
         ctx.workspaceId,
         maxPerType,
         ...(aiWork.mode === "OPEN" ? [aiWork.scoreCutoff, aiWork.scorePolicy] : [null, null]),
-        leadIds,
+        [...leadIds, ...closingDatePassedIds],
         LEAD_QUEUE_NOTE,
       ],
       (row) => ({
@@ -3662,6 +3665,7 @@ async function executeStageTask(
     const recheckClient = ownsClient ? await clientOrPool.connect() : (clientOrPool as pg.PoolClient);
     try {
       const outcome = await runAvailabilityRecheck(recheckClient, ctx, task.payload, task.taskId, dependencies.availabilityRecheck);
+      if (outcome.status === "SKIPPED" && outcome.reason === "LINK_NOT_READ") onDesignedNoOp(RECHECK_LINK_NOT_READ);
       if (outcome.status === "SKIPPED") return;
     } finally {
       if (ownsClient) recheckClient.release();
@@ -4450,6 +4454,11 @@ async function executeStageTask(
     // A task created before its job became a lead completes without queueing: a lead waits for no cut-off approval.
     if (await isLeadJobVersion(clientOrPool, ctx.workspaceId, jobVersionId)) {
       onDesignedNoOp(JOB_IS_LEAD_NO_OP_REPAIR_ACTION);
+      return;
+    }
+    // A task whose job is hidden by a passed closing date completes with the reason, so it is reopened after a re-check.
+    if (await isClosingDatePassedJobVersion(clientOrPool, ctx.workspaceId, jobVersionId)) {
+      onDesignedNoOp(CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION);
       return;
     }
     // A task created before the cut-off applied waits, visibly, instead of completing without queueing anything.

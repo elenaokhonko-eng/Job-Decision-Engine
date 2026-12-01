@@ -308,7 +308,7 @@ describe.skipIf(skipReal)("saved-jobs posting facts -> readiness (PostgreSQL)", 
     expect(age?.rationale).toMatch(/exceeds the 60-day limit/);
   });
 
-  it("persists MyCareersFuture dates and status to the job version and blocks a passed expiry", async () => {
+  it("persists MyCareersFuture dates and status to the job version; a passed expiry needs verification, not a block", async () => {
     const UUID_OPEN = "0123456789abcdef0123456789abc001";
     const UUID_EXPIRED = "0123456789abcdef0123456789abc002";
     const mcfItem = (uuid: string, overrides: Record<string, unknown>) => ({
@@ -343,7 +343,7 @@ describe.skipIf(skipReal)("saved-jobs posting facts -> readiness (PostgreSQL)", 
     expect(await readiness(open.canonicalJobId)).toEqual({ AVAILABILITY: "MET", FRESHNESS: "MET" });
 
     expect((await version(expired.jobVersionId)).source_expires_at?.toISOString()).toBe(`${isoDate(-2 * DAY)}T00:00:00.000Z`);
-    expect(await readiness(expired.canonicalJobId)).toEqual({ AVAILABILITY: "BLOCKED", FRESHNESS: "MET" });
+    expect(await readiness(expired.canonicalJobId)).toEqual({ AVAILABILITY: "NEEDS_VERIFICATION", FRESHNESS: "MET" });
 
     // MCF lists only jobs in Singapore: a hidden address is stored as the country.
     const location = async (canonicalJobId: string) => (await db().query<{ location: string | null }>(

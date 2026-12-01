@@ -35,6 +35,8 @@ export interface PostingRecordEntry {
   readonly rated: boolean;
   /** Removed by the owner or known closed: the posting stays out under every record. */
   readonly dismissed: boolean;
+  /** Its closing date has passed and no re-check confirmed it open since: the posting stays out, not as closed. */
+  readonly closingDatePassed?: boolean;
   readonly saved: boolean;
   /** null when the record only identifies a posting (not a candidate itself). */
   readonly candidate: Candidate | null;
@@ -92,6 +94,11 @@ export function collapsePool(records: readonly PostingRecordEntry[]): CollapsedP
     if (group.some((record) => record.dismissed)) {
       dropped.dismissed += candidates.length;
       dismissedIds.push(...candidates.map((record) => record.id));
+      continue;
+    }
+    // Hidden like a dismissed posting, but never named in dismissedIds, which report closures.
+    if (group.some((record) => record.closingDatePassed)) {
+      dropped.dismissed += candidates.length;
       continue;
     }
     dropped.duplicate += candidates.length - 1;

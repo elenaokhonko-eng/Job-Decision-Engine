@@ -1,7 +1,7 @@
 """Status buckets, plain-language status help, and technical-error support actions.
 
 The counts come from the canonical read models (``v_application_workspace_summary_scoped`` and
-``v_job_status_bucket_counts_scoped``); the technical-error rows come from
+the rows of ``v_job_status_buckets_scoped``); the technical-error rows come from
 ``v_job_support_issues_scoped``. Actions go through the authenticated API
 (``/api/v2/support-issues``), which only runs an action the row offers.
 """
@@ -215,6 +215,8 @@ def _render_issue(
             f"**{escape_markdown(str(issue.get('title') or 'Untitled role'))}** — "
             f"{escape_markdown(str(issue.get('company') or 'Unknown company'))}"
         )
+        if issue.get("closing_date_mark"):
+            st.warning(str(issue.get("closing_date_mark")))
         issue_class = str(issue.get("issue_class"))
         st.caption(
             f"{ISSUE_CLASS_LABELS.get(issue_class, issue_class)} · "
