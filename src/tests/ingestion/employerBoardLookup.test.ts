@@ -243,7 +243,7 @@ describe("fetchJobContent employer-board fallback for LinkedIn URLs", () => {
     const result = await fetchJobContent(LINKEDIN_URL, EXPECTED, { ...deps, ...fallback() });
 
     expect(result).toMatchObject({ kind: "BLOCKED", reason: "EMPLOYER_BOARD_AMBIGUOUS" });
-    if (result.kind === "BLOCKED") expect(result.detail).toContain("LinkedIn page: AUTH_REQUIRED");
+    if (result.kind === "BLOCKED") expect(result.detail).toContain("LinkedIn page: LINKEDIN_NOT_REQUESTED");
   });
 
   it("reports a board without the title at a compatible location as no match", async () => {
@@ -291,7 +291,7 @@ describe("fetchJobContent employer-board fallback for LinkedIn URLs", () => {
     const second = transport(linkedInAuthWall);
     const again = await fetchJobContent(LINKEDIN_URL, EXPECTED, { ...second.deps, employerBoardFallback });
     expect(again).toMatchObject({ kind: "BLOCKED", reason: "EMPLOYER_BOARD_NOT_FOUND" });
-    expect(second.requests.every((url) => isLinkedInRequest(url))).toBe(true);
+    expect(second.requests).toEqual([]);
   });
 
   it("keeps network, HTTP and parse failures retryable and caches nothing", async () => {
@@ -410,7 +410,7 @@ describe("fetchJobContent employer-board fallback for LinkedIn URLs", () => {
     expect(cache.entries.get("example analytics")).toMatchObject({ provider: "GREENHOUSE", boardToken: "exampleanalytics" });
   });
 
-  it("does not run when SearchAPI is configured, for non-LinkedIn URLs, or for removed and conflicting postings", async () => {
+  it("does not run when SearchAPI is configured or for non-LinkedIn URLs", async () => {
     let calls = 0;
     const employerBoardFallback = async () => {
       calls += 1;
@@ -431,12 +431,6 @@ describe("fetchJobContent employer-board fallback for LinkedIn URLs", () => {
       employerBoardFallback,
     });
     expect(employerUrl).toMatchObject({ kind: "BLOCKED", reason: "AUTH_REQUIRED" });
-
-    const removed = await fetchJobContent(LINKEDIN_URL, EXPECTED, {
-      ...transport(() => ({ status: 404, body: "gone", headers: { "content-type": "text/html" } })).deps,
-      employerBoardFallback,
-    });
-    expect(removed.kind).toBe("UNAVAILABLE");
     expect(calls).toBe(0);
   });
 
@@ -450,6 +444,6 @@ describe("fetchJobContent employer-board fallback for LinkedIn URLs", () => {
       ...fallback(),
     });
     expect(result).toMatchObject({ kind: "BLOCKED", reason: "EMPLOYER_BOARD_NOT_FOUND" });
-    expect(requests.every((url) => isLinkedInRequest(url))).toBe(true);
+    expect(requests).toEqual([]);
   });
 });

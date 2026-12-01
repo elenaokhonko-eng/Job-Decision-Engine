@@ -1,9 +1,10 @@
 import crypto from "crypto";
 import { ScrapedJob } from "./greenhouse.js";
+import { fetchRefusingLinkedIn } from "../../platform/security/index.js";
 
 export async function fetchLeverJobs(companyName: string, boardSlug: string): Promise<ScrapedJob[]> {
   const url = `https://api.lever.co/v0/postings/${boardSlug}`;
-  const response = await fetch(url);
+  const response = await fetchRefusingLinkedIn(url);
   if (!response.ok) {
     console.error(`Failed to fetch Lever board for ${companyName} (${boardSlug}): ${response.status}`);
     return [];

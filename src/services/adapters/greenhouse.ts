@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { fetchRefusingLinkedIn } from "../../platform/security/index.js";
 
 export interface ScrapedJob {
   company_name: string;
@@ -13,7 +14,7 @@ export interface ScrapedJob {
 
 export async function fetchGreenhouseJobs(companyName: string, boardSlug: string): Promise<ScrapedJob[]> {
   const url = `https://boards-api.greenhouse.io/v1/boards/${boardSlug}/jobs?content=true`;
-  const response = await fetch(url);
+  const response = await fetchRefusingLinkedIn(url);
   if (!response.ok) {
     console.error(`Failed to fetch Greenhouse board for ${companyName} (${boardSlug}): ${response.status}`);
     return [];
