@@ -1,7 +1,7 @@
 """Status buckets, plain-language status help, and technical-error support actions.
 
 The counts come from the canonical read models (``v_application_workspace_summary_scoped`` and
-``v_job_status_bucket_counts_scoped``); the technical-error rows come from
+the rows of ``v_job_status_buckets_scoped``); the technical-error rows come from
 ``v_job_support_issues_scoped``. Actions go through the authenticated API
 (``/api/v2/support-issues``), which only runs an action the row offers.
 """

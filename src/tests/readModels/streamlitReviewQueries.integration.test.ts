@@ -674,9 +674,16 @@ describe.skipIf(skipReal)("Streamlit review and verification read-model queries 
       [workspaceId, job.canonicalJobId])).rows[0]!.status_bucket;
     const marked = async () => (await database.query<{ canonical_job_id: string }>(
       streamlitQuery("CLOSING_DATE_PASSED_QUERY"), [workspaceId])).rows.some((row) => row.canonical_job_id === job.canonicalJobId);
-    const bucketCounts = async () => Object.fromEntries((await database.query<{ status_bucket: string; passed_count: number }>(
-      streamlitQuery("CLOSING_DATE_BUCKET_COUNTS_QUERY"), [workspaceId])).rows.map((row) => [row.status_bucket, row.passed_count]));
-    const totals = async () => (await database.query(streamlitQuery("STATUS_BUCKET_COUNTS_QUERY"), [workspaceId])).rows[0];
+    // The dashboard's one bucket read: each bucket's count and how many of those jobs are among the passed ids.
+    const bucketRows = async () => {
+      const passed = (await database.query<{ canonical_job_id: string }>(
+        streamlitQuery("CLOSING_DATE_PASSED_QUERY"), [workspaceId])).rows.map((row) => row.canonical_job_id);
+      return (await database.query<{ status_bucket: string; job_count: number; passed_count: number }>(
+        streamlitQuery("STATUS_BUCKET_COUNTS_QUERY"), [passed, workspaceId])).rows;
+    };
+    const bucketCounts = async () => Object.fromEntries((await bucketRows())
+      .filter((row) => row.passed_count > 0).map((row) => [row.status_bucket, row.passed_count]));
+    const totals = async () => Object.fromEntries((await bucketRows()).map((row) => [row.status_bucket, row.job_count]));
 
     try {
       const before = { bucket: await bucket(), totals: await totals(), counts: await bucketCounts(), row: await listed() };

@@ -86,6 +86,14 @@ describe.skipIf(skipReal)("decider-version seed cap (PostgreSQL)", () => {
     context = await resolveWorkspaceContext(client);
     // Switch off the readiness-refresh arm of the seed query (it would otherwise also select these fixtures).
     await client.query("DROP VIEW IF EXISTS v_application_readiness_current CASCADE");
+    // The drop also takes v_job_availability_current (migration 125), which the seed reads for the jobs hidden by a
+    // passed closing date. An empty stand-in in this schema, so the test does not depend on what "public" holds.
+    await client.query(
+      `CREATE VIEW v_job_availability_current AS
+       SELECT NULL::uuid AS workspace_id, NULL::uuid AS canonical_job_id, NULL::uuid AS job_version_id,
+              FALSE AS availability_closing_date_passed
+        WHERE FALSE`,
+    );
   }, 120_000);
 
   afterAll(async () => {
