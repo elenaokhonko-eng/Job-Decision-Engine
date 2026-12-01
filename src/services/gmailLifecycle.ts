@@ -1,5 +1,5 @@
 import pg from "pg";
-import { GmailApiClient, type GmailLabel } from "./gmailApi.js";
+import { GmailApiClient, isGmailCleanupEnabled, type GmailLabel } from "./gmailApi.js";
 import { resolveWorkspaceContext } from "../workspace/context.js";
 
 export type LineageClassification =
@@ -37,9 +37,13 @@ export interface ReconcileResult {
   legacyProcessedTrashed: number;
   legacyProcessedRetainedMissing: number;
   errors: string[];
+  /** False when the cleanup switch is off: the run only counted, and changed nothing. */
+  cleanupEnabled: boolean;
 }
 
 export interface ReconcileOptions {
+  /** Where the cleanup switch is read from. Defaults to the process environment. */
+  env?: NodeJS.ProcessEnv;
   pool: pg.Pool;
   gmailClient?: GmailApiClient;
   dryRun?: boolean;
@@ -233,11 +237,18 @@ export async function reconcileTerminalGmailAlerts(
   const {
     pool,
     gmailClient,
-    dryRun = false,
+    dryRun: requestedDryRun = false,
+    env = process.env,
     limit = 500,
     inProcessingFolderName = "Jobs-Alerts-In-Processing",
     legacyProcessedFolderName = "Jobs-Alerts-Processed",
   } = options;
+
+  // Switch off means report only: no mail change, and no database write either. A row marked
+  // TRASHED is never inspected again, so writing it for an email still in the inbox would
+  // exclude that email from cleanup for good.
+  const cleanupEnabled = isGmailCleanupEnabled(env);
+  const dryRun = requestedDryRun || !cleanupEnabled;
 
   const ctx = await resolveWorkspaceContext(pool as any);
   const lineages = await checkEmailAlertLineage(pool, ctx.workspaceId, limit);
@@ -255,6 +266,7 @@ export async function reconcileTerminalGmailAlerts(
     legacyProcessedTrashed: 0,
     legacyProcessedRetainedMissing: 0,
     errors: [],
+    cleanupEnabled,
   };
 
   let inProcessingLabel: GmailLabel | undefined;
