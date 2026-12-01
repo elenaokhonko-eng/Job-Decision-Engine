@@ -11,6 +11,7 @@ import {
   isSingaporeLocatedJob,
   withoutNonOfferedWorkModes,
 } from "../pipeline/onsiteStatements.js";
+import { fetchRefusingLinkedIn, isLinkedInUrl, LinkedInRequestRefusedError } from "../platform/security/index.js";
 
 const EXTRACTOR_VERSION = "work_mode_enrichment_v1";
 const FETCH_TIMEOUT_MS = 15_000;
@@ -106,10 +107,6 @@ function safeHttpUrl(value: string | null | undefined): URL | null {
   } catch {
     return null;
   }
-}
-
-function isAuthenticatedSource(url: URL): boolean {
-  return url.hostname === "linkedin.com" || url.hostname.endsWith(".linkedin.com");
 }
 
 export function extractWorkModeFromText(text: string): {
@@ -284,7 +281,8 @@ export async function fetchCanonicalWorkMode(sourceUrl: string | null): Promise<
     status: "SKIPPED"
   };
 
-  if (isAuthenticatedSource(url)) {
+  // LinkedIn is never requested: not here, and not as a redirect of another site (below).
+  if (isLinkedInUrl(url)) {
     return {
       workplace_type: "UNKNOWN",
       office_days_min: null,
@@ -301,9 +299,8 @@ export async function fetchCanonicalWorkMode(sourceUrl: string | null): Promise<
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
   try {
-    const response = await fetch(url, {
+    const response = await fetchRefusingLinkedIn(url, {
       signal: controller.signal,
-      redirect: "follow",
       headers: {
         Accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.1",
         "User-Agent": "JobDecisionEngine/2.2 (work-mode-enricher)",
@@ -362,7 +359,9 @@ export async function fetchCanonicalWorkMode(sourceUrl: string | null): Promise<
       evidence_quote: null,
       status: "GENUINELY_UNKNOWN",
     };
-  } catch {
+  } catch (error) {
+    // A redirect into LinkedIn is not a failed read: the page was not requested.
+    const refused = error instanceof LinkedInRequestRefusedError;
     return {
       workplace_type: "UNKNOWN",
       office_days_min: null,
@@ -370,8 +369,8 @@ export async function fetchCanonicalWorkMode(sourceUrl: string | null): Promise<
       attendance_basis: "UNKNOWN",
       territory_restriction: null,
       work_auth_restriction: null,
-      evidence_quote: "Fetch timeout or network error",
-      status: "FAILED",
+      evidence_quote: refused ? null : "Fetch timeout or network error",
+      status: refused ? "SKIPPED" : "FAILED",
     };
   } finally {
     clearTimeout(timer);

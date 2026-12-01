@@ -38,6 +38,7 @@ import { enqueuePipelineTask } from "../tasks/pipelineTasks.js";
 import { pipelineTaskStageVersion } from "../tasks/pipelineTaskCurrentness.js";
 import { createTaskIntentV2 } from "../tasks/taskIntent.js";
 import type { WorkspaceContext } from "../workspace/context.js";
+import { LINKEDIN_LINK_SQL_PATTERN } from "../platform/security/index.js";
 
 const ARCHIVE_REASON = "JOB_OLDER_THAN_THREE_CALENDAR_MONTHS";
 const DEFAULT_PAGE_SIZE = 250;
@@ -869,6 +870,30 @@ export async function restoreAvailabilityArchivedJob(
   });
 }
 
+/**
+ * A LinkedIn job: a link of the job or of any observation of it is on LinkedIn, or its posting fetch stopped
+ * before LinkedIn. LinkedIn is never requested, so such a posting is never archived for being unread.
+ * `$n` of the pattern parameter must hold LINKEDIN_LINK_SQL_PATTERN. The query names canonical_jobs `canonical`.
+ */
+export function linkedInJobSql(patternParameter: string): string {
+  return `(
+    COALESCE(canonical.canonical_url, '') ~* ${patternParameter}
+    OR EXISTS (
+      SELECT 1 FROM job_versions li_version
+        JOIN raw_job_observations li_observation
+          ON li_observation.workspace_id = li_version.workspace_id AND li_observation.job_version_id = li_version.id
+        LEFT JOIN pipeline_tasks li_fetch
+          ON li_fetch.workspace_id = li_observation.workspace_id
+         AND li_fetch.task_type = 'FETCH_JOB_CONTENT'
+         AND li_fetch.payload->>'observation_id' = li_observation.id::text
+       WHERE li_version.workspace_id = canonical.workspace_id AND li_version.canonical_job_id = canonical.id
+         AND (COALESCE(li_observation.source_url, '') ~* ${patternParameter}
+           OR COALESCE(li_observation.canonical_apply_url, '') ~* ${patternParameter}
+           OR strpos(COALESCE(li_fetch.blocked_reason, '') || ' ' || COALESCE(li_fetch.last_error, ''), 'LINKEDIN_NOT_REQUESTED') > 0)
+    )
+  )`;
+}
+
 export interface SnippetOnlyArchiveCandidate {
   canonicalJobId: string;
   gateDecision: string | null;
@@ -877,13 +902,15 @@ export interface SnippetOnlyArchiveCandidate {
   lastSeenAt: Date | null;
   /** A protection (active application, document run, lease, manual review, hold) keeps the job out of the archive. */
   protected: boolean;
+  /** A LinkedIn job (linkedInJobSql): never archived for being unread. */
+  linkedIn: boolean;
 }
 
 /**
  * Live jobs known only from an alert-email snippet: every observation is GMAIL_ALERT, the description never
  * reached the completeness rule, no page fetch (FETCH_JOB_CONTENT) was ever queued for any of its observations,
  * and nothing was seen for `minAgeDays`. Saved-export jobs and manually removed jobs are never candidates.
- * Read only. Protected jobs are returned flagged so the caller can count them and skip them.
+ * Read only. Protected jobs and LinkedIn jobs are returned flagged so the caller can count them and skip them.
  */
 export async function findSnippetOnlyArchiveCandidates(
   client: pg.PoolClient,
@@ -899,6 +926,7 @@ export async function findSnippetOnlyArchiveCandidates(
       recommendation_outcome: string | null;
       snippet_chars: number;
       last_seen_at: Date | null;
+      linked_in: boolean;
     }
   >(
     `SELECT canonical.id::text AS canonical_job_id,
@@ -906,6 +934,7 @@ export async function findSnippetOnlyArchiveCandidates(
             canonical.recommendation_outcome,
             LENGTH(COALESCE(version.description_text, ''))::int AS snippet_chars,
             seen.last_seen_at,
+            ${linkedInJobSql("$4")} AS linked_in,
             ${protectionColumnsSql(capabilities)}
        FROM canonical_jobs canonical
        LEFT JOIN job_versions version ON version.id = canonical.latest_job_version_id
@@ -937,7 +966,7 @@ export async function findSnippetOnlyArchiveCandidates(
            WHERE v.canonical_job_id = canonical.id
         )
       ORDER BY canonical.id`,
-    [new Date(), input.workspaceId, input.minAgeDays],
+    [new Date(), input.workspaceId, input.minAgeDays, LINKEDIN_LINK_SQL_PATTERN],
   );
   return result.rows.map((row) => ({
     canonicalJobId: row.canonical_job_id,
@@ -946,7 +975,49 @@ export async function findSnippetOnlyArchiveCandidates(
     snippetChars: row.snippet_chars,
     lastSeenAt: row.last_seen_at,
     protected: isProtected(row),
+    linkedIn: row.linked_in,
   }));
+}
+
+/**
+ * The one choice of which snippet-only candidates the script archives, for its dry run and its apply: a protected
+ * job and a LinkedIn job are left alone. A LinkedIn job is counted as LinkedIn only.
+ */
+export function splitSnippetOnlyCandidates(candidates: readonly SnippetOnlyArchiveCandidate[]): {
+  eligible: SnippetOnlyArchiveCandidate[];
+  protectedJobs: SnippetOnlyArchiveCandidate[];
+  linkedInJobs: SnippetOnlyArchiveCandidate[];
+} {
+  return {
+    eligible: candidates.filter((candidate) => !candidate.linkedIn && !candidate.protected),
+    protectedJobs: candidates.filter((candidate) => !candidate.linkedIn && candidate.protected),
+    linkedInJobs: candidates.filter((candidate) => candidate.linkedIn),
+  };
+}
+
+/**
+ * The write of the snippet-only rule. Call it inside a transaction: it reads the candidates again there and
+ * archives only those still eligible.
+ */
+export async function archiveEligibleSnippetOnlyJobs(
+  client: pg.PoolClient,
+  input: { workspaceId: string; minAgeDays: number; actor: string; restorePoint: string },
+): Promise<{ selected: number; archivedJobIds: string[] }> {
+  const { eligible } = splitSnippetOnlyCandidates(
+    await findSnippetOnlyArchiveCandidates(client, { workspaceId: input.workspaceId, minAgeDays: input.minAgeDays }),
+  );
+  const archivedJobIds = await archiveJobsAsPostingNotConfirmable(client, {
+    workspaceId: input.workspaceId,
+    canonicalJobIds: eligible.map((candidate) => candidate.canonicalJobId),
+    actor: input.actor,
+    details: {
+      rule: "snippet-only-never-fetched",
+      min_age_days: input.minAgeDays,
+      restore_point: input.restorePoint,
+      reason: "Alert snippet only; the posting was never fetched and its state is unknown (not closed).",
+    },
+  });
+  return { selected: eligible.length, archivedJobIds };
 }
 
 async function archiveOne(
