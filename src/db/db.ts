@@ -1,6 +1,7 @@
 import pg from "pg";
 import dotenv from "dotenv";
 import { pgPoolConfig } from "./pgSsl.js";
+import { fetchRefusingLinkedIn, isLinkedInUrl } from "../platform/security/index.js";
 
 // Load environment variables
 dotenv.config();
@@ -38,13 +39,15 @@ export async function verifyUrlLive(url: string, bypassLiveCheck = false): Promi
     return true;
   }
 
+  // LinkedIn is never requested: its links get the format check above only.
+  if (isLinkedInUrl(url)) return true;
+
   try {
-    const response = await fetch(url, {
+    const response = await fetchRefusingLinkedIn(url, {
       method: "GET",
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
       },
-      redirect: "follow",
       signal: AbortSignal.timeout(6000)
     });
 

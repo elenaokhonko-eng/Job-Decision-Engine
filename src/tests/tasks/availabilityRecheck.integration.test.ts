@@ -392,6 +392,41 @@ describe.skipIf(skipReal)("RECHECK_AVAILABILITY (PostgreSQL)", () => {
     expect(await events(job)).toEqual([]);
   });
 
+  it("a LinkedIn job is never requested and never archived, however long it stays unread", async () => {
+    const job = await createJob({ windowEndedDaysAgo: 20, pluginKey: "greenhouse", sourceName: "GMAIL_ALERT" });
+    const link = "https://www.linkedin.com/jobs/view/4900000103";
+    await db().query(`UPDATE raw_job_observations SET source_url = $2, canonical_apply_url = $2 WHERE id = $1`, [job.observationId, link]);
+    for (let day = 0; day < 5; day += 1) {
+      await healthSignal(at(day));
+      // The page and feed readers of these dependencies throw if called.
+      expect(await runAvailabilityRecheck(db(), ctx(), payload(job, at(-20)), null, deps({ now: at(day), createFeedAdapter: createFeedAdapterForPosting })))
+        .toEqual({ status: "SKIPPED", reason: "LINK_NOT_READ" });
+    }
+    expect(await events(job)).toEqual([]);
+    expect((await archiveInfo(job)).archived).toBe(false);
+  });
+
+  it("a board feed that redirects into LinkedIn is not followed, counts as no failed read and never archives", async () => {
+    const job = await createJob({ windowEndedDaysAgo: 2 });
+    const requested: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL) => {
+      requested.push(String(input));
+      return new Response(null, { status: 302, headers: { location: "https://www.linkedin.com/jobs/view/4900000104" } });
+    }));
+    try {
+      const result = await runAvailabilityRecheck(db(), ctx(), payload(job), null, deps({
+        now: new Date(), createFeedAdapter: createFeedAdapterForPosting, refreshSourceEvidence: refreshCanonicalJobSourceEvidence,
+      }));
+      expect(result).toEqual({ status: "SKIPPED", reason: "LINK_NOT_READ" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(requested.length).toBeGreaterThan(0);
+    expect(requested.filter((url) => url.includes("linkedin"))).toEqual([]);
+    expect(await events(job)).toEqual([]);
+    expect((await archiveInfo(job)).archived).toBe(false);
+  });
+
   it("a passed closing date never archives for being unreadable: the job stays hidden and is read again later", async () => {
     const job = await createJob({ windowEndedDaysAgo: 1 });
     const control = await createJob({ windowEndedDaysAgo: 1 });

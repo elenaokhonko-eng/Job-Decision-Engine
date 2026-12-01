@@ -806,6 +806,8 @@ async function readOnce(
       observationId: observation.observation_id,
     }, { adapter, context, now: deps.now });
     let outcome = outcomeFromFeedRefresh(refreshed);
+    // A feed that led to LinkedIn was not read: nothing counts as a failed read.
+    if (adapter.linkedInRequestRefused && outcome !== "STALE" && outcome.kind !== "OPEN") return "LINK_NOT_READ";
     // A listing that was cut short cannot prove absence: it is cannot-tell, never a count towards closing.
     if (outcome !== "STALE" && outcome.kind === "FEED_ABSENT" && !workdayListingComplete(adapter)) {
       outcome = { kind: "CANNOT_TELL", reason: "INCOMPLETE_FEED" };
