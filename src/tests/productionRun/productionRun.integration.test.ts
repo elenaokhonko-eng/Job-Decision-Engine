@@ -255,6 +255,18 @@ describe.skipIf(skipReal)("production run on a database", () => {
       }
     }, 90_000);
 
+    it("when a profile fact changed after it was embedded, or the profile has none to compare", async () => {
+      const [fact] = await sql(`SELECT id, statement, fact_type FROM profile_facts WHERE profile_version_id = $1`, [s().profileVersionId]);
+      try {
+        await sql(`UPDATE profile_facts SET statement = 'Synthetic statement edited after embedding' WHERE id = $1`, [fact.id]);
+        await refused("profile embedding readiness is PROFILE_FACTS_UNEMBEDDED");
+        await sql(`UPDATE profile_facts SET statement = $2, fact_type = 'CONTACT' WHERE id = $1`, [fact.id, fact.statement]);
+        await refused("profile facts the matcher uses: 0, embedded: 0");
+      } finally {
+        await sql(`UPDATE profile_facts SET statement = $2, fact_type = $3 WHERE id = $1`, [fact.id, fact.statement, fact.fact_type]);
+      }
+    }, 90_000);
+
     it("when a preference revision is not the one given", async () => {
       await refused("active stage3 preference revision is", { args: argv([], { "stage3-preferences": "0".repeat(12) }) });
       await refused("active lane_intent preference revision is", { args: argv([], { "lane-intent-preferences": "0".repeat(12) }) });
