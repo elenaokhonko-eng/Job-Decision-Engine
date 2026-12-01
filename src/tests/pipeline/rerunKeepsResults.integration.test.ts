@@ -258,15 +258,28 @@ describe.skipIf(skipReal)("a re-run never clears a result (PostgreSQL)", { timeo
 
   it("the dashboard counts a waiting job in its status bucket and in the hidden Review count", async () => {
     const target = await waitingJob("dashboard-count", "REVIEW");
-    const count = async (): Promise<Record<string, number>> => {
-      const { rows } = await s().db.query<{ list_key: string; waiting_count: number }>(
-        dashboardQuery("WAITING_COUNTS_QUERY"), Array(4).fill(s().ctx.workspaceId));
-      return Object.fromEntries(rows.map((row) => [row.list_key, row.waiting_count]));
+    // The dashboard's one grouped read: parameters are the passed-date ids and the workspace.
+    const count = async (): Promise<Record<string, { job_count: number; waiting_count: number }>> => {
+      const { rows } = await s().db.query<{ status_bucket: string; job_count: number; waiting_count: number }>(
+        dashboardQuery("STATUS_BUCKET_COUNTS_QUERY"), [[], s().ctx.workspaceId]);
+      return Object.fromEntries(rows.map((row) => [row.status_bucket, row]));
     };
     const bucket = await s().db.query<{ status_bucket: string }>(
       `SELECT status_bucket FROM v_job_status_buckets_scoped WHERE workspace_id = $1 AND canonical_job_id::text = $2`,
       [s().ctx.workspaceId, target.canonicalJobId]);
-    expect((await count())[bucket.rows[0]!.status_bucket] ?? 0).toBeGreaterThanOrEqual(1);
+    const counted = (await count())[bucket.rows[0]!.status_bucket]!;
+    expect(counted.waiting_count).toBeGreaterThanOrEqual(1);
+    // Each bucket's waiting number is the number of its own rows that the waiting view holds; no row is doubled.
+    const own = await s().db.query<{ job_count: number; waiting_count: number }>(
+      `SELECT COUNT(*)::int AS job_count,
+              COUNT(*) FILTER (WHERE canonical_job_id::text IN
+                (SELECT canonical_job_id::text FROM v_job_awaiting_rematch WHERE workspace_id = $1))::int AS waiting_count
+         FROM v_job_status_buckets_scoped WHERE workspace_id = $1 AND status_bucket = $2`,
+      [s().ctx.workspaceId, bucket.rows[0]!.status_bucket]);
+    expect(counted).toMatchObject(own.rows[0]!);
+    const archived = await s().db.query<{ archived_count: number; rematch_waiting_count: number }>(
+      dashboardQuery("ARCHIVED_JOB_COUNT_QUERY"), [s().ctx.workspaceId]);
+    expect(archived.rows[0]!.rematch_waiting_count).toBeLessThanOrEqual(archived.rows[0]!.archived_count);
     const hidden = async () => (await s().db.query<{ awaiting_count: number; rematch_waiting_count: number }>(
       dashboardQuery("REVIEW_AWAITING_AVAILABILITY_COUNT_QUERY"), [s().ctx.workspaceId])).rows[0]!;
     const hiddenBefore = await hidden();

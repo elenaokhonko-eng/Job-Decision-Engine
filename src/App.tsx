@@ -630,7 +630,7 @@ function PanelHeader({ title, actionLabel, onAction }: { title: string; actionLa
   );
 }
 
-function JobList({
+export function JobList({
   jobs,
   selectedJobId,
   onSelect,
@@ -662,7 +662,7 @@ function JobList({
   );
 }
 
-function JobDetail({
+export function JobDetail({
   job,
   hasApplication,
   onCreateApplication,
@@ -744,7 +744,7 @@ function Info({ label, value }: { label: string; value: string }) {
   );
 }
 
-function ApplicationList({
+export function ApplicationList({
   applications,
   onStatusChange,
 }: {

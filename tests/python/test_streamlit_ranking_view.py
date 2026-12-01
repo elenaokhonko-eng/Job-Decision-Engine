@@ -244,21 +244,15 @@ def test_the_app_marks_a_waiting_job_wherever_its_outcome_is_shown():
     assert 'in awaiting_rematch and job.get("recommendation_outcome")' in source
 
 
-def test_the_app_marks_waiting_jobs_in_every_count_it_shows():
+# Which rows each count's mark comes from is checked on the running dashboard in test_streamlit_waiting_counts.py.
+def test_the_app_marks_waiting_jobs_in_the_captions_and_the_listing():
     source = APP_PATH.read_text(encoding="utf-8")
     for counted in (
-        "metric_values = {\n    label: count_with_waiting",
-        "closed_out_values = {\n    label: count_with_waiting",
-        "processing_count = count_with_waiting(",
-        "count_with_waiting(metric_value, waiting_counts.get(bucket_key, 0))",
         'st.subheader(f"{workspace_category} ({category_label})")',
         "count_with_waiting(awaiting_recheck, hidden_waiting)",
         "count_with_waiting(closing_date_hidden, closing_date_waiting)",
         "count_with_waiting(track_awaiting_recheck, track_hidden_waiting)",
-        'metric_waiting["Technical Errors"],',
-        "count_past_closing_date(category_label, category_passed",
         "count_with_waiting(len(active_jobs), waiting_among(active_jobs))",
-        "count_with_waiting(len(rejected_jobs), waiting_among(rejected_jobs))",
     ):
         assert counted in source.replace("\r\n", "\n"), counted
 

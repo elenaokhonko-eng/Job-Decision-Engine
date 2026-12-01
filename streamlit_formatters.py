@@ -228,13 +228,16 @@ def count_with_waiting(count: object, waiting: int) -> object:
         waiting: How many of the counted jobs are in ``v_job_awaiting_rematch``.
 
     Returns:
-        The count unchanged when none waits, else the count with that number.
+        The count unchanged when none waits or the count itself is unavailable,
+        else the count with that number.
 
     Example:
         >>> count_with_waiting(4, 1)
         '4 (1 awaiting re-match)'
     """
-    return f"{count} ({waiting} awaiting re-match)" if waiting else count
+    if not waiting or str(count).lower() == "unavailable":
+        return count
+    return f"{count} ({waiting} awaiting re-match)"
 
 
 def with_waiting_mark(label: str, mark: str) -> str:
@@ -276,10 +279,13 @@ def count_past_closing_date(value: object, passed: int) -> object:
         passed: How many of those jobs have a passed closing date.
 
     Returns:
-        ``value`` unchanged when none has, otherwise a text naming both numbers.
+        ``value`` unchanged when none has or the count itself is unavailable,
+        otherwise a text naming both numbers.
 
     Example:
         >>> count_past_closing_date(7, 2)
         '7 (2 past closing date)'
     """
-    return f"{value} ({passed} past closing date)" if passed else value
+    if not passed or str(value).lower() == "unavailable":
+        return value
+    return f"{value} ({passed} past closing date)"

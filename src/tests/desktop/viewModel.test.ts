@@ -144,6 +144,28 @@ describe("desktop view model", () => {
     expect(pastClosingDateDetail("priority opportunities", 0)).toBe("priority opportunities");
   });
 
+  it("takes each passed count from the rows of its own count", () => {
+    // A different number of passed jobs behind each count, so a count marked from another row set differs.
+    const rows = (count: number, overrides: Partial<ShortlistRow>) =>
+      Array.from({ length: count }, () => ({ ...baseJob, closing_date_passed: true, ...overrides }));
+    const jobs = [
+      ...rows(1, { requires_user_action: true, pipeline_display_category: "USER_ACTION_REQUIRED" }),
+      ...rows(2, { pipeline_display_category: "PROCESSING_AUTOMATICALLY" }),
+      ...rows(3, { pipeline_display_category: "TECHNICAL_ERROR" }),
+      { ...baseJob, pipeline_display_category: "TECHNICAL_ERROR" as const },
+    ];
+    const applications = (["SUBMITTED", "INTERVIEW", "CLOSED"] as const).map((application_status) =>
+      ({ ...baseApplication, application_status, closing_date_passed: true }));
+    expect(summarizeDesktopCounts(jobs, applications, [], []).pastClosingDate).toEqual({
+      totalJobs: 6,
+      priorityJobs: 0,
+      manualActionJobs: 1,
+      processingAutomaticallyJobs: 2,
+      technicalErrorJobs: 3,
+      applications: 2,
+    });
+  });
+
   it("allows only safe external links", () => {
     expect(safeExternalHref("https://example.test/job")).toBe("https://example.test/job");
     expect(safeExternalHref("javascript:alert(1)")).toBeNull();

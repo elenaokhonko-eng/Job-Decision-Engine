@@ -7,7 +7,7 @@ Example:
     validate_track_row(row, workspace_id)
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from decimal import Decimal
 import math
@@ -48,6 +48,17 @@ APPLICATION_STATUSES = frozenset(
         "WITHDRAWN",
         "CLOSED",
     }
+)
+# The statuses v_application_workspace_summary_scoped counts as applied (applied_count).
+APPLIED_STATUSES = (
+    "APPLIED",
+    "ASSESSMENT",
+    "SUBMITTED",
+    "FOLLOW_UP",
+    "INTERVIEW",
+    "OFFER",
+    "REJECTED",
+    "WITHDRAWN",
 )
 
 
@@ -232,6 +243,35 @@ def validate_status_bucket_counts(
     bucket_total = sum(int(row[field]) for field in STATUS_BUCKET_COUNT_FIELDS)
     if bucket_total != int(row["total_jobs"]):
         raise ValueError("Status bucket counts do not add up to total_jobs.")
+
+
+def status_bucket_counts_row(
+    rows: Iterable[Mapping[str, object]], workspace_id: object
+) -> dict[str, object]:
+    """One counts row from the grouped read of v_job_status_buckets_scoped.
+
+    A bucket with no job is 0. An unknown bucket stays in total_jobs only, so
+    validate_status_bucket_counts rejects the row.
+
+    Args:
+        rows: One row per status bucket with ``status_bucket`` and ``job_count``.
+        workspace_id: The workspace the rows were read for.
+
+    Returns:
+        A row in the shape of v_job_status_bucket_counts_scoped.
+
+    Example:
+        >>> status_bucket_counts_row([], "w")["total_jobs"]
+        0
+    """
+    by_bucket = {str(row["status_bucket"]): int(row["job_count"]) for row in rows}
+    counts: dict[str, object] = {
+        f"{bucket.lower()}_count": by_bucket.get(bucket, 0)
+        for bucket in JOB_STATUS_BUCKETS
+    }
+    counts["workspace_id"] = workspace_id
+    counts["total_jobs"] = sum(by_bucket.values())
+    return counts
 
 
 def validate_status_bucket_row(row: Mapping[str, object], workspace_id: object) -> None:

@@ -61,7 +61,8 @@ describe('streamlit read-model integrity', () => {
     expect(content).toContain('"Technical Errors": application_workspace_summary["technical_errors"]');
     expect(content).toContain('for metric_label, metric_value in metric_values.items():');
     // In-between and closed-out counts come from the migration 112 read models only.
-    expect(content).toContain('FROM v_job_status_bucket_counts_scoped');
+    // The bucket counts are counted from the bucket rows, in one read with their passed-date marks.
+    expect(content).toContain('GROUP BY status_bucket');
     expect(content).toContain('FROM v_job_status_buckets_scoped');
     expect(content).toContain('FROM v_job_support_issues_scoped');
     expect(content).toContain('bucket_metrics(status_bucket_counts, IN_BETWEEN_BUCKETS)');
