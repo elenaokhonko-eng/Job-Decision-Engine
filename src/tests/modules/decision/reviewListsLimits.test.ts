@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -90,7 +91,7 @@ describe("the database is always named", () => {
     expect(() => requireMigrations(["001_a.sql"], directory)).toThrow(/up to 002_b\.sql; the database lacks 002_b\.sql\./);
     expect(() => requireMigrations(null, directory)).toThrow(/cannot be identified/);
     // The checkout's own list is the default.
-    expect(() => requireMigrations([])).toThrow(/125_closing_date_is_not_a_closure\.sql/);
+    expect(() => requireMigrations([])).toThrow(/125_closing_date_is_not_a_closure\.sql, 129_job_recheck_link_view\.sql/);
   });
 });
 
@@ -190,6 +191,28 @@ describe("output stays out of the tracked tree", () => {
     )).rejects.toThrow(/tracked tree/);
     expect(fs.existsSync(privateDir)).toBe(false);
   });
+});
+
+describe("the script", () => {
+  it("prints no host, address or setting when the database cannot be reached", () => {
+    const privateDir = path.join(root, "script", "private");
+    const designFile = path.join(root, "script-design.json");
+    const design = JSON.parse(EXAMPLE);
+    design.employer_override.approved = true;
+    fs.writeFileSync(designFile, JSON.stringify(design));
+    // Nothing listens on port 1: the driver's own message would carry the address.
+    const run = spawnSync(process.execPath, [
+      "--import", "tsx", "scripts/build_review_lists.ts",
+      ...productionArgs.filter((a) => !a.startsWith("--private-dir")), `--private-dir=${privateDir}`, `--design=${designFile}`,
+    ], {
+      encoding: "utf8",
+      env: { ...process.env, DATABASE_URL_UNPOOLED: "postgres://invented_user:invented_secret@127.0.0.1:1/invented_db" },
+    });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toMatch(/request failed/);
+    expect(`${run.stdout}${run.stderr}`).not.toMatch(/127\.0\.0\.1|invented_(user|secret|db)|postgres:/);
+    expect(fs.existsSync(path.join(privateDir, "review", "review_lists_sheet_x.md"))).toBe(false);
+  }, 60_000);
 });
 
 describe("a sheet written without the availability check", () => {

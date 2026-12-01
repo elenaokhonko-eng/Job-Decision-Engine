@@ -177,15 +177,19 @@ describe.skipIf(skipReal)("review lists on a named database", () => {
     expect(fs.readdirSync(reviewDir).filter((name) => name.includes("refused"))).toEqual([]);
   });
 
-  it("refuses a database that lacks a migration, and names it", async () => {
-    const { rows } = await pool.query(
-      "DELETE FROM schema_migrations WHERE version = '125_closing_date_is_not_a_closure.sql' RETURNING version, applied_at",
-    );
-    try {
-      await expect(command(production("unmigrated"))).rejects.toThrow(/lacks 125_closing_date_is_not_a_closure\.sql/);
-      expect(fs.readdirSync(reviewDir).filter((name) => name.includes("unmigrated"))).toEqual([]);
-    } finally {
-      await pool.query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)", [rows[0].version, rows[0].applied_at]);
-    }
-  });
+  it.each(["125_closing_date_is_not_a_closure.sql", "129_job_recheck_link_view.sql"])(
+    "refuses a database that lacks %s, and names it",
+    async (migration) => {
+      const { rows } = await pool.query(
+        "DELETE FROM schema_migrations WHERE version = $1 RETURNING version, applied_at",
+        [migration],
+      );
+      try {
+        await expect(command(production("unmigrated"))).rejects.toThrow(`the database lacks ${migration}.`);
+        expect(fs.readdirSync(reviewDir).filter((name) => name.includes("unmigrated"))).toEqual([]);
+      } finally {
+        await pool.query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)", [rows[0].version, rows[0].applied_at]);
+      }
+    },
+  );
 });
