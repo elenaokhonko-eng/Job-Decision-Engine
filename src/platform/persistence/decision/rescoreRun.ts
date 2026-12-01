@@ -11,6 +11,12 @@ const ids = (rows: Array<{ id: string }>): string[] => rows.map((row) => row.id)
 const countsBy = (rows: Array<{ key: string; n: number }>): Record<string, number> =>
   Object.fromEntries(rows.map((row) => [row.key, Number(row.n)]));
 
+/** Every applied migration, including one the checkout does not hold. */
+export async function selectAppliedMigrations(db: Queryable): Promise<string[]> {
+  const { rows } = await db.query(`SELECT version FROM schema_migrations ORDER BY version`);
+  return rows.map((row) => row.version);
+}
+
 export async function selectDeadLetterTaskIds(db: Queryable, workspaceId: string): Promise<string[]> {
   const { rows } = await db.query(
     `SELECT id::text AS id FROM pipeline_tasks WHERE workspace_id = $1::uuid AND status = 'DEAD_LETTER' ORDER BY 1`,

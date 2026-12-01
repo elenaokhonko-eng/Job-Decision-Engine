@@ -16,6 +16,7 @@ import {
   countWaitingJobsByState,
   selectActivePreferenceHashes,
   selectActivePrimarySpaces,
+  selectAppliedMigrations,
   selectDeadLetterTaskIds,
   selectGatePageReadCandidates,
   selectLeftBehindJobIds,
@@ -31,9 +32,16 @@ import { runZeroChecks, staleStageResults } from "../../tasks/integrityZeroCheck
 import { DEFAULT_USER_KEY, DEFAULT_WORKSPACE_KEY, resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
 import { BASE_TASK_TYPES, PROVIDER_TASK_TYPES } from "./settings.js";
 
+/**
+ * Only the query method of the session's client. Older helpers take a client with `connect` and no `release` for a pool
+ * and would open it again.
+ */
+const queryOnly = (db: DecisionQueryable): never =>
+  ({ query: (sql: string, params?: unknown[]) => db.query(sql, params) }) as never;
+
 /** The workspace the worker resolves when no workspace variable is set, which is how the run starts it. */
 export const readWorkspace = (db: DecisionQueryable): Promise<WorkspaceContext> =>
-  resolveWorkspaceContext(db as never, { workspaceKey: DEFAULT_WORKSPACE_KEY, userKey: DEFAULT_USER_KEY });
+  resolveWorkspaceContext(queryOnly(db), { workspaceKey: DEFAULT_WORKSPACE_KEY, userKey: DEFAULT_USER_KEY });
 
 export interface ExpectedPreferences {
   readonly stage3: string;
@@ -42,11 +50,14 @@ export interface ExpectedPreferences {
 
 /** The applied migrations must be exactly those of the checkout. Nothing else is read before this passes. */
 export async function migrationFailures(db: DecisionQueryable): Promise<string[]> {
-  const status = await getMigrationStatus(db as never);
+  // The status helper only names the checkout's own migrations, so the applied list is read whole as well.
+  const { isInitialized } = await getMigrationStatus(queryOnly(db));
+  if (!isInitialized) return ["the database has no migration ledger"];
+  const recorded = await selectAppliedMigrations(db);
   const inCheckout = getMigrationsList();
-  const applied = new Set(status.applied);
+  const applied = new Set(recorded);
   const pending = inCheckout.filter((name) => !applied.has(name));
-  const unknown = status.applied.filter((name) => !inCheckout.includes(name));
+  const unknown = recorded.filter((name) => !inCheckout.includes(name));
   if (!pending.length && !unknown.length) return [];
   return [
     `applied migrations differ from the checkout: not applied ${pending.length}${pending.length ? ` (${pending.join(", ")})` : ""}, ` +
@@ -80,7 +91,7 @@ export async function readPreflight(db: DecisionQueryable, context: WorkspaceCon
       failures.push(`profile facts the matcher uses: ${counted.facts}, embedded: ${counted.embedded}; all must be embedded`);
     }
   }
-  const readiness = await inspectProfileEmbeddingReadiness(db as never, { context });
+  const readiness = await inspectProfileEmbeddingReadiness(queryOnly(db), { context });
   if (readiness.status !== "READY" || readiness.unembeddedProfileFacts !== 0) {
     failures.push(`profile embedding readiness is ${readiness.status} (unembedded ${readiness.unembeddedProfileFacts})`);
   }
@@ -108,8 +119,8 @@ export interface StateSnapshot {
 }
 
 export async function readStateSnapshot(db: DecisionQueryable, workspaceId: string, request: StateRequest): Promise<StateSnapshot> {
-  const checks = await runZeroChecks(db as never, workspaceId, { phase: "post" });
-  const stale = await staleStageResults(db as never, workspaceId);
+  const checks = await runZeroChecks(queryOnly(db), workspaceId, { phase: "post" });
+  const stale = await staleStageResults(queryOnly(db), workspaceId);
   const scores = await selectScoreHolders(db, workspaceId);
   const state: RescoreState = {
     deadLetterIds: await selectDeadLetterTaskIds(db, workspaceId),
@@ -151,7 +162,7 @@ export async function readGatePageReads(db: DecisionQueryable, context: Workspac
   const due: string[] = [];
   for (const job of await selectGatePageReadCandidates(db, context.workspaceId, GATE_VERSION)) {
     if (normalizeWorkMode(job.workplace_type) !== "UNKNOWN" || !requestablePage(job.canonical_url)) continue;
-    const preview = await enrichWorkModeIfNeeded(db as never, context, job, { readOnly: true });
+    const preview = await enrichWorkModeIfNeeded(queryOnly(db), context, job, { readOnly: true });
     if (preview.fetch_skipped !== true) continue;
     all.push(job.canonical_job_id);
     if (job.gate_due) due.push(job.canonical_job_id);

@@ -1,0 +1,560 @@
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { runProductionRun, type RunDependencies } from "../../app/productionRun/run.js";
+import { KNOWN_PRODUCTION_BRANCH_ID } from "../../db/migrationTarget.js";
+import { isLocalPostgresConnectionString } from "../../db/pgSsl.js";
+import { STAGE1_3_STAGING_IDENTITY_EXPECTATIONS } from "../../db/stagingDatabaseIdentity.js";
+import { repairProfileEmbeddings } from "../../embeddings/profileEmbeddingRepair.js";
+import { seedEmbeddingSpaces } from "../../embeddings/spaceRegistry.js";
+import { APPROVED_STAGE2_LANE_WEIGHTS, LANE_INTENT_SCHEMA_VERSION } from "../../policy/laneIntentContracts.js";
+import { STAGE3_SCHEMA_VERSION } from "../../policy/stage3Contracts.js";
+import { saveWorkspacePreferenceRevision } from "../../policy/workspacePreferenceRegistry.js";
+import { openPipelineStack, type PipelineStack, type StackJob } from "../fixtures/pipelineStackFixture.js";
+
+// The production run command end to end: real PostgreSQL, the real command, the real worker process and network
+// guard. The embedding provider is a stub loaded in the worker where the network would be. Synthetic jobs only.
+const databaseUrl = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL || "";
+const skipReal = !databaseUrl || !isLocalPostgresConnectionString(databaseUrl);
+if (process.env.REQUIRE_POSTGRES_INTEGRATION === "true" && skipReal) {
+  throw new Error("CI must run the production run tests against its PostgreSQL service.");
+}
+
+const BRANCH = "br-test-replay";
+const COMMIT = "b".repeat(40);
+const temp = fs.mkdtempSync(path.join(os.tmpdir(), "production-run-"));
+afterAll(() => fs.rmSync(temp, { recursive: true, force: true }));
+
+const write = (name: string, content: string) => {
+  const file = path.join(temp, `${randomUUID()}-${name}`);
+  fs.writeFileSync(file, content);
+  return file;
+};
+const preload = (code: string) => pathToFileURL(write("preload.mjs", code)).href;
+
+/** A worker that only prints a summary: the database stays as the test left it. */
+const idleWorker = (claimed = 0) => preload(
+  `console.log("Pipeline task worker summary:", JSON.stringify({ claimed: ${claimed}, completed: ${claimed}, failed: 0, deadLettered: 0 }, null, 2));
+   process.exit(0);`);
+
+const callsFile = path.join(temp, "provider-calls.txt");
+/** The provider, standing where the network is: the guard is loaded after it. */
+const provider = (fail: boolean) => preload(`
+  import fs from "node:fs";
+  const vector = (text) => { const hot = String(text).toLowerCase().includes("zebra") ? 0 : 1; return Array.from({ length: 768 }, (_, i) => (i === hot ? 1 : 0)); };
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+    fs.appendFileSync(${JSON.stringify(callsFile)}, url.hostname + url.pathname + "\\n");
+    const json = (body, status) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    if (${fail}) return json({ error: { code: 400, status: "INVALID_ARGUMENT", message: "synthetic provider failure" } }, 400);
+    const body = JSON.parse(init.body);
+    if (body.requests) return json({ embeddings: body.requests.map((r) => ({ values: vector(r.content?.parts?.[0]?.text) })) }, 200);
+    return json({ embedding: { values: vector(body.content?.parts?.[0]?.text) } }, 200);
+  };`);
+
+describe.skipIf(skipReal)("production run on a database", () => {
+  let stack: PipelineStack | undefined;
+  const s = (): PipelineStack => { if (!stack) throw new Error("not initialised"); return stack; };
+  const sql = async (text: string, params: unknown[] = []) => (await s().db.query(text, params)).rows;
+  const jobs: StackJob[] = [];
+  let saved: StackJob;
+  let plain: StackJob;
+  let hashes: { stage3: string; laneIntent: string };
+  let ratedFile: string;
+  const idle = idleWorker();
+
+  const connection = (branch: string | null = BRANCH) => {
+    const url = new URL(databaseUrl);
+    url.searchParams.set("options", `-c search_path=${s().schemaName},public${branch ? ` -c neon.branch_id=${branch}` : ""}`);
+    return url.toString();
+  };
+  const environment = (branch: string | null = BRANCH) => ({
+    ...process.env, DATABASE_URL: undefined, REPLAY_DATABASE_URL: connection(branch), REPLAY_BRANCH_ID: undefined,
+    GEMINI_API_KEY: "dummy-not-a-key",
+  });
+  const argv = (extra: readonly string[] = [], over: Record<string, string> = {}) => {
+    const values: Record<string, string> = {
+      target: "replay", "expect-branch": BRANCH, commit: COMMIT, "stage3-preferences": hashes.stage3.slice(0, 12),
+      "lane-intent-preferences": hashes.laneIntent, "rated-yes-file": ratedFile, ...over,
+    };
+    return [...Object.entries(values).map(([key, value]) => `--${key}=${value}`), ...extra];
+  };
+  const logDir = () => path.join(temp, `log-${randomUUID()}`);
+  const applying = (dir: string, extra: readonly string[] = []) => ["--apply", `--log-dir=${dir}`, ...extra];
+
+  async function run(
+    args: readonly string[],
+    dependencies: RunDependencies = {},
+    env: Record<string, string | undefined> = environment(),
+  ) {
+    const output: string[] = [];
+    const code = await runProductionRun(args, env, {
+      log: (line) => output.push(line),
+      inspectCheckout: () => undefined,
+      approveReplayTarget: () => undefined,
+      workerPreloads: [idle],
+      ...dependencies,
+    });
+    return { code, text: output.join("\n") };
+  }
+
+  const files = (dir: string) => (fs.existsSync(dir) ? fs.readdirSync(dir).sort() : []);
+  const passLogs = (dir: string) => files(dir).filter((name) => /^pass_\d+\.log$/.test(name));
+  const report = (dir: string) => {
+    const name = files(dir).filter((file) => file.startsWith("result_")).at(-1)!;
+    return JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+  };
+
+  /** Row count and content hash of every table of the test schema. */
+  async function snapshot(): Promise<Record<string, string>> {
+    const tables = await sql(`SELECT tablename AS name FROM pg_tables WHERE schemaname = $1 ORDER BY tablename`, [s().schemaName]);
+    const result: Record<string, string> = {};
+    for (const { name } of tables) {
+      const rows = await sql(
+        `SELECT COUNT(*)::text || ':' || COALESCE(md5(string_agg(t::text, ',' ORDER BY t::text)), '') AS state FROM "${s().schemaName}"."${name}" t`);
+      result[name] = rows[0].state;
+    }
+    return result;
+  }
+
+  const gate = (job: StackJob, decision: string) => sql(
+    `INSERT INTO gate_decisions (canonical_job_id, job_version_id, decision, workspace_id) VALUES ($1, $2, $3, $4) RETURNING id`,
+    [job.canonicalJobId, job.jobVersionId, decision, s().ctx.workspaceId]);
+  const removeGates = () => sql(`DELETE FROM gate_decisions WHERE canonical_job_id = ANY($1::uuid[])`, [[saved.canonicalJobId, plain.canonicalJobId]]);
+  const insertTask = (taskType: string, status: string) => sql(
+    `INSERT INTO pipeline_tasks (workspace_id, task_type, task_key, payload, status)
+     VALUES ($1, $2, $3, '{}'::jsonb, $4) RETURNING id::text AS id`,
+    [s().ctx.workspaceId, taskType, `synthetic-${randomUUID()}`, status]);
+  const removeTasks = () => sql(`DELETE FROM pipeline_tasks WHERE task_key LIKE 'synthetic-%'`);
+
+  beforeAll(async () => {
+    stack = await openPipelineStack(databaseUrl, "production_run", 768);
+    const save = (preferenceDomain: "stage3" | "lane_intent", schemaVersion: string, preferenceValue: unknown) =>
+      saveWorkspacePreferenceRevision(s().db, s().ctx, { preferenceDomain, schemaVersion, preferenceValue, activate: true } as never);
+    hashes = {
+      stage3: (await save("stage3", STAGE3_SCHEMA_VERSION, { schema_version: STAGE3_SCHEMA_VERSION })).preferenceHash,
+      laneIntent: (await save("lane_intent", LANE_INTENT_SCHEMA_VERSION,
+        { schema_version: LANE_INTENT_SCHEMA_VERSION, lane_weights: APPROVED_STAGE2_LANE_WEIGHTS })).preferenceHash,
+    };
+    await seedEmbeddingSpaces(s().db, { context: s().ctx });
+    const repaired = await repairProfileEmbeddings(s().db, { context: s().ctx, apply: true });
+    expect(repaired.embeddingsPublished).toBeGreaterThan(0);
+    for (const key of ["one", "two", "three"]) jobs.push(await s().seedRoutableJob(key));
+    // Two jobs the worker has nothing to do with, for the stop rules: the owner removed them.
+    saved = await s().seedRoutableJob("saved");
+    plain = await s().seedRoutableJob("plain");
+    await sql(`UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED' WHERE id = ANY($1::uuid[])`,
+      [[saved.canonicalJobId, plain.canonicalJobId]]);
+    await sql(
+      `INSERT INTO raw_job_observations (id, workspace_id, source_name, source_external_id, source_url, retrieved_at,
+         company_name, title, description_raw, raw_payload, raw_payload_hash, processing_status, job_version_id)
+       VALUES ($1, $2, 'LINKEDIN_SAVED', $3, 'https://example.test/saved', NOW(), 'Synthetic', 'Synthetic', 'Synthetic',
+         '{}'::jsonb, $4, 'PROCESSED', $5)`,
+      [randomUUID(), s().ctx.workspaceId, `saved-${randomUUID()}`, createHash("sha256").update("saved").digest("hex"), saved.jobVersionId]);
+    ratedFile = write("rated.json", JSON.stringify({ yes: [] }));
+    // The command runs on its own settings; the fixture's spies stay in this process only.
+  }, 300_000);
+
+  afterAll(async () => { await stack?.close(); });
+  afterEach(() => vi.unstubAllGlobals());
+
+  describe("refusals write nothing", () => {
+    async function refused(
+      message: string,
+      options: { args?: string[]; dependencies?: RunDependencies; env?: Record<string, string | undefined> } = {},
+    ) {
+      const before = await snapshot();
+      const dir = logDir();
+      const result = await run([...(options.args ?? argv()), ...applying(dir)], options.dependencies, options.env);
+      expect(result.code, result.text).toBe(2);
+      expect(result.text).toContain(message);
+      expect(files(dir)).toEqual([]);
+      expect(await snapshot()).toEqual(before);
+      expect(result.text).not.toContain("password");
+    }
+
+    it.each([["another branch", "br-some-other"], ["no branch id", null]] as const)(
+      "on a database that reports %s", async (_label, branch) => {
+        await refused("is not the replay branch", { env: environment(branch) });
+      }, 60_000);
+
+    it.skipIf(!skipReal && new URL(databaseUrl).pathname === `/${STAGE1_3_STAGING_IDENTITY_EXPECTATIONS.expectedDatabaseName}`)(
+      "on a database the repository's replay guard does not approve", async () => {
+        await refused("is not the replay branch", { dependencies: { approveReplayTarget: undefined } });
+      }, 60_000);
+
+    const productionArgs = (workspaceId: string) => argv(
+      ["--confirm-production", `--confirm-workspace=${workspaceId}`], { target: "production", "expect-branch": KNOWN_PRODUCTION_BRANCH_ID });
+    const productionEnv = (branch: string) => ({ ...environment(), REPLAY_DATABASE_URL: undefined, DATABASE_URL_UNPOOLED: connection(branch) });
+
+    it("production on another branch, or with another workspace id", async () => {
+      await refused("is not the production branch", { args: productionArgs(s().ctx.workspaceId), env: productionEnv(BRANCH) });
+      await refused("--confirm-workspace is not the workspace", {
+        args: productionArgs(randomUUID()), env: productionEnv(KNOWN_PRODUCTION_BRANCH_ID),
+      });
+    }, 60_000);
+
+    it("but plans production when branch, confirmations and workspace id agree", async () => {
+      const result = await run(productionArgs(s().ctx.workspaceId), {}, productionEnv(KNOWN_PRODUCTION_BRANCH_ID));
+      expect(result.code, result.text).toBe(0);
+      expect(result.text).toContain("mode=PLAN target=production");
+    }, 60_000);
+
+    it("when a migration of the checkout is not applied, or an applied one is not in the checkout", async () => {
+      const [{ version }] = await sql(`SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1`);
+      await sql(`DELETE FROM schema_migrations WHERE version = $1`, [version]);
+      try {
+        await refused(`not applied 1 (${version})`);
+      } finally {
+        await sql(`INSERT INTO schema_migrations (version, applied_at) VALUES ($1, NOW())`, [version]);
+      }
+      await sql(`INSERT INTO schema_migrations (version, applied_at) VALUES ('999_synthetic.sql', NOW())`);
+      try {
+        await refused("applied but not in the checkout 1 (999_synthetic.sql)");
+      } finally {
+        await sql(`DELETE FROM schema_migrations WHERE version = '999_synthetic.sql'`);
+      }
+    }, 60_000);
+
+    const activePrimary = `workspace_id = $1 AND active AND NOT is_fallback_space`;
+
+    it("when there is not exactly one active non-fallback embedding space, or it is another one", async () => {
+      const ws = [s().ctx.workspaceId];
+      const [space] = await sql(`SELECT id FROM embedding_spaces WHERE ${activePrimary}`, ws);
+      await sql(
+        `INSERT INTO embedding_spaces (workspace_id, space_key, provider, model, dimensions, normalization, distance_metric, is_fallback_space, active)
+         VALUES ($1, 'synthetic_second', 'gemini', 'synthetic-model', 768, 'L2', 'COSINE', FALSE, TRUE)`, ws);
+      try {
+        await refused("embedding spaces: 2, exactly 1");
+        await sql(`UPDATE embedding_spaces SET active = FALSE WHERE id = $1`, [space.id]);
+        await refused("is not the one the run publishes into");
+        await sql(`UPDATE embedding_spaces SET active = FALSE WHERE space_key = 'synthetic_second'`);
+        await refused("embedding spaces: 0, exactly 1");
+      } finally {
+        await sql(`DELETE FROM embedding_spaces WHERE space_key = 'synthetic_second'`);
+        await sql(`UPDATE embedding_spaces SET active = TRUE WHERE id = $1`, [space.id]);
+      }
+    }, 90_000);
+
+    it("when a profile fact the matcher uses is not embedded, including one the repair does not expect", async () => {
+      // An internal fact is not expected by the embedding repair, but the matcher compares it.
+      for (const confidentiality of ["PRIVATE_REUSABLE", "PRIVATE_INTERNAL"]) {
+        const [fact] = await sql(
+          `INSERT INTO profile_facts (workspace_id, profile_version_id, fact_key, fact_type, statement, structured_value, evidence_tier, verification_status, confidentiality)
+           VALUES ($1, $2, 'synthetic-extra', 'SKILL', 'Synthetic extra skill', '{}'::jsonb, 'PROFESSIONAL_PRODUCTION', 'VERIFIED', $3) RETURNING id`,
+          [s().ctx.workspaceId, s().profileVersionId, confidentiality]);
+        try {
+          await refused("profile facts the matcher uses: 2, embedded: 1");
+        } finally {
+          await sql(`DELETE FROM profile_facts WHERE id = $1`, [fact.id]);
+        }
+      }
+    }, 90_000);
+
+    it("when a preference revision is not the one given", async () => {
+      await refused("active stage3 preference revision is", { args: argv([], { "stage3-preferences": "0".repeat(12) }) });
+      await refused("active lane_intent preference revision is", { args: argv([], { "lane-intent-preferences": "0".repeat(12) }) });
+    }, 60_000);
+  });
+
+  it("plans without writing a row, a file or a request, and prints what the owner needs", async () => {
+    const before = await snapshot();
+    const requests = vi.fn(() => { throw new Error("a plan makes no request"); });
+    vi.stubGlobal("fetch", requests);
+    const dir = logDir();
+    const result = await run([...argv(), `--log-dir=${dir}`], { workerPreloads: [preload(`throw new Error("no worker in a plan");`)] });
+    expect(result.code, result.text).toBe(0);
+    expect(result.text).toContain("preflight passed");
+    expect(result.text).toContain("PLAN only");
+    expect(result.text).toContain("profile facts used by the matcher=1 embedded=1");
+    expect(result.text).toContain("jobs whose gate run would ask for a posting page=0");
+    expect(files(dir)).toEqual([]);
+    expect(requests).not.toHaveBeenCalled();
+    expect(await snapshot()).toEqual(before);
+    // The plan's own settings are put back.
+    expect(process.env.EMBEDDING_PRIMARY_DIMENSIONS).toBe("768");
+  }, 60_000);
+
+  describe("the pass loop", () => {
+    it("pauses on a STOP file, then resumes the same folder and drains", async () => {
+      const dir = logDir();
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "STOP"), "");
+      const paused = await run([...argv(), ...applying(dir)]);
+      expect(paused.code, paused.text).toBe(1);
+      expect(report(dir)).toMatchObject({ outcome: "STOP_FILE", passes_this_invocation: 0 });
+      expect(passLogs(dir)).toEqual([]);
+      fs.rmSync(path.join(dir, "STOP"));
+      // A STOP file written during a pass takes effect before the next one.
+      const again = await run([...argv(), ...applying(dir)], {
+        afterWorker: async () => { fs.writeFileSync(path.join(dir, "STOP"), ""); },
+      });
+      expect(report(dir)).toMatchObject({ outcome: "STOP_FILE", passes_this_invocation: 1, last_pass: 1 });
+      expect(again.text).toContain("resuming after pass 0");
+      fs.rmSync(path.join(dir, "STOP"));
+      const drained = await run([...argv(), ...applying(dir)]);
+      expect(drained.code, drained.text).toBe(0);
+      expect(report(dir)).toMatchObject({ outcome: "DRAINED", passes_this_invocation: 3, last_pass: 4, reasons: [] });
+      expect(passLogs(dir)).toEqual(["pass_1.log", "pass_2.log", "pass_3.log", "pass_4.log"]);
+    }, 120_000);
+
+    /** One apply whose first pass is followed by `mutate`; the database is put back by `restore`. */
+    async function stops(
+      message: string,
+      mutate: () => Promise<unknown>,
+      restore: () => Promise<unknown>,
+      options: { before?: () => Promise<unknown>; extra?: string[] } = {},
+    ) {
+      const dir = logDir();
+      try {
+        await options.before?.();
+        const result = await run([...argv(options.extra ?? []), ...applying(dir)], { afterWorker: async () => { await mutate(); } });
+        expect(result.code, result.text).toBe(1);
+        expect(report(dir).outcome).toBe("STOPPED");
+        expect(report(dir).reasons.join(" | ")).toContain(message);
+        expect(passLogs(dir)).toEqual(["pass_1.log"]);
+        return dir;
+      } finally {
+        await restore();
+      }
+    }
+
+    it("stops on a new dead letter, and a resume stops again before any pass", async () => {
+      const dir = logDir();
+      try {
+        const first = await run([...argv(), ...applying(dir)], { afterWorker: async () => { await insertTask("MATCH_PROFILE_EVIDENCE", "DEAD_LETTER"); } });
+        expect(first.code, first.text).toBe(1);
+        expect(report(dir).reasons.join()).toContain("new dead letter(s): 1");
+        expect(report(dir).new_dead_letter_ids).toHaveLength(1);
+        const resumed = await run([...argv(), ...applying(dir)]);
+        expect(resumed.code, resumed.text).toBe(1);
+        expect(report(dir).reasons.join()).toContain("before any pass: new dead letter(s): 1");
+        expect(passLogs(dir)).toEqual(["pass_1.log"]);
+        // The folder belongs to this target, branch, workspace and commit only.
+        const other = await run([...argv([], { commit: "c".repeat(40) }), ...applying(dir)]);
+        expect(other.code, other.text).toBe(2);
+        expect(other.text).toContain("belongs to a run of another target, branch, workspace or commit");
+      } finally {
+        await removeTasks();
+      }
+    }, 120_000);
+
+    it("stops when processing errors rise", async () => {
+      const set = (state: string) => sql(`UPDATE canonical_jobs SET processing_state = $2, processing_status = $2 WHERE id = $1`, [plain.canonicalJobId, state]);
+      await stops("PROCESSING_ERROR jobs rose: 0 to 1", () => set("PROCESSING_ERROR"), () => set("MANUALLY_REMOVED"));
+    }, 60_000);
+
+    it("stops when a saved or rated-yes job is newly rejected, unless the private file allows it", async () => {
+      await stops(`newly rejected without approval: ${saved.canonicalJobId}`, () => gate(saved, "HARD_REJECT"), removeGates);
+      ratedFile = write("rated.json", JSON.stringify({ yes: [plain.canonicalJobId] }));
+      try {
+        await stops(`newly rejected without approval: ${plain.canonicalJobId}`, () => gate(plain, "HARD_REJECT"), removeGates);
+      } finally {
+        ratedFile = write("rated.json", JSON.stringify({ yes: [] }));
+      }
+      const dir = logDir();
+      try {
+        const allowed = write("allow.txt", `${saved.canonicalJobId}\n`);
+        const result = await run([...argv([`--allow-reject-file=${allowed}`]), ...applying(dir)], {
+          afterWorker: async (pass) => { if (pass === 1) await gate(saved, "HARD_REJECT"); },
+        });
+        expect(result.code, result.text).toBe(0);
+        // Allowed rejections are still reported.
+        expect(report(dir).saved_or_yes_newly_rejected_ids).toEqual([saved.canonicalJobId]);
+      } finally {
+        await removeGates();
+      }
+    }, 180_000);
+
+    it("stops when a requirement score is lost without a hard reject", async () => {
+      const set = (score: number | null) => sql(`UPDATE canonical_jobs SET recommendation_requirement_score = $2 WHERE id = $1`, [plain.canonicalJobId, score]);
+      await stops(`requirement score lost without a hard reject: 1, first ${plain.canonicalJobId}`, () => set(null), () => set(null), { before: () => set(0.5) });
+    }, 60_000);
+
+    it("stops when a zero check leaves zero", async () => {
+      const set = (outcome: string | null) => sql(`UPDATE canonical_jobs SET recommendation_outcome = $2 WHERE id = $1`, [plain.canonicalJobId, outcome]);
+      const dir = await stops("zero check rejected_job_with_recommendation went from 0 to 1",
+        async () => { await gate(plain, "HARD_REJECT"); await set("PRIORITY"); },
+        async () => { await removeGates(); await set(null); });
+      expect(report(dir).zero_sample_ids.rejected_job_with_recommendation).toEqual([plain.canonicalJobId]);
+    }, 60_000);
+
+    it("stops on provider-backed task failures", async () => {
+      await stops("provider-backed task failures 3 of 3",
+        async () => {
+          const [task] = await insertTask("PUBLISH_EMBEDDING", "COMPLETED");
+          for (const attempt of [1, 2, 3]) {
+            await sql(`INSERT INTO pipeline_task_attempts (workspace_id, task_id, attempt_number, status) VALUES ($1, $2, $3, 'FAILED')`,
+              [s().ctx.workspaceId, task.id, attempt]);
+          }
+          // A designed completion, so that only the provider rule can fire.
+          await sql(`UPDATE pipeline_tasks SET repair_action = 'RECONCILED_SYNTHETIC' WHERE id = $1`, [task.id]);
+        }, removeTasks);
+    }, 60_000);
+
+    it("stops when the state cannot be read after a pass", async () => {
+      await stops("after pass 1: the state could not be read",
+        () => sql(`ALTER VIEW v_job_awaiting_rematch RENAME TO v_synthetic_hidden`),
+        () => sql(`ALTER VIEW v_synthetic_hidden RENAME TO v_job_awaiting_rematch`));
+    }, 60_000);
+
+    const identityOnCall = (wrong: number, value: "other" | "unreadable") => {
+      let calls = 0;
+      return async () => {
+        calls += 1;
+        if (calls !== wrong) return { databaseName: "testdb", branchId: BRANCH };
+        if (value === "unreadable") throw new Error("connection lost");
+        return { databaseName: "testdb", branchId: "br-some-other" };
+      };
+    };
+
+    it.each(["other", "unreadable"] as const)("checks the branch before a pass and runs none when it is %s", async (value) => {
+      const dir = logDir();
+      const result = await run([...argv(), ...applying(dir)], { readIdentity: identityOnCall(2, value) });
+      expect(result.code, result.text).toBe(1);
+      expect(report(dir).reasons.join()).toContain("before pass 1:");
+      expect(passLogs(dir)).toEqual([]);
+    }, 60_000);
+
+    it.each(["other", "unreadable"] as const)("checks the branch after a pass and stops when it is %s", async (value) => {
+      const dir = logDir();
+      const result = await run([...argv(), ...applying(dir)], { readIdentity: identityOnCall(3, value) });
+      expect(result.code, result.text).toBe(1);
+      expect(report(dir).reasons.join()).toContain("after pass 1:");
+      expect(passLogs(dir)).toEqual(["pass_1.log"]);
+    }, 60_000);
+
+    it("checks the checkout again before every pass", async () => {
+      const dir = logDir();
+      let calls = 0;
+      const result = await run([...argv(), ...applying(dir)], {
+        inspectCheckout: () => { calls += 1; if (calls === 3) throw new Error("changed"); },
+      });
+      expect(result.code, result.text).toBe(1);
+      expect(report(dir).reasons.join()).toContain("before pass 2:");
+      expect(passLogs(dir)).toEqual(["pass_1.log"]);
+    }, 60_000);
+
+    it("stops when the worker prints no summary, or is ended for taking too long", async () => {
+      for (const [options, message] of [
+        [{ workerPreloads: [preload(`process.exit(3);`)] }, "printed no summary (exit 3)"],
+        [{ workerPreloads: [preload(`setInterval(() => {}, 1000); await new Promise(() => {});`)], passTimeoutMs: 4000 }, "it was ended"],
+      ] as const) {
+        const dir = logDir();
+        const result = await run([...argv(), ...applying(dir)], options);
+        expect(result.code, result.text).toBe(1);
+        expect(report(dir).reasons.join()).toContain(message);
+      }
+    }, 90_000);
+
+    it("stops when counts stay unchanged while tasks are claimed, and at the pass limit", async () => {
+      const dir = logDir();
+      const busy = await run([...argv(), ...applying(dir)], { workerPreloads: [idleWorker(5)] });
+      expect(busy.code, busy.text).toBe(1);
+      expect(report(dir)).toMatchObject({ outcome: "STOPPED", passes_this_invocation: 4, reasons: ["counts unchanged for 3 passes while claiming 5"] });
+      const limited = logDir();
+      const result = await run([...argv(), ...applying(limited, ["--max-passes=2"])]);
+      expect(result.code, result.text).toBe(1);
+      expect(report(limited)).toMatchObject({ outcome: "MAX_PASSES", passes_this_invocation: 2 });
+    }, 120_000);
+
+    it("reports a job that passes the gate with no match or decision and no open task", async () => {
+      const set = (state: string) => sql(`UPDATE canonical_jobs SET processing_state = $2, processing_status = $2 WHERE id = $1`, [plain.canonicalJobId, state]);
+      await set("PREQUALIFIED");
+      await gate(plain, "PASS");
+      try {
+        let result = await run(argv());
+        expect(result.text).toContain("no match or decision and no open task=1");
+        // A blocked AI step does not carry a job on; an open match task does.
+        await sql(`INSERT INTO pipeline_tasks (workspace_id, task_type, task_key, payload, status) VALUES ($1, 'ENQUEUE_EXPLANATION', 'synthetic-ai', $2::jsonb, 'BLOCKED_DEPENDENCY')`,
+          [s().ctx.workspaceId, JSON.stringify({ job_version_id: plain.jobVersionId })]);
+        result = await run(argv());
+        expect(result.text).toContain("no open task=1");
+        await sql(`INSERT INTO pipeline_tasks (workspace_id, task_type, task_key, payload, status) VALUES ($1, 'MATCH_PROFILE_EVIDENCE', 'synthetic-match', $2::jsonb, 'PENDING')`,
+          [s().ctx.workspaceId, JSON.stringify({ job_version_id: plain.jobVersionId })]);
+        result = await run(argv());
+        expect(result.text).toContain("no open task=0");
+      } finally {
+        await removeTasks();
+        await removeGates();
+        await set("MANUALLY_REMOVED");
+      }
+    }, 90_000);
+  });
+
+  describe("with the real worker", () => {
+    it("stops when another worker holds the lock", async () => {
+      await sql(`SELECT pg_advisory_lock(1001)`);
+      try {
+        const dir = logDir();
+        const result = await run([...argv(), ...applying(dir)], { workerPreloads: [provider(false)] });
+        expect(result.code, result.text).toBe(1);
+        expect(report(dir).reasons.join()).toContain("another pipeline worker holds the lock");
+      } finally {
+        await sql(`SELECT pg_advisory_unlock(1001)`);
+      }
+    }, 90_000);
+
+    it("re-scores the database to the end: embedding requests only, AI held, counts and ids only", async () => {
+      fs.rmSync(callsFile, { force: true });
+      // An older gate version, so that the run gates each job again: a real re-score.
+      for (const job of jobs) {
+        await sql(`INSERT INTO gate_decisions (canonical_job_id, job_version_id, gate_version, decision, workspace_id)
+                   VALUES ($1, $2, 'gate-2020-01.1', 'PASS', $3)`, [job.canonicalJobId, job.jobVersionId, s().ctx.workspaceId]);
+      }
+      const dir = logDir();
+      const result = await run([...argv(), ...applying(dir)], { workerPreloads: [provider(false)] });
+      expect(result.code, `${result.text}\n${passLogs(dir).map((name) => fs.readFileSync(path.join(dir, name), "utf8").slice(-3000)).join("\n")}`).toBe(0);
+      const done = report(dir);
+      expect(done).toMatchObject({ outcome: "DRAINED", reasons: [], new_dead_letter_ids: [], left_behind: { count: 0, ids: [] } });
+      expect(done.stale_by_stage).toEqual({ extractor: 0, matcher: 0, lane_router: 0, decider: 0, gate: 0 });
+      for (const job of jobs) {
+        expect(await sql(`SELECT 1 FROM match_runs WHERE canonical_job_id = $1 AND status = 'COMPLETED'`, [job.canonicalJobId])).not.toHaveLength(0);
+        expect(await sql(`SELECT 1 FROM deterministic_decisions WHERE canonical_job_id = $1`, [job.canonicalJobId])).not.toHaveLength(0);
+      }
+      const calls = fs.readFileSync(callsFile, "utf8").trim().split("\n");
+      expect(calls.length).toBeGreaterThan(0);
+      for (const call of calls) expect(call).toMatch(/^generativelanguage\.googleapis\.com\/v1(beta)?\/models\/gemini-embedding-001:(batchE|e)mbedContents?$/);
+      expect(await sql(`SELECT 1 FROM evaluation_queue`)).toEqual([]);
+      expect(await sql(`SELECT 1 FROM ai_evaluations`)).toEqual([]);
+      expect(await sql(`SELECT 1 FROM pipeline_tasks t JOIN pipeline_task_attempts a ON a.task_id = t.id WHERE t.task_type IN ('ENQUEUE_EXPLANATION', 'EXTRACT_QUOTED_REQUIREMENTS', 'RECHECK_AVAILABILITY', 'FETCH_JOB_CONTENT', 'NORMALIZE_OBSERVATION')`)).toEqual([]);
+      const everything = `${result.text}\n${files(dir).map((name) => fs.readFileSync(path.join(dir, name), "utf8")).join("\n")}`;
+      expect(everything).not.toContain("dummy-not-a-key");
+      expect(everything).not.toContain("postgres://");
+      // The console and the report hold counts and ids: no title or employer.
+      expect(`${result.text}\n${JSON.stringify(done)}`).not.toMatch(/Zebra|Synthetic/);
+    }, 300_000);
+
+    it("stops on provider failures reported by the real worker", async () => {
+      const job = await s().seedRoutableJob("failing");
+      const dir = logDir();
+      const result = await run([...argv(), ...applying(dir, ["--max-passes=4"])], { workerPreloads: [provider(true)] });
+      expect(result.code, result.text).toBe(1);
+      expect(report(dir).reasons.join()).toContain("provider-backed task failures");
+      await sql(`UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED' WHERE id = $1`, [job.canonicalJobId]);
+      await sql(`UPDATE pipeline_tasks SET status = 'COMPLETED', repair_action = 'RECONCILED_SYNTHETIC' WHERE payload->>'job_version_id' = $1`, [job.jobVersionId]);
+    }, 300_000);
+
+    it("stops before a posting page is requested by the gate's work-mode read, and the plan had named the job", async () => {
+      const job = await s().seedRoutableJob("unknown-mode", { workplaceType: "", location: "London" });
+      // Not gated yet, work mode unknown, a public job page: the gate would read it.
+      await sql(`UPDATE canonical_jobs SET workplace_type = NULL, canonical_url = 'https://jobs.example.test/synthetic-posting',
+          processing_state = 'RAW_STAGED', processing_status = 'RAW_STAGED', gate_decision = NULL WHERE id = $1`, [job.canonicalJobId]);
+      const plan = await run(argv());
+      expect(plan.text).toContain("jobs whose gate run would ask for a posting page=1, of them due to be gated=1");
+      expect(plan.text).toContain(job.canonicalJobId);
+      fs.rmSync(callsFile, { force: true });
+      const dir = logDir();
+      const result = await run([...argv(), ...applying(dir)], { workerPreloads: [provider(false)] });
+      expect(result.code, fs.readFileSync(path.join(dir, "pass_1.log"), "utf8")).toBe(1);
+      expect(report(dir).reasons.join()).toContain("a request other than the embedding request was blocked");
+      expect(fs.readFileSync(path.join(dir, "pass_1.log"), "utf8")).toContain("NETWORK BLOCKED host=jobs.example.test");
+      expect(fs.existsSync(callsFile) ? fs.readFileSync(callsFile, "utf8") : "").not.toContain("jobs.example.test");
+      expect(result.text).not.toContain("jobs.example.test");
+    }, 300_000);
+  });
+});
