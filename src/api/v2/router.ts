@@ -1,4 +1,5 @@
 import { isLeadJobVersion, JOB_IS_LEAD_MESSAGE, JOB_IS_LEAD_REASON, listClosingDatePassedJobIds } from "../../modules/catalog/index.js";
+import { markAwaitingRematch } from "../../modules/decision/index.js";
 import crypto from "crypto";
 import express from "express";
 import pg from "pg";
@@ -553,7 +554,7 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
         `,
         [ctx.workspaceId, limit]
       );
-      const validatedRows = (await markClosingDatePassed(pool, ctx.workspaceId, rows))
+      const validatedRows = (await markClosingDatePassed(pool, ctx.workspaceId, await markAwaitingRematch(pool, ctx.workspaceId, rows)))
         .map((row) => RejectedJobRowSchema.parse(row));
 
       res.json({ ok: true, jobs: validatedRows });
@@ -926,7 +927,7 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
         [ctx.workspaceId, ctx.userId, status, limit]
       );
 
-      res.json({ ok: true, applications: await markClosingDatePassed(pool, ctx.workspaceId, rows) });
+      res.json({ ok: true, applications: await markClosingDatePassed(pool, ctx.workspaceId, await markAwaitingRematch(pool, ctx.workspaceId, rows)) });
     })
   );
 
@@ -1231,7 +1232,7 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
         return;
       }
 
-      res.status(201).json({ ok: true, application: record });
+      res.status(201).json({ ok: true, application: (await markClosingDatePassed(pool, ctx.workspaceId, await markAwaitingRematch(pool, ctx.workspaceId, [record as { canonical_job_id: string }])))[0] });
     })
   );
 
@@ -1366,7 +1367,7 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
         return;
       }
 
-      res.json({ ok: true, application: updated });
+      res.json({ ok: true, application: (await markClosingDatePassed(pool, ctx.workspaceId, await markAwaitingRematch(pool, ctx.workspaceId, [updated])))[0] });
     })
   );
 

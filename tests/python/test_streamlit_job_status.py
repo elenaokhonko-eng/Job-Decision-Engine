@@ -37,6 +37,15 @@ def _run_app(**state):
     return app.run()
 
 
+def test_a_waiting_job_with_a_technical_error_is_marked():
+    mark = "Awaiting re-match (stored score and outcome)"
+    app = _run_app(waiting_mark=mark)
+    assert not app.exception
+    shown = [warning.value for warning in app.warning]
+    assert shown
+    assert set(shown) == {mark}
+
+
 def test_sidebar_buckets_cover_every_bucket_count_except_the_headline_ones():
     shown = {field for field, _label in IN_BETWEEN_BUCKETS + CLOSED_OUT_BUCKETS}
     headline = {"apply_now_count", "technical_error_count"}

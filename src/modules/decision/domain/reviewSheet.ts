@@ -48,6 +48,7 @@ export function sheetText(value: string | null | undefined): string {
   return /^[=+-]/.test(cell) ? `'${cell}` : cell;
 }
 
+const AWAITING_REMATCH_LINE = "Awaiting re-match: yes";
 const ANSWER_LABEL = "Answer (Y or N):";
 const COMMENT_LABEL = "Comment:";
 /**
@@ -65,6 +66,8 @@ function sheetBlock(job: PoolJob, n: number, boardNames: ReadonlyMap<string, str
     `Work mode: ${sheetWorkMode(job.workMode)}`,
     // The only words on the sheet that come from a decision: the missing facts, and nothing about the list or the job.
     ...(job.unconfirmed.length ? [`Not confirmed: ${job.unconfirmed.join("; ")}`] : []),
+    // A waiting job is marked wherever it is listed. The line says nothing about a result, list or rank.
+    ...(job.awaitingRematch ? [AWAITING_REMATCH_LINE] : []),
     "",
     sheetPosting(job.description, links).text,
   ];
@@ -112,6 +115,7 @@ export interface ReviewDetail {
   readonly title: string;
   readonly company: string;
   readonly link: string;
+  readonly awaitingRematch?: boolean;
 }
 
 export interface ReviewKey {
@@ -150,6 +154,7 @@ export function buildReviewKey(
       title: job.title,
       company: job.company,
       link: job.link,
+      awaitingRematch: job.awaitingRematch === true,
     };
   });
   return {
@@ -291,7 +296,7 @@ export function renderReveal(
   const rows = [...details]
     .sort((a, b) => a.n - b.n)
     .filter((item) => answers[String(item.n)] !== undefined)
-    .map((item) => `| ${item.n} | ${sheetText(item.title)} | ${sheetText(item.company)} | ${answers[String(item.n)] === "YES" ? "Y" : "N"} | ${safePostingLink(item.link) ?? ""} | ${item.saved ? "yes" : "no"} | ${notes.get(item.n) ?? ""} |`);
+    .map((item) => `| ${item.n} | ${sheetText(item.title)}${item.awaitingRematch ? " - awaiting re-match" : ""} | ${sheetText(item.company)} | ${answers[String(item.n)] === "YES" ? "Y" : "N"} | ${safePostingLink(item.link) ?? ""} | ${item.saved ? "yes" : "no"} | ${notes.get(item.n) ?? ""} |`);
   return {
     shown: rows.length,
     answers,

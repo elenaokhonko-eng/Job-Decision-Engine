@@ -558,6 +558,8 @@ export const ApplicationRecordSchema = z.object({
   recommendation_outcome: z.enum(["PRIORITY", "REVIEW", "TRACK", "SKIP"]).nullable().default(null),
   primary_lane: LaneKeySchema.nullable().default(null),
   secondary_lanes: z.array(LaneKeySchema).nullable().default(null),
+  awaiting_rematch: z.boolean().default(false),
+  awaiting_rematch_since: z.string().datetime().nullable().default(null),
   closing_date_passed: z.boolean().default(false),
   application_status: ApplicationStatusSchema,
   submission_url: z.string().nullable().default(null),

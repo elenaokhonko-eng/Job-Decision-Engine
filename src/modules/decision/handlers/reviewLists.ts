@@ -84,6 +84,8 @@ export interface ReviewListResult {
   readonly closedIds: readonly string[];
   readonly lists: ReviewLists;
   readonly eligible: number;
+  /** How many of those eligible postings wait for a re-match. */
+  readonly eligibleAwaitingRematch: number;
   readonly excluded: Record<ReviewExclusion, number>;
   readonly dropped: { rated: number; dismissed: number; duplicate: number; neverRole: number; neverSector: number };
   /** Rated ids this database does not hold, so their other records cannot be recognised. */
@@ -251,6 +253,7 @@ export async function buildReviewListsFromStore(db: DecisionQueryable, input: Re
         sourceLinks: urls,
         unconfirmed: job.gate_decision === "NEEDS_VERIFICATION" ? unconfirmedLabels(job.gate_codes) : [],
         workMode: knownWorkMode(job.workplace_type),
+        awaitingRematch: job.awaiting_rematch === true,
         classification: classifyJob(design, input.companyTags, {
           title,
           company: job.company_name,
@@ -287,6 +290,7 @@ export async function buildReviewListsFromStore(db: DecisionQueryable, input: Re
     checkByHandIds: jobs.filter((job) => job.closed_by_page_wording_only).map((job) => job.id),
     lists: buildReviewLists(design, pool.eligible),
     eligible: pool.eligible.length,
+    eligibleAwaitingRematch: pool.eligible.filter((job) => job.awaitingRematch).length,
     excluded,
     dropped: pool.dropped,
     ratedNotFound: [...rated].filter((id) => !found.has(id)).length,

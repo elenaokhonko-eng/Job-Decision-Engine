@@ -89,6 +89,7 @@ One shared resolver, `resolveEffectiveWorkabilityPolicy` (`src/pipeline/effectiv
 - A restore from the archive never clears or replaces a result (only the pointer to the earlier decision). It queues a forced re-gate and the job's decision, and until a match completes after the restore the job keeps its old result, is marked as waiting and is not queued for AI. A restored job's old result may still be lowered by the career-track cap and by failed readiness checks (accepted by the owner).
 - A real hard reject by the gate clears the stored recommendation, score and coverage included. Pay below the floor ends at Skip.
 - `v_job_awaiting_rematch` marks waiting jobs. `job_rematch_waits` holds when each began to wait, never when it was last matched. The zero check `awaiting_rematch_over_limit` flags a job waiting from that start more than `AWAITING_REMATCH_LIMIT_DAYS` (7 days, `src/modules/decision/domain/keptOutcome.ts`).
+- Since migration 128 the view also lists jobs archived for other reasons (`archived = true`, outside the 7-day check) and names jobs nothing can re-match (`no_rematch_reason`), which the check reports apart.
 
 ## Task seeds and stale-stage zero checks
 

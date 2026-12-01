@@ -5,7 +5,7 @@ import path from "node:path";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { loadLeadDefinitionSql, REVIEW_LIST_RULES, runReviewListsCommand, uncheckedJobCount } from "../../../app/reviewLists.js";
+import { formatReviewSummary, loadLeadDefinitionSql, REVIEW_LIST_RULES, runReviewListsCommand, uncheckedJobCount } from "../../../app/reviewLists.js";
 import { runMigrations } from "../../../db/migrate.js";
 import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../../db/pgSsl.js";
 import { buildReviewListsFromStore, parseRankingDesign, type ReviewListResult } from "../../../modules/decision/index.js";
@@ -472,6 +472,32 @@ describe.skipIf(skipReal)("review lists on the read models", () => {
     expect(worked).toBe(false);
     const { rows } = await admin!.query<{ name: string }>("SELECT current_database() AS name");
     expect(seenIdentities).toEqual([{ databaseName: rows[0]!.name, branchId: null }]);
+  });
+
+  it("marks a record that waits for a re-match, and no other", async () => {
+    const waiting = await seed("waiting-mark", { company: "Synthetic Zebra Works", title: "zebra buoy keeper" });
+    await pool.query(
+      `UPDATE canonical_jobs SET recommendation_requirement_score = 0.5, recommendation_outcome = 'REVIEW',
+              recommendation_eligibility = 'ELIGIBLE', latest_match_run_id = NULL WHERE id = $1`,
+      [waiting],
+    );
+    const records = await selectReviewJobs(pool, workspace.workspaceId, []);
+    expect(records.filter((record) => record.awaiting_rematch).map((record) => record.id)).toEqual([waiting]);
+
+    // A waiting posting of a never role is a posting but not an eligible one, so the printed count leaves it out.
+    const marked = async (name: string) => pool.query(
+      `UPDATE canonical_jobs SET recommendation_requirement_score = 0.5, recommendation_outcome = 'REVIEW',
+              recommendation_eligibility = 'ELIGIBLE', latest_match_run_id = NULL WHERE id = $1`,
+      [ids[name]],
+    );
+    await marked("never");
+    const result = await run([ids.rated!]);
+    const waitingPostings = result.postings.filter((job) => job.awaitingRematch).map((job) => job.id).sort();
+    expect(waitingPostings).toEqual([waiting, ids.never!].sort());
+    expect(result.eligibleAwaitingRematch).toBe(1);
+    expect(formatReviewSummary(result)).toContain("awaiting re-match: of eligible postings=1 ");
+    await pool.query("UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED' WHERE id = $1", [ids.never]);
+    await pool.query("UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED' WHERE id = $1", [waiting]);
   });
 
   it("reads archived records without their description and does not count them as excluded", async () => {

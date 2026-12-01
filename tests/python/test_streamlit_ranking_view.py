@@ -232,10 +232,29 @@ def test_the_app_marks_a_waiting_job_wherever_its_outcome_is_shown():
         "awaiting_mark(job)",
         "awaiting_mark(record)",
         "awaiting_mark(selected_job)",
+        # Rejected list, review selector and panel, processing list, support issues and archive.
+        "awaiting_mark(job_to_show)",
+        "awaiting_mark(review_options[key])",
+        '"Re-match": awaiting_mark(job)',
+        "awaiting_mark(j)",
+        "waiting_mark=awaiting_mark",
     ):
         assert shown in source, shown
     # The "still processing" placeholder must not replace the stored result of a waiting job.
     assert 'in awaiting_rematch and job.get("recommendation_outcome")' in source
+
+
+# Which rows each count's mark comes from is checked on the running dashboard in test_streamlit_waiting_counts.py.
+def test_the_app_marks_waiting_jobs_in_the_captions_and_the_listing():
+    source = APP_PATH.read_text(encoding="utf-8")
+    for counted in (
+        'st.subheader(f"{workspace_category} ({category_label})")',
+        "count_with_waiting(awaiting_recheck, hidden_waiting)",
+        "count_with_waiting(closing_date_hidden, closing_date_waiting)",
+        "count_with_waiting(track_awaiting_recheck, track_hidden_waiting)",
+        "count_with_waiting(len(active_jobs), waiting_among(active_jobs))",
+    ):
+        assert counted in source.replace("\r\n", "\n"), counted
 
 
 def test_the_app_marks_a_passed_closing_date_wherever_a_job_or_a_count_is_shown():

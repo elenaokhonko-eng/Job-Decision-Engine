@@ -24,6 +24,8 @@ export interface ReviewJobRow {
   availability_state: string | null;
   /** The closed state rests only on a manual check that read it from page wording and asked for it to be checked by hand. */
   closed_by_page_wording_only: boolean;
+  /** The job keeps a stored result until a re-match (v_job_awaiting_rematch). */
+  awaiting_rematch: boolean;
   /** A passed closing date that no re-check has superseded: hidden from the lists, not a closure. */
   closing_date_passed: boolean;
   description: string | null;
@@ -56,6 +58,8 @@ export async function selectReviewJobs(
             (availability.availability_state = 'CLOSED' AND NOT availability.availability_confirmed_closed) IS TRUE
               AS closed_by_page_wording_only,
             availability.availability_closing_date_passed IS TRUE AS closing_date_passed,
+            EXISTS (SELECT 1 FROM v_job_awaiting_rematch waiting
+                     WHERE waiting.workspace_id = job.workspace_id AND waiting.canonical_job_id = job.id) AS awaiting_rematch,
             CASE WHEN job.archived_at IS NULL THEN version.description_text END AS description,
             (SELECT ARRAY_AGG(any_version.source_posting_identity_hash) FROM job_versions any_version
               WHERE any_version.workspace_id = job.workspace_id AND any_version.canonical_job_id = job.id) AS identity_hashes
@@ -244,4 +248,19 @@ export async function deleteEndedRematchWaits(
            WHERE waiting.workspace_id = recorded.workspace_id AND waiting.canonical_job_id = recorded.canonical_job_id)`,
     [workspaceId, canonicalJobIds],
   );
+}
+
+/** Which of these jobs wait for a re-match now, and since when. */
+export async function selectAwaitingRematch(
+  db: DecisionQueryable,
+  workspaceId: string,
+  canonicalJobIds: readonly string[],
+): Promise<Array<{ canonical_job_id: string; waiting_since: Date | string | null }>> {
+  const { rows } = await db.query(
+    `SELECT canonical_job_id::text AS canonical_job_id, waiting_since
+       FROM v_job_awaiting_rematch
+      WHERE workspace_id = $1::uuid AND canonical_job_id = ANY($2::uuid[])`,
+    [workspaceId, canonicalJobIds],
+  );
+  return rows as Array<{ canonical_job_id: string; waiting_since: Date | string | null }>;
 }

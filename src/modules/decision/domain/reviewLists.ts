@@ -24,6 +24,8 @@ export interface Candidate {
   /** What the gates could not confirm, as the sheet words it; empty for a job that passed them. */
   readonly unconfirmed: readonly string[];
   readonly workMode: "REMOTE" | "HYBRID" | "ONSITE" | null;
+  /** The job waits for a re-match; it is marked wherever it is listed. Absent means it does not. */
+  readonly awaitingRematch?: boolean;
 }
 
 /** One stored record of a posting, as far as the lists need it. */

@@ -220,6 +220,36 @@ def awaiting_rematch_label(waiting: bool, waiting_since: object = None) -> str:
     return f"Awaiting re-match since {day} (stored score and outcome)"
 
 
+def count_with_waiting(count: object, waiting: int) -> object:
+    """A count that says how many of the counted jobs wait for a re-match.
+
+    Args:
+        count: The count to show, or a placeholder such as "Unavailable".
+        waiting: How many of the counted jobs are in ``v_job_awaiting_rematch``.
+
+    Returns:
+        The count unchanged when none waits or the count itself is unavailable,
+        else the count with that number.
+
+    Example:
+        >>> count_with_waiting(4, 1)
+        '4 (1 awaiting re-match)'
+    """
+    if not waiting or str(count).lower() == "unavailable":
+        return count
+    return f"{count} ({waiting} awaiting re-match)"
+
+
+def with_waiting_mark(label: str, mark: str) -> str:
+    """A one-line label followed by the waiting mark, when there is one.
+
+    Example:
+        >>> with_waiting_mark("Synthetic role", "")
+        'Synthetic role'
+    """
+    return f"{label} - {mark}" if mark else label
+
+
 CLOSING_DATE_MARK = "Closing date passed"
 
 

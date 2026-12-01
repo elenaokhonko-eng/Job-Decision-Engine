@@ -11,12 +11,30 @@ export interface DesktopCounts {
   submittedApplications: number;
   runningTasks: number;
   failingSources: number;
-  /** How many of the jobs behind each count have a passed closing date. */
-  pastClosingDate: Readonly<Record<
+  /** How many of the jobs a count counts wait for a re-match: the same rows as the count. */
+  waiting: Readonly<Record<
     "totalJobs" | "priorityJobs" | "manualActionJobs" | "processingAutomaticallyJobs" | "technicalErrorJobs"
-    | "applications",
+    | "applications" | "submittedApplications",
     number
   >>;
+  /** How many of the jobs a count counts have a passed closing date: the same rows as the count. */
+  pastClosingDate: Readonly<Record<
+    "totalJobs" | "priorityJobs" | "manualActionJobs" | "processingAutomaticallyJobs" | "technicalErrorJobs"
+    | "applications" | "submittedApplications",
+    number
+  >>;
+}
+
+/** The detail line of a count, saying how many of the counted jobs wait for a re-match. */
+export function waitingDetail(detail: string, waiting: number): string {
+  return waiting > 0 ? `${detail}; ${waiting} awaiting re-match` : detail;
+}
+
+/** The submitted count of the Applications card, with its own marks: its rows are not in the card's value. */
+export function submittedDetail(submitted: number, waiting: number, passed: number): string {
+  const waitingMark = waiting > 0 ? ` (${waiting} awaiting re-match)` : "";
+  const passedMark = passed > 0 ? ` (${passed} past closing date)` : "";
+  return `${submitted} submitted${waitingMark}${passedMark}`;
 }
 
 export const CLOSING_DATE_MARK = "CLOSING DATE PASSED";
@@ -68,9 +86,22 @@ export function summarizeDesktopCounts(
   sources: SourceHealthRow[]
 ): DesktopCounts {
   const activeApplicationStatuses = new Set(["INTENT", "READY_TO_APPLY", "FOLLOW_UP", "INTERVIEW", "OFFER"]);
+  const waits = (rows: ReadonlyArray<{ awaiting_rematch?: boolean }>) =>
+    rows.filter((row) => row.awaiting_rematch).length;
   const passed = (rows: ReadonlyArray<{ closing_date_passed?: boolean }>) =>
     rows.filter((row) => row.closing_date_passed).length;
   return {
+    waiting: {
+      totalJobs: waits(jobs),
+      priorityJobs: waits(jobs.filter((job) =>
+        job.pipeline_display_category === "COMPLETED" && job.recommendation_outcome === "PRIORITY")),
+      manualActionJobs: waits(jobs.filter((job) => job.requires_user_action)),
+      processingAutomaticallyJobs: waits(jobs.filter((job) => job.pipeline_display_category === "PROCESSING_AUTOMATICALLY")),
+      technicalErrorJobs: waits(jobs.filter((job) => job.pipeline_display_category === "TECHNICAL_ERROR")),
+      applications: waits(applications.filter((application) =>
+        activeApplicationStatuses.has(application.application_status))),
+      submittedApplications: waits(applications.filter((application) => application.application_status === "SUBMITTED")),
+    },
     pastClosingDate: {
       totalJobs: passed(jobs),
       priorityJobs: passed(jobs.filter((job) =>
@@ -79,7 +110,8 @@ export function summarizeDesktopCounts(
       processingAutomaticallyJobs: passed(jobs.filter((job) => job.pipeline_display_category === "PROCESSING_AUTOMATICALLY")),
       technicalErrorJobs: passed(jobs.filter((job) => job.pipeline_display_category === "TECHNICAL_ERROR")),
       applications: passed(applications.filter((application) =>
-        activeApplicationStatuses.has(application.application_status) || application.application_status === "SUBMITTED")),
+        activeApplicationStatuses.has(application.application_status))),
+      submittedApplications: passed(applications.filter((application) => application.application_status === "SUBMITTED")),
     },
     totalJobs: jobs.length,
     priorityJobs: jobs.filter((job) =>

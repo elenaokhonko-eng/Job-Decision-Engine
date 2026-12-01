@@ -208,6 +208,7 @@ def _render_issue(
     index: int,
     api_request: ApiRequest,
     api_configured: bool,
+    mark: str = "",
 ) -> None:
     key = f"support_{issue.get('canonical_job_id')}_{issue.get('issue_class')}_{index}"
     with st.container(border=True):
@@ -222,6 +223,8 @@ def _render_issue(
             f"{ISSUE_CLASS_LABELS.get(issue_class, issue_class)} · "
             f"state {issue.get('processing_state')}"
         )
+        if mark:
+            st.warning(mark)
         detail = issue.get("issue_detail")
         if detail:
             st.text(str(detail)[:500])
@@ -266,6 +269,7 @@ def render_support_issues(
     issues: Sequence[Mapping[str, object]],
     api_request: ApiRequest,
     api_configured: bool,
+    waiting_mark: Callable[[Mapping[str, object]], str] | None = None,
 ) -> None:
     """List technical-error issues with the actions their class offers."""
     feedback = st.session_state.pop(FEEDBACK_KEY, None)
@@ -286,4 +290,5 @@ def render_support_issues(
     ):
         _run_retry_all(api_request)
     for index, issue in enumerate(issues[:100]):
-        _render_issue(issue, index, api_request, api_configured)
+        mark = waiting_mark(issue) if waiting_mark else ""
+        _render_issue(issue, index, api_request, api_configured, mark)

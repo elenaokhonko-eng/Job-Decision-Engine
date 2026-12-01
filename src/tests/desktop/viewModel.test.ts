@@ -4,6 +4,8 @@ import {
   pastClosingDateDetail,
   safeExternalHref,
   summarizeDesktopCounts,
+  submittedDetail,
+  waitingDetail,
 } from "../../desktop/viewModel.js";
 import type { ApplicationRecord, ShortlistRow } from "../../contracts/index.js";
 import type { PipelineTaskRow, SourceHealthRow } from "../../sdk/index.js";
@@ -82,6 +84,8 @@ const baseApplication: ApplicationRecord = {
   recommendation_outcome: "PRIORITY",
   primary_lane: "CORE_AI_DATA",
   secondary_lanes: [],
+  awaiting_rematch: false,
+  awaiting_rematch_since: null,
   closing_date_passed: false,
   application_status: "READY_TO_APPLY",
   submission_url: baseJob.canonical_url,
@@ -153,13 +157,17 @@ describe("desktop view model", () => {
     ];
     const applications = (["SUBMITTED", "INTERVIEW", "CLOSED"] as const).map((application_status) =>
       ({ ...baseApplication, application_status, closing_date_passed: true }));
-    expect(summarizeDesktopCounts(jobs, applications, [], []).pastClosingDate).toEqual({
+    const counts = summarizeDesktopCounts(jobs, applications, [], []);
+    expect(counts).toMatchObject({ activeApplications: 1, submittedApplications: 1 });
+    expect(counts.pastClosingDate).toEqual({
       totalJobs: 6,
       priorityJobs: 0,
       manualActionJobs: 1,
       processingAutomaticallyJobs: 2,
       technicalErrorJobs: 3,
-      applications: 2,
+      // The card's value counts the active application only; the submitted one is marked beside its own number.
+      applications: 1,
+      submittedApplications: 1,
     });
   });
 
@@ -224,5 +232,39 @@ describe("desktop view model", () => {
       runningTasks: 1,
       failingSources: 1,
     });
+  });
+});
+
+describe("desktop counts of waiting jobs", () => {
+  it("says how many of the jobs behind each count wait for a re-match", () => {
+    const counts = summarizeDesktopCounts(
+      [baseJob, { ...baseJob, canonical_job_id: "55555555-5555-4555-8555-555555555555", awaiting_rematch: true }],
+      [{ ...baseApplication, awaiting_rematch: true }],
+      [],
+      [],
+    );
+    expect(counts.waiting).toMatchObject({ totalJobs: 1, priorityJobs: 1, applications: 1, technicalErrorJobs: 0 });
+    expect(waitingDetail("priority opportunities", counts.waiting.priorityJobs)).toBe("priority opportunities; 1 awaiting re-match");
+    expect(waitingDetail("support follow-up", 0)).toBe("support follow-up");
+  });
+
+  it("marks the applications value and the submitted count each from its own rows", () => {
+    const counts = summarizeDesktopCounts(
+      [],
+      [
+        baseApplication,
+        { ...baseApplication, application_status: "SUBMITTED", awaiting_rematch: true },
+        { ...baseApplication, application_status: "SUBMITTED" },
+      ],
+      [],
+      [],
+    );
+    // The one waiting application is submitted, so it is not among the active applications the card's value counts.
+    expect(counts).toMatchObject({ activeApplications: 1, submittedApplications: 2 });
+    expect(counts.waiting).toMatchObject({ applications: 0, submittedApplications: 1 });
+    expect(submittedDetail(counts.submittedApplications, counts.waiting.submittedApplications, 0))
+      .toBe("2 submitted (1 awaiting re-match)");
+    expect(submittedDetail(2, 1, 2)).toBe("2 submitted (1 awaiting re-match) (2 past closing date)");
+    expect(submittedDetail(2, 0, 0)).toBe("2 submitted");
   });
 });

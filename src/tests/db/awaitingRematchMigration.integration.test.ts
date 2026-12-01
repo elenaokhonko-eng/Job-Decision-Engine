@@ -82,6 +82,25 @@ describe.skipIf(skipReal)("migration 124: waits for a re-match (PostgreSQL)", { 
     expect(inserted.rows.map((row) => row.canonical_job_id)).toEqual([...ids].sort());
   });
 
+  it("migration 128 is undone as its header says, and the runner applies it again", async () => {
+    const file = "128_awaiting_rematch_clearing_rule.sql";
+    const columns = async () => (await client.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'v_job_awaiting_rematch'
+        ORDER BY ordinal_position`, [schema])).rows.map((row) => row.column_name);
+    const first = ["workspace_id", "canonical_job_id", "job_version_id", "waiting_since"];
+    expect(await columns()).toEqual([...first, "archived", "no_rematch_reason"]);
+
+    const previous = fs.readFileSync(path.join(process.cwd(), "migrations", FILE), "utf8").replaceAll("\r\n", "\n");
+    const viewOf124 = /^CREATE OR REPLACE VIEW v_job_awaiting_rematch AS\n[\s\S]*?;$/m.exec(previous)![0];
+    await client.query("DROP VIEW v_job_awaiting_rematch");
+    await client.query(viewOf124);
+    await client.query("DELETE FROM schema_migrations WHERE version = $1", [file]);
+    expect(await columns()).toEqual(first);
+
+    await runMigrations(client);
+    expect(await columns()).toEqual([...first, "archived", "no_rematch_reason"]);
+  });
+
   it("is undone by the documented statements, after which the runner applies it again", async () => {
     const statements = documentedReversal();
     expect(statements).toHaveLength(3);

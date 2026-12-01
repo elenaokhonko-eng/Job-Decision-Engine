@@ -424,20 +424,30 @@ export async function returnedLeadsNotQueued(db: Queryable, workspaceId: string)
  * right after a rule-version change until the reopen seeds have drained. The default, "post", is strict
  * and runs every check.
  */
-/** A job that has waited for a re-match longer than the limit, counted from when it began to wait. */
+/**
+ * A job that has waited for a re-match longer than the limit, counted from when it began to wait. Archived jobs are
+ * outside the count. A job nothing can re-match is reported by its named reason and does not fail the run; one without
+ * a named reason does.
+ */
 export async function jobsAwaitingRematchOverLimit(
   db: Queryable,
   workspaceId: string,
   limitDays: number = AWAITING_REMATCH_LIMIT_DAYS,
 ): Promise<ZeroCheckResult> {
-  const { rows } = await db.query<{ id: string }>(
-    `SELECT canonical_job_id::text AS id
+  const { rows } = await db.query<{ id: string; reason: string | null }>(
+    `SELECT canonical_job_id::text AS id, no_rematch_reason AS reason
        FROM v_job_awaiting_rematch
-      WHERE workspace_id = $1::uuid AND waiting_since < NOW() - make_interval(days => $2::int)
+      WHERE workspace_id = $1::uuid AND NOT archived
+        AND (no_rematch_reason IS NOT NULL OR waiting_since < NOW() - make_interval(days => $2::int))
       ORDER BY canonical_job_id`,
     [workspaceId, limitDays],
   );
-  return result("awaiting_rematch_over_limit", rows.map((row) => row.id));
+  const named: Record<string, number> = {};
+  for (const row of rows) if (row.reason) named[row.reason] = (named[row.reason] ?? 0) + 1;
+  return {
+    ...result("awaiting_rematch_over_limit", rows.filter((row) => !row.reason).map((row) => row.id)),
+    reportedNotCounted: named,
+  };
 }
 
 /** The one deliberate wait on a decided job: an AI enqueue holds for the owner's score cut-off approval. */
