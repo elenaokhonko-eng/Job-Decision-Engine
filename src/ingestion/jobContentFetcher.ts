@@ -21,6 +21,7 @@ import {
   type LinkedInJobDetail,
   type SearchApiCallResult,
 } from "./searchApi/searchApiClient.js";
+import { isLinkedInUrl } from "../platform/security/index.js";
 
 const MAX_REDIRECTS = 5;
 const MAX_RESPONSE_BYTES = 3 * 1024 * 1024;
@@ -36,6 +37,9 @@ export type ContentBlockReason =
   | "UNSUPPORTED_SOURCE"
   | "MISSING_POSTING_URL"
   | "UNSAFE_REDIRECT"
+  // The link, or a redirect of it, leads to LinkedIn, which is never requested. Nothing was learned about
+  // the posting: it is not a content outcome and never counts towards expiry or archiving.
+  | "LINKEDIN_NOT_REQUESTED"
   // The LinkedIn posting could not be read and the employer's public ATS board lookup did not
   // produce exactly one posting (see employerBoardLookup.ts). The job stays recoverable.
   | "EMPLOYER_BOARD_NOT_FOUND"
@@ -182,6 +186,14 @@ export class UnsafePostingUrlError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "UnsafePostingUrlError";
+  }
+}
+
+/** The read stopped before a LinkedIn request. An UnsafePostingUrlError, so every read stops on it. */
+export class LinkedInPostingUrlError extends UnsafePostingUrlError {
+  constructor() {
+    super("The posting URL or a redirect leads to LinkedIn, which is never requested.");
+    this.name = "LinkedInPostingUrlError";
   }
 }
 
@@ -509,6 +521,8 @@ export async function fetchSafe(
       if (dependencies.refuseRequest?.(current)) {
         throw new UnsafePostingUrlError("Posting URL or redirect is on a site this read must not request.");
       }
+      // Not a dependency: no caller can switch it off.
+      if (isLinkedInUrl(current)) throw new LinkedInPostingUrlError();
       if (dependencies.beforeRequest) {
         clearTimeout(deadlineTimer);
         const pausedAt = Date.now();
@@ -1633,6 +1647,7 @@ async function fetchJobContentDirect(
       fetched = await fetchSafe(atsAddress?.apiUrl ?? requestedUrl, dependencies, now);
     }
   } catch (error) {
+    if (error instanceof LinkedInPostingUrlError) return { kind: "BLOCKED", reason: "LINKEDIN_NOT_REQUESTED" };
     if (error instanceof UnsafePostingUrlError) {
       return { kind: "BLOCKED", reason: "UNSAFE_REDIRECT" };
     }
@@ -1671,6 +1686,7 @@ async function fetchJobContentDirect(
     try {
       apiFetched = await fetchSafe(apiUrl.toString(), dependencies, now);
     } catch (error) {
+      if (error instanceof LinkedInPostingUrlError) return { kind: "BLOCKED", reason: "LINKEDIN_NOT_REQUESTED" };
       if (error instanceof UnsafePostingUrlError) return { kind: "BLOCKED", reason: "UNSAFE_REDIRECT" };
       return { kind: "RETRYABLE_FAILURE", reason: error instanceof Error ? error.message : String(error) };
     }

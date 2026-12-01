@@ -3,6 +3,7 @@ import dotenv from "dotenv";
 import { db } from "../src/db/db.ts";
 import { runDeduplication } from "./deduplicate.ts";
 import { pgConnectionConfig } from "../src/db/pgSsl.js";
+import { fetchRefusingLinkedIn } from "../src/platform/security/index.js";
 
 dotenv.config();
 dotenv.config({ path: ".env.local" });
@@ -25,7 +26,7 @@ async function ingest65labs() {
     const url = "https://www.65labs.org/jobs";
     console.log(`Fetching from ${url}...`);
 
-    const res = await fetch(url, {
+    const res = await fetchRefusingLinkedIn(url, {
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
       }
