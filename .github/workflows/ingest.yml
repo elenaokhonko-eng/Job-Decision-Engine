@@ -178,7 +178,8 @@ jobs:
           DOCUMENT_FALLBACK_MODEL: ${{ vars.DOCUMENT_FALLBACK_MODEL || '' }}
           MODEL_REQUEST_MAX_RETRIES: ${{ vars.MODEL_REQUEST_MAX_RETRIES || '3' }}
           MODEL_REQUEST_TIMEOUT_MS: ${{ vars.MODEL_REQUEST_TIMEOUT_MS || '60000' }}
-          REQUIREMENTS_ENABLE_QUOTED: 'true'
+          # Quoted (AI) requirement extraction: off unless the repository variable is "true".
+          REQUIREMENTS_ENABLE_QUOTED: ${{ vars.REQUIREMENTS_ENABLE_QUOTED == 'true' && 'true' || 'false' }}
         run: npx tsx scripts/preflight_models.ts
       - name: Preview one Gmail posting backlog batch
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.repair_gmail_content_backlog == true && vars.GMAIL_CONTENT_BACKLOG_REPAIR_ENABLED == 'true' }}
@@ -240,8 +241,9 @@ jobs:
           MODEL_REQUEST_TIMEOUT_MS: ${{ vars.MODEL_REQUEST_TIMEOUT_MS || '60000' }}
           REQUIREMENTS_PROVIDER_FAILURE_LIMIT: ${{ vars.REQUIREMENTS_PROVIDER_FAILURE_LIMIT || '1' }}
           REQUIREMENTS_DB_STATEMENT_TIMEOUT_MS: ${{ vars.REQUIREMENTS_DB_STATEMENT_TIMEOUT_MS || '60000' }}
-          REQUIREMENTS_ENABLE_QUOTED: 'true'
-          PIPELINE_TASK_WORKER_INCLUDE_QUOTED_REQUIREMENTS: 'true'
+          # Quoted (AI) requirement extraction: off unless the repository variable is "true".
+          REQUIREMENTS_ENABLE_QUOTED: ${{ vars.REQUIREMENTS_ENABLE_QUOTED == 'true' && 'true' || 'false' }}
+          PIPELINE_TASK_WORKER_INCLUDE_QUOTED_REQUIREMENTS: ${{ vars.REQUIREMENTS_ENABLE_QUOTED == 'true' && 'true' || 'false' }}
           PIPELINE_TASK_WORKER_MAX_TASKS: ${{ vars.PIPELINE_TASK_WORKER_MAX_TASKS || '2500' }}
           PIPELINE_TASK_WORKER_STAGE_MAX_TASKS: ${{ vars.PIPELINE_TASK_WORKER_STAGE_MAX_TASKS || 'FETCH_JOB_CONTENT=400,NORMALIZE_OBSERVATION=800,EXTRACT_DETERMINISTIC_REQUIREMENTS=800,APPLY_HARD_GATES=800,PUBLISH_EMBEDDING=400,ROUTE_LANE=400,MATCH_PROFILE_EVIDENCE=400,DECIDE_RECOMMENDATION=800,ENQUEUE_EXPLANATION=400' }}
           PIPELINE_TASK_WORKER_STAGE_QUANTUM: ${{ vars.PIPELINE_TASK_WORKER_STAGE_QUANTUM || '1' }}
