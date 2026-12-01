@@ -249,10 +249,13 @@ def count_past_closing_date(value: object, passed: int) -> object:
         passed: How many of those jobs have a passed closing date.
 
     Returns:
-        ``value`` unchanged when none has, otherwise a text naming both numbers.
+        ``value`` unchanged when none has or the count itself is unavailable,
+        otherwise a text naming both numbers.
 
     Example:
         >>> count_past_closing_date(7, 2)
         '7 (2 past closing date)'
     """
-    return f"{value} ({passed} past closing date)" if passed else value
+    if not passed or str(value).lower() == "unavailable":
+        return value
+    return f"{value} ({passed} past closing date)"
