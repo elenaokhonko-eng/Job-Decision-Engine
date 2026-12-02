@@ -1096,8 +1096,29 @@ async function liftedRepairGeneration(
 }
 
 /**
+ * Open tasks that will themselves move a lifted job on towards its re-match. Any other open task (an AI step, blocked or
+ * not, or an availability read that may not be due for days) does not hold the lift's own step back.
+ */
+const LIFT_MOVING_TASK_TYPES: readonly PipelineStageTaskType[] = [
+  "APPLY_HARD_GATES", "EXTRACT_DETERMINISTIC_REQUIREMENTS", "PUBLISH_EMBEDDING", "ROUTE_LANE", "MATCH_PROFILE_EVIDENCE",
+];
+
+/**
+ * The decision step (an unroutable verification) is also held by an open decision of its own. A blocked decision does not
+ * hold it: it waits for a match this job will not get before the owner answers.
+ */
+function liftStepHeldBySql(step: PipelineStageTaskType, taskAlias: string): string {
+  const moving = `(${taskAlias}.task_type IN (${LIFT_MOVING_TASK_TYPES.map((type) => `'${type}'`).join(", ")})
+                AND ${taskAlias}.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'BLOCKED_DEPENDENCY'))`;
+  if (step !== "DECIDE_RECOMMENDATION") return moving;
+  return `(${moving} OR (${taskAlias}.task_type = 'DECIDE_RECOMMENDATION'
+                AND ${taskAlias}.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT')))`;
+}
+
+/**
  * A job a re-gate lifted out of rejection gets the step the gate task would have queued. The tasks of its earlier run can
- * suppress the ordinary seeds, so the identity is the lift's own. Not while any task of the job version is still open.
+ * suppress the ordinary seeds, so the identity is the lift's own. Not while a task that moves the job on is still open
+ * (LIFT_MOVING_TASK_TYPES), so no second copy of a step is queued.
  */
 async function seedLiftedNextSteps(
   client: QueryClient,
@@ -1131,8 +1152,8 @@ async function seedLiftedNextSteps(
          AND NOT EXISTS (
            SELECT 1 FROM pipeline_tasks open_task
             WHERE open_task.workspace_id = c.workspace_id
-              AND open_task.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'BLOCKED_DEPENDENCY')
-              AND open_task.payload->>'job_version_id' = jv.id::text)
+              AND open_task.payload->>'job_version_id' = jv.id::text
+              AND ${liftStepHeldBySql(taskType, "open_task")})
          AND ${notBlockedOnJobContentSql(taskType)}
        ORDER BY jv.observed_at ASC
        LIMIT $2`,
