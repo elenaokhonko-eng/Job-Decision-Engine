@@ -1,0 +1,294 @@
+/**
+ * Reads of the production run command (src/app/productionRun/). Read only: records of earlier modules, the task queue
+ * and the read-model views. Ids and counts, never a title, employer or posting text.
+ */
+// The same shape as DecisionQueryable of index.ts, declared here so that the two files do not import each other.
+interface Queryable {
+  query(sql: string, params?: unknown[]): Promise<{ rows: any[] }>;
+}
+
+const ids = (rows: Array<{ id: string }>): string[] => rows.map((row) => row.id);
+const countsBy = (rows: Array<{ key: string; n: number }>): Record<string, number> =>
+  Object.fromEntries(rows.map((row) => [row.key, Number(row.n)]));
+
+/** Every applied migration, including one the checkout does not hold. */
+export async function selectAppliedMigrations(db: Queryable): Promise<string[]> {
+  const { rows } = await db.query(`SELECT version FROM schema_migrations ORDER BY version`);
+  return rows.map((row) => row.version);
+}
+
+export async function selectDeadLetterTaskIds(db: Queryable, workspaceId: string): Promise<string[]> {
+  const { rows } = await db.query(
+    `SELECT id::text AS id FROM pipeline_tasks WHERE workspace_id = $1::uuid AND status = 'DEAD_LETTER' ORDER BY 1`,
+    [workspaceId],
+  );
+  return ids(rows);
+}
+
+export async function countProcessingErrorJobs(db: Queryable, workspaceId: string): Promise<number> {
+  const { rows } = await db.query(
+    `SELECT COUNT(*)::int AS n FROM canonical_jobs
+      WHERE workspace_id = $1::uuid AND is_test_fixture IS NOT TRUE
+        AND COALESCE(processing_state, processing_status) = 'PROCESSING_ERROR'`,
+    [workspaceId],
+  );
+  return Number(rows[0].n);
+}
+
+/** Saved or rated-yes jobs whose latest gate decision is a hard reject (decision level, not only the job row). */
+export async function selectProtectedHardRejectedIds(
+  db: Queryable,
+  workspaceId: string,
+  savedSourceNames: readonly string[],
+  ratedYesIds: readonly string[],
+): Promise<string[]> {
+  const { rows } = await db.query(
+    `WITH latest AS (
+       SELECT DISTINCT ON (canonical_job_id) canonical_job_id, decision
+         FROM gate_decisions WHERE workspace_id = $1::uuid
+        ORDER BY canonical_job_id, created_at DESC, id DESC)
+     SELECT job.id::text AS id
+       FROM canonical_jobs job JOIN latest ON latest.canonical_job_id = job.id
+      WHERE job.workspace_id = $1::uuid AND latest.decision = 'HARD_REJECT'
+        AND (job.id = ANY($3::uuid[]) OR EXISTS (
+          SELECT 1 FROM job_versions version
+            JOIN raw_job_observations observation ON observation.job_version_id = version.id
+           WHERE version.canonical_job_id = job.id AND UPPER(observation.source_name) = ANY($2::text[])))
+      ORDER BY 1`,
+    [workspaceId, [...savedSourceNames], [...ratedYesIds]],
+  );
+  return ids(rows);
+}
+
+export async function countJobsAmong(db: Queryable, workspaceId: string, jobIds: readonly string[]): Promise<number> {
+  const { rows } = await db.query(
+    `SELECT COUNT(*)::int AS n FROM canonical_jobs WHERE workspace_id = $1::uuid AND id = ANY($2::uuid[])`,
+    [workspaceId, [...jobIds]],
+  );
+  return Number(rows[0].n);
+}
+
+/** Jobs that hold a requirement score, and jobs without one that a hard reject explains. */
+export async function selectScoreHolders(
+  db: Queryable,
+  workspaceId: string,
+): Promise<{ scored: string[]; withoutScoreRejected: string[] }> {
+  const scored = await db.query(
+    `SELECT id::text AS id FROM canonical_jobs
+      WHERE workspace_id = $1::uuid AND is_test_fixture IS NOT TRUE AND recommendation_requirement_score IS NOT NULL
+      ORDER BY 1`,
+    [workspaceId],
+  );
+  const rejected = await db.query(
+    `SELECT id::text AS id FROM canonical_jobs
+      WHERE workspace_id = $1::uuid AND recommendation_requirement_score IS NULL
+        AND (COALESCE(processing_state, processing_status) = 'HARD_REJECTED' OR gate_decision = 'HARD_REJECT')
+      ORDER BY 1`,
+    [workspaceId],
+  );
+  return { scored: ids(scored.rows), withoutScoreRejected: ids(rejected.rows) };
+}
+
+export async function countOpenTasksByType(db: Queryable, workspaceId: string): Promise<Record<string, number>> {
+  const { rows } = await db.query(
+    `SELECT task_type AS key, COUNT(*)::int AS n FROM pipeline_tasks
+      WHERE workspace_id = $1::uuid AND status IN ('PENDING', 'RUNNING', 'RETRY_WAIT')
+      GROUP BY 1 ORDER BY 1`,
+    [workspaceId],
+  );
+  return countsBy(rows);
+}
+
+export async function countWaitingJobsByState(db: Queryable, workspaceId: string): Promise<Record<string, number>> {
+  const { rows } = await db.query(
+    `SELECT COALESCE(job.processing_state, job.processing_status) AS key, COUNT(*)::int AS n
+       FROM v_job_awaiting_rematch waiting
+       JOIN canonical_jobs job ON job.id = waiting.canonical_job_id
+      WHERE waiting.workspace_id = $1::uuid
+      GROUP BY 1 ORDER BY 1`,
+    [workspaceId],
+  );
+  return countsBy(rows);
+}
+
+/** The database clock, so that attempt start times are compared on one clock. */
+export async function selectDatabaseTime(db: Queryable): Promise<string> {
+  const { rows } = await db.query(`SELECT clock_timestamp()::text AS now`);
+  return rows[0].now;
+}
+
+export async function countTaskAttemptsSince(
+  db: Queryable,
+  workspaceId: string,
+  taskTypes: readonly string[],
+  since: string,
+): Promise<{ total: number; failed: number }> {
+  const { rows } = await db.query(
+    `SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE attempt.status = 'FAILED')::int AS failed
+       FROM pipeline_task_attempts attempt JOIN pipeline_tasks task ON task.id = attempt.task_id
+      WHERE task.workspace_id = $1::uuid AND task.task_type = ANY($2::text[]) AND attempt.started_at >= $3::timestamptz`,
+    [workspaceId, [...taskTypes], since],
+  );
+  return { total: Number(rows[0].total), failed: Number(rows[0].failed) };
+}
+
+/**
+ * Live jobs that pass the gate (PASS or NEEDS_VERIFICATION on the current version) with no open task that would carry
+ * them on, and either no decision for the current version, or (PASS only) no match completed for it since the job's last
+ * hard reject. A blocked AI step or an availability read does not carry a job on.
+ */
+export async function selectLeftBehindJobIds(
+  db: Queryable,
+  workspaceId: string,
+  movingTaskTypes: readonly string[],
+): Promise<string[]> {
+  const { rows } = await db.query(
+    `WITH open_task AS (
+       SELECT payload->>'canonical_job_id' AS canonical_job_id, payload->>'job_version_id' AS job_version_id
+         FROM pipeline_tasks
+        WHERE workspace_id = $1::uuid AND task_type = ANY($2::text[])
+          AND status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'BLOCKED_DEPENDENCY')
+     )
+     SELECT job.id::text AS id
+       FROM canonical_jobs job
+       JOIN LATERAL (
+         SELECT gate.decision FROM gate_decisions gate
+          WHERE gate.workspace_id = job.workspace_id AND gate.job_version_id = job.latest_job_version_id
+          ORDER BY gate.created_at DESC, gate.id DESC LIMIT 1
+       ) latest_gate ON TRUE
+      WHERE job.workspace_id = $1::uuid AND job.archived_at IS NULL AND job.is_test_fixture IS NOT TRUE
+        AND latest_gate.decision IN ('PASS', 'NEEDS_VERIFICATION')
+        AND job.description_quality_status = 'COMPLETE'
+        AND COALESCE(job.processing_state, job.processing_status) NOT IN ('UNMATCHED', 'MANUALLY_REMOVED')
+        AND (
+          NOT EXISTS (
+            SELECT 1 FROM deterministic_decisions decision
+             WHERE decision.workspace_id = job.workspace_id AND decision.job_version_id = job.latest_job_version_id)
+          OR (latest_gate.decision = 'PASS' AND NOT EXISTS (
+            SELECT 1 FROM match_runs run
+             WHERE run.workspace_id = job.workspace_id AND run.job_version_id = job.latest_job_version_id
+               AND run.status = 'COMPLETED'
+               AND run.started_at > COALESCE((
+                 SELECT MAX(rejected.created_at) FROM gate_decisions rejected
+                  WHERE rejected.workspace_id = job.workspace_id AND rejected.canonical_job_id = job.id
+                    AND rejected.decision = 'HARD_REJECT'), '-infinity'::timestamptz)))
+        )
+        AND NOT EXISTS (SELECT 1 FROM open_task WHERE open_task.canonical_job_id = job.id::text)
+        AND NOT EXISTS (SELECT 1 FROM open_task WHERE open_task.job_version_id = job.latest_job_version_id::text)
+      ORDER BY 1`,
+    [workspaceId, [...movingTaskTypes]],
+  );
+  return ids(rows);
+}
+
+export interface EmbeddingSpaceFacts {
+  id: string;
+  provider: string;
+  model: string;
+  dimensions: number;
+  normalization: string;
+  distanceMetric: string;
+}
+
+export async function selectActivePrimarySpaces(db: Queryable, workspaceId: string): Promise<EmbeddingSpaceFacts[]> {
+  const { rows } = await db.query(
+    `SELECT id::text AS id, provider, model, dimensions, normalization, distance_metric
+       FROM embedding_spaces
+      WHERE workspace_id = $1::uuid AND active = TRUE AND is_fallback_space = FALSE
+      ORDER BY created_at, id`,
+    [workspaceId],
+  );
+  return rows.map((row) => ({
+    id: row.id,
+    provider: row.provider,
+    model: row.model,
+    dimensions: Number(row.dimensions),
+    normalization: row.normalization,
+    distanceMetric: row.distance_metric,
+  }));
+}
+
+/**
+ * The facts the matcher compares (every fact of the active profile except contact details, by evidence node) and how
+ * many of them it would find in the given space.
+ */
+export async function countMatcherProfileFacts(
+  db: Queryable,
+  workspaceId: string,
+  embeddingSpaceId: string,
+): Promise<{ facts: number; embedded: number }> {
+  const { rows } = await db.query(
+    `WITH nodes AS (
+       SELECT DISTINCT COALESCE(fact.fact_revision_id, fact.id) AS node_id
+         FROM profile_facts fact
+        WHERE fact.workspace_id = $1::uuid AND fact.fact_type <> 'CONTACT'
+          AND fact.profile_version_id = (
+            SELECT id FROM profile_versions WHERE workspace_id = $1::uuid AND status = 'ACTIVE'
+             ORDER BY created_at DESC LIMIT 1)
+     )
+     SELECT (SELECT COUNT(*)::int FROM nodes) AS facts,
+            (SELECT COUNT(DISTINCT matchable.node_id)::int FROM v_matchable_nodes matchable
+              WHERE matchable.workspace_id = $1::uuid AND matchable.embedding_space_id = $2::uuid
+                AND matchable.node_type = 'PROFILE_FACT' AND matchable.node_id IN (SELECT node_id FROM nodes)) AS embedded`,
+    [workspaceId, embeddingSpaceId],
+  );
+  return { facts: Number(rows[0].facts), embedded: Number(rows[0].embedded) };
+}
+
+/** The active preference revision hash of each domain, for one user. */
+export async function selectActivePreferenceHashes(
+  db: Queryable,
+  workspaceId: string,
+  userId: string,
+): Promise<Record<string, string>> {
+  const { rows } = await db.query(
+    `SELECT active.preference_domain AS domain, revision.preference_hash AS hash
+       FROM workspace_user_preference_active_versions active
+       JOIN workspace_user_preference_revisions revision ON revision.id = active.revision_id
+      WHERE active.workspace_id = $1::uuid AND active.user_id = $2::uuid`,
+    [workspaceId, userId],
+  );
+  return Object.fromEntries(rows.map((row) => [row.domain, row.hash]));
+}
+
+export interface GatePageReadCandidate {
+  canonical_job_id: string;
+  job_version_id: string;
+  canonical_url: string;
+  workplace_type: string | null;
+  location: string | null;
+  description_text: string | null;
+  /** The job has no current gate result, or a gate or extraction task is already open: the run will gate it. */
+  gate_due: boolean;
+}
+
+/** Live jobs with a link: the ones for which a gate run could ask for the posting page. */
+export async function selectGatePageReadCandidates(
+  db: Queryable,
+  workspaceId: string,
+  gateVersion: string,
+): Promise<GatePageReadCandidate[]> {
+  const { rows } = await db.query(
+    `SELECT job.id::text AS canonical_job_id, version.id::text AS job_version_id, job.canonical_url,
+            job.workplace_type, job.location, version.description_text,
+            (latest_gate.gate_version IS DISTINCT FROM $2 OR EXISTS (
+               SELECT 1 FROM pipeline_tasks task
+                WHERE task.workspace_id = job.workspace_id
+                  AND task.task_type IN ('EXTRACT_DETERMINISTIC_REQUIREMENTS', 'APPLY_HARD_GATES')
+                  AND task.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT')
+                  AND task.payload->>'job_version_id' = version.id::text)) AS gate_due
+       FROM canonical_jobs job
+       JOIN job_versions version ON version.workspace_id = job.workspace_id AND version.id = job.latest_job_version_id
+       LEFT JOIN LATERAL (
+         SELECT gate.gate_version FROM gate_decisions gate
+          WHERE gate.workspace_id = job.workspace_id AND gate.job_version_id = version.id
+          ORDER BY gate.created_at DESC, gate.id DESC LIMIT 1
+       ) latest_gate ON TRUE
+      WHERE job.workspace_id = $1::uuid AND job.archived_at IS NULL AND job.is_test_fixture IS NOT TRUE
+        AND job.canonical_url IS NOT NULL
+        AND COALESCE(job.processing_state, job.processing_status) IS DISTINCT FROM 'MANUALLY_REMOVED'
+      ORDER BY 1`,
+    [workspaceId, gateVersion],
+  );
+  return rows as GatePageReadCandidate[];
+}

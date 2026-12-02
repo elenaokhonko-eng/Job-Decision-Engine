@@ -20,7 +20,41 @@ export interface GmailRawMessage {
   internalDate: string | null;
 }
 
+/**
+ * The Gmail cleanup switch. Off unless the variable is exactly "true": unset, empty, "false",
+ * "TRUE" and "1" are all off. While off, nothing may trash, delete or mark read an email, or
+ * relabel one outside ingestion's move of a staged alert.
+ */
+export const GMAIL_CLEANUP_SWITCH = "GMAIL_CLEANUP_ENABLED";
+
+export function isGmailCleanupEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env[GMAIL_CLEANUP_SWITCH] === "true";
+}
+
+export class GmailCleanupDisabledError extends Error {
+  constructor(operation: string) {
+    super(
+      `Gmail cleanup is off: refused to ${operation}. Set ${GMAIL_CLEANUP_SWITCH} to exactly "true" to allow it.`
+    );
+    this.name = "GmailCleanupDisabledError";
+  }
+}
+
+/** True for a request that can remove mail: delete, trash, batch change, or a Trash/Spam label. */
+function removesMail(path: string, init: RequestInit): boolean {
+  const method = (init.method || "GET").toUpperCase();
+  const route = path.split("?")[0];
+  if (!/^\/(messages|threads)\//.test(route)) return false;
+  if (method === "DELETE") return true;
+  if (/\/(trash|batchDelete|batchModify)$/.test(route)) return true;
+  if (!route.endsWith("/modify") || typeof init.body !== "string") return false;
+  const { addLabelIds } = JSON.parse(init.body) as { addLabelIds?: string[] };
+  return (addLabelIds || []).some((id) => id === "TRASH" || id === "SPAM");
+}
+
 export interface GmailApiOptions {
+  /** Where the cleanup switch is read from. Defaults to the process environment. */
+  env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
   apiRoot?: string;
   tokenEndpoint?: string;
@@ -114,6 +148,7 @@ export class GmailApiClient {
   private readonly retryBaseDelayMs: number;
   private readonly rateLimitDelayMs: number;
   private readonly pacingDelayMs: number;
+  private readonly env: NodeJS.ProcessEnv;
   private accessToken: string | null = null;
   private accessTokenExpiresAt = 0;
   private readonly labelCache = new Map<string, GmailLabel>();
@@ -122,6 +157,7 @@ export class GmailApiClient {
     private readonly credentials: GmailApiCredentials,
     options: GmailApiOptions = {}
   ) {
+    this.env = options.env || process.env;
     this.fetchImpl = options.fetchImpl || fetch;
     this.apiRoot = (options.apiRoot || GMAIL_API_ROOT).replace(/\/$/, "");
     this.tokenEndpoint = options.tokenEndpoint || GOOGLE_OAUTH_TOKEN_ENDPOINT;
@@ -289,6 +325,7 @@ export class GmailApiClient {
       removeLabelIds?: string[];
     }
   ): Promise<void> {
+    this.assertCleanupEnabled("change message labels");
     await this.requestJson(`/messages/${encodeURIComponent(messageId)}/modify`, {
       method: "POST",
       body: JSON.stringify({
@@ -299,6 +336,7 @@ export class GmailApiClient {
   }
 
   async markRead(messageId: string): Promise<void> {
+    this.assertCleanupEnabled("mark a message read");
     await this.requestJson(`/messages/${encodeURIComponent(messageId)}/modify`, {
       method: "POST",
       body: JSON.stringify({
@@ -317,6 +355,10 @@ export class GmailApiClient {
     await this.requestJson(`/messages/${encodeURIComponent(messageId)}`, {
       method: "DELETE",
     });
+  }
+
+  private assertCleanupEnabled(operation: string): void {
+    if (!isGmailCleanupEnabled(this.env)) throw new GmailCleanupDisabledError(operation);
   }
 
   private async getAccessToken(): Promise<string> {
@@ -353,6 +395,9 @@ export class GmailApiClient {
   }
 
   private async requestJson<T>(path: string, init: RequestInit): Promise<T> {
+    // Every Gmail request passes here, so a new method that removes mail is switched off too.
+    if (removesMail(path, init)) this.assertCleanupEnabled("trash or delete mail");
+
     let lastError: Error | null = null;
 
     for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {

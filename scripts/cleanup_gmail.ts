@@ -1,6 +1,11 @@
 import pg from "pg";
 import dotenv from "dotenv";
-import { GmailApiClient, loadGmailApiCredentials } from "../src/services/gmailApi.js";
+import {
+  GMAIL_CLEANUP_SWITCH,
+  GmailApiClient,
+  isGmailCleanupEnabled,
+  loadGmailApiCredentials,
+} from "../src/services/gmailApi.js";
 import { pgConnectionConfig } from "../src/db/pgSsl.js";
 import { resolveWorkspaceContext } from "../src/workspace/context.js";
 import { reconcileTerminalGmailAlerts } from "../src/services/gmailLifecycle.js";
@@ -32,6 +37,12 @@ export async function cleanupGmail(options: { dryRun?: boolean; limit?: number }
   console.log("====================================================");
   console.log(`     GMAIL TERMINAL RECONCILIATION & CLEANUP        ${dryRun ? "[DRY RUN]" : ""}`);
   console.log("====================================================");
+  if (!isGmailCleanupEnabled()) {
+    console.log(
+      `Gmail cleanup is off (${GMAIL_CLEANUP_SWITCH} is not "true"): counting only. No email is trashed, ` +
+        "relabeled or marked read, and no database row is changed."
+    );
+  }
 
   if (!databaseUrl) {
     throw new Error("Missing required DATABASE_URL.");
@@ -72,7 +83,7 @@ export async function cleanupGmail(options: { dryRun?: boolean; limit?: number }
     console.log(`- Missing-lineage retained:               ${result.missingLineageAlerts}`);
     console.log(`- Legacy Processed -> In-Processing:      ${result.legacyProcessedToInProcessing}`);
     console.log(`- Terminal legacy Processed -> Trash eligible: ${result.legacyProcessedTerminalEligible}`);
-    console.log(`- Alerts moved to Trash:                  ${result.trashedAlerts} ${dryRun ? "(dry-run)" : ""}`);
+    console.log(`- Alerts moved to Trash:                  ${result.trashedAlerts} ${!result.cleanupEnabled ? "(cleanup off)" : dryRun ? "(dry-run)" : ""}`);
     if (result.errors.length > 0) {
       console.error(`- Errors encountered:                     ${result.errors.length}`);
       for (const err of result.errors.slice(0, 10)) {

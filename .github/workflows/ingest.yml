@@ -295,6 +295,8 @@ jobs:
           GMAIL_OAUTH_REFRESH_TOKEN: ${{ secrets.GMAIL_OAUTH_REFRESH_TOKEN }}
           GMAIL_IN_PROCESSING_FOLDER: ${{ vars.GMAIL_IN_PROCESSING_FOLDER || 'Jobs-Alerts-In-Processing' }}
           GMAIL_PROCESSED_FOLDER: ${{ vars.GMAIL_PROCESSED_FOLDER || 'Jobs-Alerts-Processed' }}
+          # Off unless the repository variable is exactly "true": no email is trashed or relabeled.
+          GMAIL_CLEANUP_ENABLED: ${{ vars.GMAIL_CLEANUP_ENABLED || 'false' }}
         run: npx tsx scripts/cleanup_gmail.ts
       - name: Report source and pipeline stage status
         if: ${{ always() }}

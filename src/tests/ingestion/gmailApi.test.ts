@@ -62,6 +62,7 @@ describe("Gmail API client", () => {
         apiRoot: "https://gmail.test/gmail/v1/users/me",
         tokenEndpoint: "https://oauth.test/token",
         retryBaseDelayMs: 0,
+        env: { GMAIL_CLEANUP_ENABLED: "true" },
       }
     );
 

@@ -1,12 +1,19 @@
 import dotenv from "dotenv";
-import { GmailApiClient, loadGmailApiCredentials } from "../src/services/gmailApi.js";
+import {
+  GmailApiClient,
+  GmailCleanupDisabledError,
+  isGmailCleanupEnabled,
+  loadGmailApiCredentials,
+} from "../src/services/gmailApi.js";
 
 dotenv.config();
 dotenv.config({ path: ".env.local", override: true });
 
 const gmailProcessedFolder = process.env.GMAIL_PROCESSED_FOLDER || "Jobs-Alerts-Processed";
 
-async function cleanProcessedFolder(): Promise<void> {
+export async function cleanProcessedFolder(): Promise<void> {
+  // Refuse before reading the mailbox. The client refuses the delete itself as well.
+  if (!isGmailCleanupEnabled()) throw new GmailCleanupDisabledError("delete processed emails");
   const gmailClient = new GmailApiClient(loadGmailApiCredentials());
   const { messages } = await gmailClient.readMessagesByLabel(gmailProcessedFolder);
 
