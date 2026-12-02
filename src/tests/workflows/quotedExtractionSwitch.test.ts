@@ -4,6 +4,7 @@ import { load } from "js-yaml";
 import { describe, expect, it } from "vitest";
 
 const SWITCHED = ["REQUIREMENTS_ENABLE_QUOTED", "PIPELINE_TASK_WORKER_INCLUDE_QUOTED_REQUIREMENTS"];
+// The workflow check is case-insensitive: TRUE or True turns it on (the owner sets lowercase true).
 // A GitHub expression compares strings without regard to case and yields only 'true' or 'false' here, so the
 // worker (which would also read "1" or "yes" as true) and the preflight (exactly "true") always agree.
 const FROM_VARIABLE = "${{ vars.REQUIREMENTS_ENABLE_QUOTED == 'true' && 'true' || 'false' }}";
