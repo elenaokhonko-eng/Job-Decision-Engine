@@ -410,8 +410,9 @@ describe.skipIf(skipReal)("production run on a database", () => {
 
     it("stops when the state cannot be read after a pass", async () => {
       await stops("after pass 1: the state could not be read",
-        () => sql(`ALTER VIEW v_job_awaiting_rematch RENAME TO v_synthetic_hidden`),
-        () => sql(`ALTER VIEW v_synthetic_hidden RENAME TO v_job_awaiting_rematch`));
+        // A column of a table of the test schema: another schema's copy of a view could answer in its place.
+        () => sql(`ALTER TABLE "${s().schemaName}".pipeline_task_attempts RENAME COLUMN started_at TO synthetic_hidden`),
+        () => sql(`ALTER TABLE "${s().schemaName}".pipeline_task_attempts RENAME COLUMN synthetic_hidden TO started_at`));
     }, 60_000);
 
     const identityOnCall = (wrong: number, value: "other" | "unreadable") => {

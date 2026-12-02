@@ -13,7 +13,6 @@ const VALUES = [
 ] as const;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const BRANCH_ID = /^br-[a-z0-9-]{5,}$/i;
 
 export const DEFAULT_MAX_PASSES = 60;
 
@@ -59,7 +58,7 @@ export function parseRunArguments(argv: readonly string[], env: Readonly<Record<
     return value;
   };
   const expectedBranchId = required("expect-branch", "<branch id>");
-  if (!BRANCH_ID.test(expectedBranchId)) throw new ProductionRunRefusal("--expect-branch must be a branch id beginning with br-.");
+  // Its form is checked by resolveMigrationTarget (replay) and by equality with the known branch (production).
   const commit = required("commit", "<40 character commit id>");
   if (!/^[0-9a-f]{40}$/i.test(commit)) throw new ProductionRunRefusal("--commit must be the full 40 character commit id.");
   const hash = (name: "stage3-preferences" | "lane-intent-preferences"): string => {
