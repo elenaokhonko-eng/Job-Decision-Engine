@@ -1,0 +1,437 @@
+/**
+ * The production run: one re-score of an explicitly named database with the owner's computer as the worker, as
+ * rehearsed on 29 November 2026. Plan (the default) runs the preflight only and writes nothing. Apply runs worker passes
+ * until the queue is drained, checking the checkout, the database branch and the stop rules around every pass.
+ * Prints and reports counts and ids only; never a database host, a key, a title or an employer.
+ */
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+import {
+  assertExpectedIdentity,
+  directReplayUrl,
+  safeErrorText,
+  type ConnectedIdentity,
+} from "../../db/migrationTarget.js";
+import { pgConnectionConfig } from "../../db/pgSsl.js";
+import {
+  NO_PROGRESS_YET,
+  passProgress,
+  stopReasons,
+  workerStopReasons,
+  type RescoreState,
+} from "../../modules/decision/index.js";
+import { withReadOnlySession } from "../../platform/persistence/index.js";
+import { selectDatabaseTime, type DecisionQueryable } from "../../platform/persistence/decision/index.js";
+import { requireApprovedReplayTarget } from "../../reporting/replayGuard.js";
+import { parseRunArguments, readIdList, type RunArguments } from "./arguments.js";
+import { assertCheckoutAtCommit, assertNoEnvFiles, assertPrivateFolder, CHECKOUT_ROOT, ProductionRunRefusal } from "./checkout.js";
+import {
+  countRatedYesFound,
+  migrationFailures,
+  readGatePageReads,
+  readPreflight,
+  readStateSnapshot,
+  readWorkspace,
+  type StateSnapshot,
+} from "./databaseReads.js";
+import { applyProcessSettings, taskTypesFor, workerEnvironment } from "./settings.js";
+
+export interface RunDependencies {
+  readonly log?: (line: string) => void;
+  readonly root?: string;
+  readonly cwd?: string;
+  /** The commit and clean-tree check; the default asks git. */
+  readonly inspectCheckout?: (root: string, commit: string) => void;
+  /** Replaces the replay-branch guard, so that a test can run on its own database. */
+  readonly approveReplayTarget?: (url: string, identity: ConnectedIdentity, branch: string) => void;
+  /** The direct endpoint of a replay URL; the default removes "pooler" from the host. A test names a second local URL. */
+  readonly directReplayUrl?: (url: string) => string;
+  /** The identity read of the checks before and after each pass. */
+  readonly readIdentity?: (url: string) => Promise<ConnectedIdentity>;
+  /** Modules loaded in the worker BEFORE the network guard: a test's stub provider. The command line cannot set this. */
+  readonly workerPreloads?: readonly string[];
+  readonly passTimeoutMs?: number;
+  /** Runs after a worker pass and before its checks (tests). */
+  readonly afterWorker?: (pass: number) => Promise<void>;
+}
+
+const PASS_TIMEOUT_MS = 25 * 60_000;
+const SUMMARY_MARK = "Pipeline task worker summary:";
+const LOCK_HELD_MARK = "Another pipeline worker is already running";
+const PLACEHOLDER_KEY = "MY_GEMINI_API_KEY";
+
+interface Connection {
+  readonly url: string;
+  readonly directUrl: string;
+}
+
+async function connectedIdentity(url: string): Promise<ConnectedIdentity> {
+  return withReadOnlySession(pgConnectionConfig(url), () => undefined, async (db) => {
+    const { rows } = await db.query("SELECT current_database() AS d, current_setting('neon.branch_id', TRUE) AS b");
+    return { databaseName: rows[0]?.d ?? null, branchId: rows[0]?.b ?? null };
+  });
+}
+
+function approveIdentity(args: RunArguments, url: string, identity: ConnectedIdentity, dependencies: RunDependencies): void {
+  try {
+    assertExpectedIdentity(identity, args.database);
+    if (args.target === "replay") {
+      (dependencies.approveReplayTarget ?? requireApprovedReplayTarget)(url, identity, args.expectedBranchId);
+    }
+  } catch {
+    // The guards' own messages can name the host.
+    throw new ProductionRunRefusal(`The connected database is not the ${args.target} branch given with --expect-branch.`);
+  }
+}
+
+/** Both connections the worker uses must report the expected branch. */
+async function checkBranch(args: RunArguments, connection: Connection, dependencies: RunDependencies): Promise<void> {
+  for (const url of [...new Set([connection.url, connection.directUrl])]) {
+    let identity: ConnectedIdentity;
+    try {
+      identity = await (dependencies.readIdentity ?? connectedIdentity)(url);
+    } catch {
+      throw new ProductionRunRefusal("The database identity cannot be read; refusing.");
+    }
+    approveIdentity(args, url, identity, dependencies);
+  }
+}
+
+/** One read-only transaction on the direct connection, refused unless it is on the expected branch. */
+function read<T>(
+  args: RunArguments,
+  connection: Connection,
+  dependencies: RunDependencies,
+  work: (db: DecisionQueryable) => Promise<T>,
+): Promise<T> {
+  return withReadOnlySession(
+    pgConnectionConfig(connection.directUrl),
+    (identity) => approveIdentity(args, connection.directUrl, identity, dependencies),
+    work,
+  );
+}
+
+interface WorkerResult {
+  readonly exitCode: number | null;
+  readonly log: string;
+}
+
+function runWorker(root: string, env: Record<string, string>, preloads: readonly string[], timeoutMs: number): Promise<WorkerResult> {
+  const guard = pathToFileURL(path.join(CHECKOUT_ROOT, "src", "app", "productionRun", "networkGuard.ts")).href;
+  const argv = ["--import", "tsx", ...[...preloads, guard].flatMap((module) => ["--import", module]), "scripts/process_pipeline_tasks.ts"];
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    const child = spawn(process.execPath, argv, { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, timeoutMs);
+    child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => chunks.push(chunk));
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve({ exitCode: null, log: "the worker could not be started\n" });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ exitCode: timedOut ? null : code, log: Buffer.concat(chunks).toString("utf8") });
+    });
+  });
+}
+
+/** Removes connection strings, hosts and the key from worker output before it is written. */
+export function redactor(secrets: readonly string[]): (text: string) => string {
+  const hide = [...new Set(secrets.flatMap((secret) => {
+    try {
+      const url = new URL(secret);
+      return url.protocol.startsWith("postgres") ? [secret, url.hostname, decodeURIComponent(url.password), url.password] : [secret];
+    } catch {
+      return [secret];
+    }
+  }))].filter((secret) => secret.length > 3).sort((a, b) => b.length - a.length);
+  return (text) => {
+    let result = text;
+    for (const secret of hide) result = result.split(secret).join("<hidden>");
+    return result.replace(/postgres(ql)?:\/\/\S+/g, "<url>");
+  };
+}
+
+const writeJson = (file: string, value: unknown): void => {
+  fs.writeFileSync(`${file}.tmp`, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  fs.renameSync(`${file}.tmp`, file);
+};
+
+/** What the stop rules compare with, kept in the log folder so that a resumed run compares with the same start. */
+interface Baseline {
+  readonly target: string;
+  readonly branch: string;
+  readonly workspaceId: string;
+  readonly commit: string;
+  readonly state: RescoreState;
+}
+
+interface LastState {
+  readonly pass: number;
+  readonly state: RescoreState;
+}
+
+function readStored<T>(file: string): T | null {
+  if (!fs.existsSync(file)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8")) as T;
+  } catch {
+    throw new ProductionRunRefusal(`${path.basename(file)} in the log folder cannot be read; use another --log-dir.`);
+  }
+}
+
+const countsLine = (state: RescoreState): string =>
+  `stale=${JSON.stringify(state.staleByStage)} waiting=${JSON.stringify(state.waitingByState)} pending=${JSON.stringify(state.pending)}`;
+
+const nonZero = (zero: Readonly<Record<string, number>>): Record<string, number> =>
+  Object.fromEntries(Object.entries(zero).filter(([, total]) => total > 0));
+
+interface Prepared {
+  readonly args: RunArguments;
+  readonly connection: Connection;
+  readonly ratedYesIds: readonly string[];
+  readonly allowedRejects: ReadonlySet<string>;
+  readonly providerKey: string;
+}
+
+function prepare(argv: readonly string[], env: Readonly<Record<string, string | undefined>>, root: string, dependencies: RunDependencies): Prepared {
+  assertNoEnvFiles(root, dependencies.cwd ?? process.cwd());
+  const args = parseRunArguments(argv, env);
+  (dependencies.inspectCheckout ?? assertCheckoutAtCommit)(root, args.commit);
+  const ratedYesIds = readIdList(args.ratedYesFile, "rated-yes");
+  const allowedRejects = new Set(args.allowRejectFile ? readIdList(args.allowRejectFile, "allowed-reject") : []);
+  if (args.logDir) assertPrivateFolder(root, args.logDir);
+  const providerKey = env.GEMINI_API_KEY?.trim() ?? "";
+  if (args.apply && (!providerKey || providerKey === PLACEHOLDER_KEY)) {
+    throw new ProductionRunRefusal("--apply needs GEMINI_API_KEY in the environment (the command reads no file for it).");
+  }
+  const url = args.database.databaseUrl;
+  const connection = { url, directUrl: args.target === "replay" ? (dependencies.directReplayUrl ?? directReplayUrl)(url) : url };
+  return { args, connection, ratedYesIds, allowedRejects, providerKey };
+}
+
+async function execute(
+  argv: readonly string[],
+  env: Readonly<Record<string, string | undefined>>,
+  dependencies: RunDependencies,
+): Promise<0 | 1 | 2> {
+  const log = dependencies.log ?? console.log;
+  const root = dependencies.root ?? CHECKOUT_ROOT;
+  const prepared = prepare(argv, env, root, dependencies);
+  const { args, connection, ratedYesIds, allowedRejects } = prepared;
+  const taskTypes = taskTypesFor(args.includeNormalize);
+
+  await checkBranch(args, connection, dependencies);
+
+  // Preflight and the starting state, in one read-only transaction.
+  const start = await read(args, connection, dependencies, async (db) => {
+    const context = await readWorkspace(db);
+    if (args.target === "production" && context.workspaceId.toLowerCase() !== args.database.confirmWorkspaceId!.toLowerCase()) {
+      throw new ProductionRunRefusal("--confirm-workspace is not the workspace of this database.");
+    }
+    const migrations = await migrationFailures(db);
+    // Later reads rely on the checkout's own tables and views.
+    if (migrations.length) return { failures: migrations, context, snapshot: null };
+    const preflight = await readPreflight(db, context, { stage3: args.stage3Preferences, laneIntent: args.laneIntentPreferences });
+    const attemptsSince = await selectDatabaseTime(db);
+    const snapshot = await readStateSnapshot(db, context.workspaceId, { ratedYesIds, attemptsSince });
+    const pageReads = await readGatePageReads(db, context);
+    const ratedFound = await countRatedYesFound(db, context.workspaceId, ratedYesIds);
+    return { failures: preflight.failures, context, snapshot, attemptsSince, pageReads, ratedFound, facts: preflight.facts };
+  });
+
+  log(`mode=${args.apply ? "APPLY" : "PLAN"} target=${args.target} commit=${args.commit} stages=${taskTypes.join(",")}`);
+  if (start.snapshot) {
+    const { state, leftBehind } = start.snapshot;
+    log(`profile facts used by the matcher=${start.facts.matcherFacts} embedded=${start.facts.embedded}`);
+    log(`rated-yes ids=${ratedYesIds.length} found=${start.ratedFound} allowed to be newly rejected=${allowedRejects.size}`);
+    log(countsLine(state));
+    log(`zero checks not zero=${JSON.stringify(nonZero(state.zero))}`);
+    log(`dead letters=${state.deadLetterIds.length} processing errors=${state.processingError} saved or rated-yes already rejected=${state.protectedRejected.length}`);
+    log(`passing the gate with no match or decision and no open task=${leftBehind.length}`);
+    const { all, due } = start.pageReads;
+    log(`jobs whose gate run would ask for a posting page=${all.length}, of them due to be gated=${due.length}`);
+    if (all.length) log(`  the network guard stops the run at such a request; first ids: ${(due.length ? due : all).slice(0, 10).join(",")}`);
+  }
+  if (start.failures.length) {
+    for (const failure of start.failures) log(`PREFLIGHT FAILED: ${failure}`);
+    log("REFUSED: preflight failed; nothing was written.");
+    return 2;
+  }
+  log("preflight passed");
+  if (!args.apply) {
+    log("PLAN only: nothing was written. Add --apply and --log-dir=<private folder> to run.");
+    return 0;
+  }
+  return apply(prepared, env, start.context.workspaceId, start.snapshot!, start.attemptsSince!, root, dependencies);
+}
+
+async function apply(
+  prepared: Prepared,
+  env: Readonly<Record<string, string | undefined>>,
+  workspaceId: string,
+  current: StateSnapshot,
+  attemptsSince: string,
+  root: string,
+  dependencies: RunDependencies,
+): Promise<0 | 1> {
+  const { args, connection, ratedYesIds, allowedRejects, providerKey } = prepared;
+  const log = dependencies.log ?? console.log;
+  const logDir = args.logDir!;
+  fs.mkdirSync(logDir, { recursive: true });
+  const file = (name: string) => path.join(logDir, name);
+  const binding = { target: args.target, branch: args.expectedBranchId, workspaceId, commit: args.commit };
+
+  const stored = readStored<Baseline>(file("baseline.json"));
+  if (stored && Object.entries(binding).some(([key, value]) => stored[key as keyof typeof binding] !== value)) {
+    throw new ProductionRunRefusal("This log folder belongs to a run of another target, branch, workspace or commit; use another --log-dir.");
+  }
+  const baseline: Baseline = stored ?? { ...binding, state: current.state };
+  if (!stored) writeJson(file("baseline.json"), baseline);
+  const last = readStored<LastState>(file("last_state.json"));
+  const taskTypes = taskTypesFor(args.includeNormalize);
+  const redact = redactor([connection.url, connection.directUrl, providerKey]);
+
+  let snapshot = current;
+  let previous = last?.state ?? baseline.state;
+  let passNumber = last?.pass ?? 0;
+  let progress = NO_PROGRESS_YET;
+  let outcome: "DRAINED" | "STOPPED" | "STOP_FILE" | "MAX_PASSES" = "MAX_PASSES";
+  let reasons: string[] = [];
+  let passes = 0;
+  const started = Date.now();
+  log(stored ? `resuming after pass ${passNumber}: compared with the state before the first pass` : "starting; the state now is the baseline");
+
+  // A run that is resumed (or whose state changed since) stops before any write if a rule already holds.
+  const before = stopReasons(baseline.state, previous, current.state, allowedRejects);
+  if (before.length) {
+    outcome = "STOPPED";
+    reasons = before.map((reason) => `before any pass: ${reason}`);
+  }
+
+  while (!reasons.length && passes < args.maxPasses) {
+    if (fs.existsSync(file("STOP"))) {
+      outcome = "STOP_FILE";
+      break;
+    }
+    try {
+      assertNoEnvFiles(root, dependencies.cwd ?? process.cwd());
+      (dependencies.inspectCheckout ?? assertCheckoutAtCommit)(root, args.commit);
+      await checkBranch(args, connection, dependencies);
+    } catch (error) {
+      outcome = "STOPPED";
+      reasons = [`before pass ${passNumber + 1}: ${safeRefusal(error)}`];
+      break;
+    }
+    passNumber += 1;
+    passes += 1;
+    const passStarted = Date.now();
+    const worker = await runWorker(
+      root,
+      workerEnvironment({
+        callerEnv: env,
+        databaseUrl: connection.url,
+        directDatabaseUrl: connection.directUrl,
+        providerKey,
+        includeNormalize: args.includeNormalize,
+        deadLetterReportFile: file("dead_letter_health.json"),
+        reconciliationReportFile: file("task_reconciliation.json"),
+      }),
+      dependencies.workerPreloads ?? [],
+      dependencies.passTimeoutMs ?? PASS_TIMEOUT_MS,
+    );
+    const workerLog = redact(worker.log);
+    // Raw worker output may name jobs: it stays in the private folder and is never printed.
+    fs.writeFileSync(file(`pass_${passNumber}.log`), workerLog, "utf8");
+    const summaryAt = workerLog.indexOf(SUMMARY_MARK);
+    const count = (key: string) => Number(summaryAt < 0 ? NaN : workerLog.slice(summaryAt).match(new RegExp(`"${key}": (\\d+)`))?.[1] ?? NaN);
+    const claimed = count("claimed");
+    const rules = [...new Set(workerLog.match(/\[rule=[A-Za-z0-9_]+\]/g) ?? [])].join(" ");
+    log(`PASS ${passNumber} exit=${worker.exitCode ?? "ended"} claimed=${claimed} completed=${count("completed")} failed=${count("failed")} deadLettered=${count("deadLettered")} seconds=${Math.round((Date.now() - passStarted) / 1000)} ${rules}`);
+
+    const workerReasons = workerStopReasons({ exitCode: worker.exitCode, summaryPrinted: summaryAt >= 0 });
+    if (workerLog.includes(LOCK_HELD_MARK)) workerReasons.push("another pipeline worker holds the lock (is a scheduled run active?)");
+    try {
+      await dependencies.afterWorker?.(passNumber);
+      await checkBranch(args, connection, dependencies);
+      snapshot = await read(args, connection, dependencies, (db) => readStateSnapshot(db, workspaceId, { ratedYesIds, attemptsSince }));
+    } catch (error) {
+      outcome = "STOPPED";
+      reasons = [`after pass ${passNumber}: the state could not be read (${safeRefusal(error)})`, ...workerReasons];
+      break;
+    }
+    log(`  ${countsLine(snapshot.state)}`);
+    reasons = [...stopReasons(baseline.state, previous, snapshot.state, allowedRejects), ...workerReasons];
+    // A pass that stopped the run is not the new point of comparison: a resume must meet the same rule again.
+    if (reasons.length) {
+      outcome = "STOPPED";
+      break;
+    }
+    previous = snapshot.state;
+    writeJson(file("last_state.json"), { pass: passNumber, state: snapshot.state } satisfies LastState);
+    const next = passProgress(progress, snapshot.state, claimed, taskTypes);
+    progress = next.progress;
+    if (next.verdict === "DRAINED") {
+      outcome = "DRAINED";
+      break;
+    }
+    if (next.verdict === "UNCHANGED") {
+      outcome = "STOPPED";
+      reasons = [`counts unchanged for 3 passes while claiming ${claimed}`];
+    }
+  }
+
+  const { state } = snapshot;
+  const baseRejected = new Set(baseline.state.protectedRejected);
+  const baseDead = new Set(baseline.state.deadLetterIds);
+  const report = {
+    outcome,
+    reasons,
+    passes_this_invocation: passes,
+    last_pass: passNumber,
+    minutes: Math.round((Date.now() - started) / 60_000),
+    stale_by_stage: state.staleByStage,
+    waiting_by_state: state.waitingByState,
+    open_tasks_by_type: state.pending,
+    zero_before: baseline.state.zero,
+    zero_after: state.zero,
+    zero_sample_ids: snapshot.zeroSamples,
+    left_behind: { count: snapshot.leftBehind.length, ids: snapshot.leftBehind },
+    saved_or_yes_newly_rejected_ids: state.protectedRejected.filter((id) => !baseRejected.has(id)),
+    new_dead_letter_ids: state.deadLetterIds.filter((id) => !baseDead.has(id)),
+  };
+  const reportName = `result_${new Date(started).toISOString().replace(/[:.]/g, "-")}.json`;
+  writeJson(file(reportName), report);
+  log(JSON.stringify(report, null, 2));
+  log(`report: ${reportName} in the log folder`);
+  if (outcome === "STOP_FILE") log("Paused. Delete the STOP file and run the same command to continue.");
+  return outcome === "DRAINED" ? 0 : 1;
+}
+
+const safeRefusal = (error: unknown): string => (error instanceof ProductionRunRefusal ? error.message : safeErrorText(error));
+
+/** Exit code 0: planned or drained; 1: stopped, paused or out of passes; 2: refused before the first pass. */
+export async function runProductionRun(
+  argv: readonly string[],
+  env: Readonly<Record<string, string | undefined>>,
+  dependencies: RunDependencies = {},
+): Promise<0 | 1 | 2> {
+  const callerEnv = { ...env };
+  const restore = applyProcessSettings(process.env);
+  try {
+    return await execute(argv, callerEnv, dependencies);
+  } catch (error) {
+    (dependencies.log ?? console.log)(`REFUSED: ${safeRefusal(error)}`);
+    return 2;
+  } finally {
+    restore();
+  }
+}

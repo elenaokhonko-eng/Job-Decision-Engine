@@ -1,0 +1,103 @@
+/**
+ * The fixed settings of the production run: the stages, limits and switches of the rehearsal of 29 November 2026
+ * (embeddings only, quoted extraction off, AI held). Nothing here is taken from the caller's environment.
+ */
+
+export const BASE_TASK_TYPES = [
+  "EXTRACT_DETERMINISTIC_REQUIREMENTS",
+  "APPLY_HARD_GATES",
+  "PUBLISH_EMBEDDING",
+  "ROUTE_LANE",
+  "MATCH_PROFILE_EVIDENCE",
+  "DECIDE_RECOMMENDATION",
+] as const;
+
+export const taskTypesFor = (includeNormalize: boolean): string[] =>
+  [...(includeNormalize ? ["NORMALIZE_OBSERVATION"] : []), ...BASE_TASK_TYPES];
+
+/** Attempts of these tasks count for the provider-failure stop rule. */
+export const PROVIDER_TASK_TYPES = ["PUBLISH_EMBEDDING", "ROUTE_LANE"] as const;
+
+/** Settings the worker, and the reads that mirror it, run with. */
+export const PIPELINE_SETTINGS: Readonly<Record<string, string>> = {
+  GEMINI_BACKEND: "studio",
+  WORKFLOW_KILL_SWITCH: "true",
+  AI_EVALUATION_ENABLED: "false",
+  SEARCHAPI_LINKEDIN_ENABLED: "false",
+  EMBEDDING_PRIMARY_PROVIDER: "gemini",
+  EMBEDDING_PRIMARY_MODEL: "gemini-embedding-001",
+  EMBEDDING_PRIMARY_DIMENSIONS: "768",
+  // No key for the fallback is ever passed on, so it fails without a request.
+  EMBEDDING_FALLBACK_PROVIDER: "openai",
+  EMBEDDING_FALLBACK_MODEL: "text-embedding-3-small",
+  EMBEDDING_FALLBACK_DIMENSIONS: "1536",
+  REQUIREMENTS_PRIMARY_PROVIDER: "gemini",
+  REQUIREMENTS_ENABLE_QUOTED: "false",
+  MODEL_REQUEST_MAX_RETRIES: "3",
+  MODEL_REQUEST_TIMEOUT_MS: "60000",
+};
+
+const WORKER_SETTINGS: Readonly<Record<string, string>> = {
+  PIPELINE_TASK_WORKER_INCLUDE_QUOTED_REQUIREMENTS: "false",
+  PIPELINE_TASK_WORKER_CONCURRENCY: "4",
+  PIPELINE_TASK_WORKER_MAX_TASKS: "2500",
+  PIPELINE_TASK_WORKER_MAX_SEED_PER_TYPE: "200",
+  PIPELINE_TASK_WORKER_STAGE_MAX_TASKS:
+    "NORMALIZE_OBSERVATION=800,EXTRACT_DETERMINISTIC_REQUIREMENTS=800,APPLY_HARD_GATES=800,PUBLISH_EMBEDDING=400,ROUTE_LANE=400,MATCH_PROFILE_EVIDENCE=400,DECIDE_RECOMMENDATION=800",
+  PIPELINE_TASK_WORKER_WALL_CLOCK_MS: "600000",
+  PIPELINE_TASK_WORKER_MIN_TIME_TO_START_TASK_MS: "120000",
+  PIPELINE_TASK_WORKER_EXIT_ON_RETRY_WAIT: "false",
+  PIPELINE_TASK_WORKER_INCLUDE_TEST_FIXTURES: "false",
+  PIPELINE_TASK_WORKER_INCLUDE_ROUTING_DEFERRED: "true",
+  PIPELINE_TASK_WORKER_CLAIMED_BY: "production-run-command",
+};
+
+/** The only variables of the caller's environment the worker inherits: what Node needs to start. */
+const SYSTEM_VARIABLES = new Set([
+  "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "TEMP", "TMP", "TMPDIR", "HOME", "HOMEDRIVE",
+  "HOMEPATH", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "NUMBER_OF_PROCESSORS",
+  "PROCESSOR_ARCHITECTURE", "OS", "LANG", "LC_ALL", "TZ", "NODE_EXTRA_CA_CERTS",
+]);
+
+export interface WorkerEnvironmentInput {
+  readonly callerEnv: Readonly<Record<string, string | undefined>>;
+  readonly databaseUrl: string;
+  readonly directDatabaseUrl: string;
+  readonly providerKey: string;
+  readonly includeNormalize: boolean;
+  readonly deadLetterReportFile: string;
+  readonly reconciliationReportFile: string;
+}
+
+export function workerEnvironment(input: WorkerEnvironmentInput): Record<string, string> {
+  const inherited = Object.entries(input.callerEnv)
+    .filter((entry): entry is [string, string] => SYSTEM_VARIABLES.has(entry[0].toUpperCase()) && entry[1] !== undefined);
+  return {
+    ...Object.fromEntries(inherited),
+    ...PIPELINE_SETTINGS,
+    ...WORKER_SETTINGS,
+    PIPELINE_TASK_WORKER_TASK_TYPES: taskTypesFor(input.includeNormalize).join(","),
+    PIPELINE_TASK_WORKER_DEAD_LETTER_REPORT_FILE: input.deadLetterReportFile,
+    PIPELINE_TASK_WORKER_RECONCILIATION_REPORT_FILE: input.reconciliationReportFile,
+    DATABASE_URL: input.databaseUrl,
+    DATABASE_URL_UNPOOLED: input.directDatabaseUrl,
+    GEMINI_API_KEY: input.providerKey,
+  };
+}
+
+/** Variables of the caller's shell that must not steer the reads of this process (the rehearsal removed them). */
+const CLEARED_IN_THIS_PROCESS =
+  /^(PIPELINE_|GEMINI_|AI_EVALUATION_|JDEC_|SEARCHAPI_|OPENAI_|GITHUB_|WORKSPACE_|DATABASE_URL|REPLAY_DATABASE_URL|PG|EMBEDDING_|REQUIREMENTS_|MODEL_)|^(SCORING_POLICY|USER_KEY|GEMINI_PIPELINE_FLEX|GOOGLE_CLOUD_PROJECT|GOOGLE_CLOUD_LOCATION)$/i;
+
+/** Sets this process's environment to the run's settings; returns a function that puts it back. */
+export function applyProcessSettings(processEnv: NodeJS.ProcessEnv): () => void {
+  const before = { ...processEnv };
+  for (const name of Object.keys(processEnv)) {
+    if (CLEARED_IN_THIS_PROCESS.test(name)) delete processEnv[name];
+  }
+  Object.assign(processEnv, PIPELINE_SETTINGS);
+  return () => {
+    for (const name of Object.keys(processEnv)) if (!(name in before)) delete processEnv[name];
+    Object.assign(processEnv, before);
+  };
+}
