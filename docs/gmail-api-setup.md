@@ -28,7 +28,8 @@ Optional repository variables:
 
 - `GMAIL_FOLDER` — source label, default `Jobs-Alerts`.
 - `GMAIL_PROCESSED_FOLDER` — destination label, default `Jobs-Alerts-Processed`.
-- `GMAIL_READ_ONLY` — set to `true` to prevent Gmail label changes.
+- `GMAIL_READ_ONLY` — set to `true` to stop ingestion moving staged alerts to the in-processing label. It does not control the cleanup.
+- `GMAIL_CLEANUP_ENABLED` — the cleanup switch, off unless exactly `true`. While off, the "Reconcile terminal Gmail job alerts" step only counts what it would do: no email is trashed, relabeled or marked read, and no database row changes. `scripts/delete_processed_emails.ts` (manual, permanent delete) also refuses to run. Ingestion's own relabeling is not affected. After switching it on, the next runs work through the whole accumulated backlog of finished alerts.
 - `GMAIL_MAX_MESSAGES_PER_RUN` — maximum messages ingested per workflow run, default `250`.
 - `GMAIL_PACING_DELAY_MS` — delay between message fetches/updates in milliseconds to respect burst limits, default `25`.
 - `GMAIL_INGEST_MAX_ATTEMPTS` — outer retry attempts for ingestion, default `3`.
