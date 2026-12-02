@@ -110,12 +110,16 @@ describe("network guard rules", () => {
   });
 });
 
+// Variables the database driver reads: any of them could point the worker's connection somewhere else.
+const LIBPQ = ["PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD", "PGOPTIONS", "PGSSLMODE", "PGSERVICE", "PGSERVICEFILE", "PGPASSFILE", "PGAPPNAME"];
+
 describe("worker settings", () => {
   const env = workerEnvironment({
     callerEnv: {
       Path: "x", SystemRoot: "y", NODE_OPTIONS: "--import evil", AI_EVALUATION_ENABLED: "true", OPENAI_API_KEY: "o",
       SEARCHAPI_API_KEY: "s", SEARCHAPI_LINKEDIN_ENABLED: "true", PIPELINE_TASK_WORKER_TASK_TYPES: "ENQUEUE_EXPLANATION",
       REQUIREMENTS_ENABLE_QUOTED: "true", WORKSPACE_KEY: "other", SCORING_POLICY: "other", GEMINI_API_KEY: "caller",
+      ...Object.fromEntries(LIBPQ.map((name) => [name, "steering"])),
     },
     databaseUrl: "db", directDatabaseUrl: "direct", providerKey: "key", includeNormalize: false,
     deadLetterReportFile: "d.json", reconciliationReportFile: "r.json",
@@ -133,7 +137,7 @@ describe("worker settings", () => {
 
   it("passes on only system variables of the caller", () => {
     expect(env.Path).toBe("x");
-    for (const name of ["NODE_OPTIONS", "OPENAI_API_KEY", "SEARCHAPI_API_KEY", "WORKSPACE_KEY", "SCORING_POLICY"]) {
+    for (const name of ["NODE_OPTIONS", "OPENAI_API_KEY", "SEARCHAPI_API_KEY", "WORKSPACE_KEY", "SCORING_POLICY", ...LIBPQ]) {
       expect(env, name).not.toHaveProperty(name);
     }
     expect(env.GEMINI_API_KEY).toBe("key");

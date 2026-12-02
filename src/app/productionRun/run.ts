@@ -47,6 +47,8 @@ export interface RunDependencies {
   readonly inspectCheckout?: (root: string, commit: string) => void;
   /** Replaces the replay-branch guard, so that a test can run on its own database. */
   readonly approveReplayTarget?: (url: string, identity: ConnectedIdentity, branch: string) => void;
+  /** The direct endpoint of a replay URL; the default removes "pooler" from the host. A test names a second local URL. */
+  readonly directReplayUrl?: (url: string) => string;
   /** The identity read of the checks before and after each pass. */
   readonly readIdentity?: (url: string) => Promise<ConnectedIdentity>;
   /** Modules loaded in the worker BEFORE the network guard: a test's stub provider. The command line cannot set this. */
@@ -212,7 +214,7 @@ function prepare(argv: readonly string[], env: Readonly<Record<string, string | 
     throw new ProductionRunRefusal("--apply needs GEMINI_API_KEY in the environment (the command reads no file for it).");
   }
   const url = args.database.databaseUrl;
-  const connection = { url, directUrl: args.target === "replay" ? directReplayUrl(url) : url };
+  const connection = { url, directUrl: args.target === "replay" ? (dependencies.directReplayUrl ?? directReplayUrl)(url) : url };
   return { args, connection, ratedYesIds, allowedRejects, providerKey };
 }
 
@@ -368,12 +370,12 @@ async function apply(
     }
     log(`  ${countsLine(snapshot.state)}`);
     reasons = [...stopReasons(baseline.state, previous, snapshot.state, allowedRejects), ...workerReasons];
-    previous = snapshot.state;
     // A pass that stopped the run is not the new point of comparison: a resume must meet the same rule again.
     if (reasons.length) {
       outcome = "STOPPED";
       break;
     }
+    previous = snapshot.state;
     writeJson(file("last_state.json"), { pass: passNumber, state: snapshot.state } satisfies LastState);
     const next = passProgress(progress, snapshot.state, claimed, taskTypes);
     progress = next.progress;

@@ -16,6 +16,27 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const DEFAULT_MAX_PASSES = 60;
 
+/**
+ * Parameters of a connection URL that settle nothing about the session. Any other one (above all `options`, which can
+ * set neon.branch_id and other session settings, and a host override) is refused, so that what the connection reports
+ * about itself is the server's word.
+ */
+const PLAIN_URL_PARAMETERS = new Set(["sslmode", "channel_binding", "connect_timeout", "application_name"]);
+
+export function assertPlainConnectionUrl(url: string, variable: string): void {
+  let parameters: string[];
+  try {
+    parameters = [...new URL(url).searchParams.keys()];
+  } catch {
+    throw new ProductionRunRefusal(`${variable} is not a valid URL.`);
+  }
+  const refused = parameters.filter((name) => !PLAIN_URL_PARAMETERS.has(name.toLowerCase()));
+  // Only the name of the parameter is printed, never its value.
+  if (refused.length) {
+    throw new ProductionRunRefusal(`${variable} carries the parameter ${refused[0]!.replace(/[^A-Za-z0-9_.-]/g, "?")}; only ${[...PLAIN_URL_PARAMETERS].join(", ")} are allowed.`);
+  }
+}
+
 export interface RunArguments {
   readonly target: "replay" | "production";
   readonly apply: boolean;
@@ -98,6 +119,7 @@ export function parseRunArguments(argv: readonly string[], env: Readonly<Record<
     if (error instanceof MigrationTargetError) throw new ProductionRunRefusal(error.message);
     throw error;
   }
+  assertPlainConnectionUrl(database.databaseUrl, target === "replay" ? "REPLAY_DATABASE_URL" : "DATABASE_URL_UNPOOLED");
   if (target === "replay") {
     try {
       requireReplayDatabaseUrl(database.databaseUrl);

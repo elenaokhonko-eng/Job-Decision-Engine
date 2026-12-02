@@ -78,12 +78,37 @@ describe("command line", () => {
 
   it.each([
     ["a known production host", `postgres://a:b@${STAGE1_3_STAGING_IDENTITY_EXPECTATIONS.knownProductionHostnames[0]}/neondb`],
-    ["a host override", "postgres://a:b@127.0.0.1/none?host=elsewhere"],
     ["no postgres URL", "https://example.test"],
   ])("refuses a replay URL with %s, without printing it", (_label, url) => {
     const message = refusal(base(), { REPLAY_DATABASE_URL: url });
     expect(message).toContain("not usable for a replay target");
     expect(message).not.toContain("://");
+  });
+
+  it.each([
+    ["options", "options=-c%20neon.branch_id%3Dbr-test-replay"],
+    ["a host override", "host=elsewhere"],
+    ["a host address", "hostaddr=10.0.0.1"],
+    ["a search path", "search_path=public"],
+    ["a mixed-case options", "OPTIONS=-c%20x%3D1"],
+  ])("refuses a connection URL with %s, on both targets, without printing its value", (_label, parameter) => {
+    const url = `postgres://someone:secret-value@127.0.0.1:1/none?sslmode=require&${parameter}`;
+    const message = (argv: string[], environment: Record<string, string>) => {
+      try { parseRunArguments(argv, environment); } catch (error) { return (error as Error).message; }
+      return "accepted";
+    };
+    const replay = message(base(), { ...env, REPLAY_DATABASE_URL: url });
+    const direct = message(
+      base({ target: "production", "expect-branch": KNOWN_PRODUCTION_BRANCH_ID }, ["--confirm-production", `--confirm-workspace=${randomUUID()}`]),
+      { DATABASE_URL_UNPOOLED: url },
+    );
+    expect(replay).toMatch(/^REPLAY_DATABASE_URL carries the parameter /);
+    expect(direct).toMatch(/^DATABASE_URL_UNPOOLED carries the parameter /);
+    for (const text of [replay, direct]) expect(text).not.toMatch(/neon\.branch_id|elsewhere|10\.0\.0\.1|secret-value/);
+  });
+
+  it("accepts the plain parameters of a Neon URL", () => {
+    expect(parseRunArguments(base(), { ...env, REPLAY_DATABASE_URL: `${REPLAY}?sslmode=require&channel_binding=require` })).toMatchObject({ target: "replay" });
   });
 
   const production = (extra: string[], over: Record<string, string | null> = {}) =>

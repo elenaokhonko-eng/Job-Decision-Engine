@@ -3,11 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import pg from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { runProductionRun, type RunDependencies } from "../../app/productionRun/run.js";
 import { KNOWN_PRODUCTION_BRANCH_ID } from "../../db/migrationTarget.js";
-import { isLocalPostgresConnectionString } from "../../db/pgSsl.js";
+import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
 import { STAGE1_3_STAGING_IDENTITY_EXPECTATIONS } from "../../db/stagingDatabaseIdentity.js";
 import { repairProfileEmbeddings } from "../../embeddings/profileEmbeddingRepair.js";
 import { seedEmbeddingSpaces } from "../../embeddings/spaceRegistry.js";
@@ -67,13 +68,31 @@ describe.skipIf(skipReal)("production run on a database", () => {
   let ratedFile: string;
   const idle = idleWorker();
 
-  const connection = (branch: string | null = BRANCH) => {
+  // The branch a connection reports is the database's own setting: the command refuses URLs that could set it.
+  const databaseName = `prodrun_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  const urlOn = (host: string) => {
     const url = new URL(databaseUrl);
-    url.searchParams.set("options", `-c search_path=${s().schemaName},public${branch ? ` -c neon.branch_id=${branch}` : ""}`);
+    url.pathname = `/${databaseName}`;
+    url.hostname = host;
     return url.toString();
   };
-  const environment = (branch: string | null = BRANCH) => ({
-    ...process.env, DATABASE_URL: undefined, REPLAY_DATABASE_URL: connection(branch), REPLAY_BRANCH_ID: undefined,
+  const connection = () => urlOn(new URL(databaseUrl).hostname);
+  /** The same database under another host name: a second URL, as a pooled and a direct endpoint are. */
+  const secondConnection = () => urlOn(new URL(databaseUrl).hostname === "127.0.0.1" ? "localhost" : "127.0.0.1");
+  async function admin<T>(work: (client: pg.Client) => Promise<T>): Promise<T> {
+    const client = new pg.Client(pgConnectionConfig(databaseUrl));
+    await client.connect();
+    try { return await work(client); } finally { await client.end(); }
+  }
+  const setBranch = (branch: string | null) => admin((client) => client.query(
+    branch ? `ALTER DATABASE ${databaseName} SET neon.branch_id = '${branch}'` : `ALTER DATABASE ${databaseName} RESET neon.branch_id`));
+  /** Runs `work` while the database reports `branch` (null: none), then reports the replay branch again. */
+  async function reporting<T>(branch: string | null, work: () => Promise<T>): Promise<T> {
+    await setBranch(branch);
+    try { return await work(); } finally { await setBranch(BRANCH); }
+  }
+  const environment = () => ({
+    ...process.env, DATABASE_URL: undefined, REPLAY_DATABASE_URL: connection(), REPLAY_BRANCH_ID: undefined,
     GEMINI_API_KEY: "dummy-not-a-key",
   });
   const argv = (extra: readonly string[] = [], over: Record<string, string> = {}) => {
@@ -132,7 +151,10 @@ describe.skipIf(skipReal)("production run on a database", () => {
   const removeTasks = () => sql(`DELETE FROM pipeline_tasks WHERE task_key LIKE 'synthetic-%'`);
 
   beforeAll(async () => {
-    stack = await openPipelineStack(databaseUrl, "production_run", 768);
+    await admin((client) => client.query(`CREATE DATABASE ${databaseName}`));
+    stack = await openPipelineStack(connection(), "production_run", 768);
+    await admin((client) => client.query(`ALTER DATABASE ${databaseName} SET search_path = ${s().schemaName}, public`));
+    await setBranch(BRANCH);
     const save = (preferenceDomain: "stage3" | "lane_intent", schemaVersion: string, preferenceValue: unknown) =>
       saveWorkspacePreferenceRevision(s().db, s().ctx, { preferenceDomain, schemaVersion, preferenceValue, activate: true } as never);
     hashes = {
@@ -159,7 +181,10 @@ describe.skipIf(skipReal)("production run on a database", () => {
     // The command runs on its own settings; the fixture's spies stay in this process only.
   }, 300_000);
 
-  afterAll(async () => { await stack?.close(); });
+  afterAll(async () => {
+    await stack?.close();
+    await admin((client) => client.query(`DROP DATABASE IF EXISTS ${databaseName} WITH (FORCE)`));
+  });
   afterEach(() => vi.unstubAllGlobals());
 
   describe("refusals write nothing", () => {
@@ -179,7 +204,7 @@ describe.skipIf(skipReal)("production run on a database", () => {
 
     it.each([["another branch", "br-some-other"], ["no branch id", null]] as const)(
       "on a database that reports %s", async (_label, branch) => {
-        await refused("is not the replay branch", { env: environment(branch) });
+        await reporting(branch, () => refused("is not the replay branch"));
       }, 60_000);
 
     it.skipIf(!skipReal && new URL(databaseUrl).pathname === `/${STAGE1_3_STAGING_IDENTITY_EXPECTATIONS.expectedDatabaseName}`)(
@@ -189,17 +214,17 @@ describe.skipIf(skipReal)("production run on a database", () => {
 
     const productionArgs = (workspaceId: string) => argv(
       ["--confirm-production", `--confirm-workspace=${workspaceId}`], { target: "production", "expect-branch": KNOWN_PRODUCTION_BRANCH_ID });
-    const productionEnv = (branch: string) => ({ ...environment(), REPLAY_DATABASE_URL: undefined, DATABASE_URL_UNPOOLED: connection(branch) });
+    const productionEnv = () => ({ ...environment(), REPLAY_DATABASE_URL: undefined, DATABASE_URL_UNPOOLED: connection() });
 
     it("production on another branch, or with another workspace id", async () => {
-      await refused("is not the production branch", { args: productionArgs(s().ctx.workspaceId), env: productionEnv(BRANCH) });
-      await refused("--confirm-workspace is not the workspace", {
-        args: productionArgs(randomUUID()), env: productionEnv(KNOWN_PRODUCTION_BRANCH_ID),
-      });
+      await refused("is not the production branch", { args: productionArgs(s().ctx.workspaceId), env: productionEnv() });
+      await reporting(KNOWN_PRODUCTION_BRANCH_ID, () => refused("--confirm-workspace is not the workspace", {
+        args: productionArgs(randomUUID()), env: productionEnv(),
+      }));
     }, 60_000);
 
     it("but plans production when branch, confirmations and workspace id agree", async () => {
-      const result = await run(productionArgs(s().ctx.workspaceId), {}, productionEnv(KNOWN_PRODUCTION_BRANCH_ID));
+      const result = await reporting(KNOWN_PRODUCTION_BRANCH_ID, () => run(productionArgs(s().ctx.workspaceId), {}, productionEnv()));
       expect(result.code, result.text).toBe(0);
       expect(result.text).toContain("mode=PLAN target=production");
     }, 60_000);
@@ -439,6 +464,60 @@ describe.skipIf(skipReal)("production run on a database", () => {
       expect(result.code, result.text).toBe(1);
       expect(report(dir).reasons.join()).toContain("after pass 1:");
       expect(passLogs(dir)).toEqual(["pass_1.log"]);
+    }, 60_000);
+
+    // The pooled and the direct endpoint are two connections of the worker: each is read before and after every pass.
+    const READS = { before: 2, after: 3 };
+    it.each([["pooled", 0], ["direct", 1]] as const)("checks the %s connection before and after a pass", async (label, which) => {
+      for (const [phase, call] of [["before pass 1:", READS.before], ["after pass 1:", READS.after]] as const) {
+        const urls = [connection(), secondConnection()];
+        const calls = new Map<string, number>();
+        const dir = logDir();
+        const result = await run([...argv(), ...applying(dir)], {
+          directReplayUrl: () => urls[1]!,
+          readIdentity: async (url) => {
+            const count = (calls.get(url) ?? 0) + 1;
+            calls.set(url, count);
+            return { databaseName, branchId: url === urls[which] && count === call ? "br-some-other" : BRANCH };
+          },
+        });
+        expect([...calls.keys()].sort(), result.text).toEqual([...urls].sort());
+        expect(result.code, result.text).toBe(1);
+        expect(report(dir).reasons.join(), `${phase} on the ${label} connection`).toContain(phase);
+        expect(passLogs(dir)).toEqual(phase.startsWith("before") ? [] : ["pass_1.log"]);
+      }
+    }, 120_000);
+
+    it("does not keep a stopped pass as the state to compare with", async () => {
+      const set = (score: number | null) => sql(`UPDATE canonical_jobs SET recommendation_requirement_score = $2 WHERE id = $1`, [plain.canonicalJobId, score]);
+      const dir = logDir();
+      try {
+        await set(0.5);
+        // Pass 1 is quiet and saved; pass 2 loses the score and stops the run.
+        const first = await run([...argv(), ...applying(dir)], { afterWorker: async (pass) => { if (pass === 2) await set(null); } });
+        expect(first.code, first.text).toBe(1);
+        expect(report(dir).reasons.join()).toContain("requirement score lost without a hard reject");
+        expect(JSON.parse(fs.readFileSync(path.join(dir, "last_state.json"), "utf8")).pass).toBe(1);
+        // The score is still gone, so the same rule must hold again before any pass.
+        const resumed = await run([...argv(), ...applying(dir)]);
+        expect(resumed.code, resumed.text).toBe(1);
+        expect(report(dir).reasons.join()).toContain("before any pass: requirement score lost without a hard reject");
+        expect(passLogs(dir)).toEqual(["pass_1.log", "pass_2.log"]);
+      } finally {
+        await set(null);
+      }
+    }, 120_000);
+
+    it("hides the provider key and the connection strings in what the worker prints", async () => {
+      const dir = logDir();
+      const printing = preload(`console.log("key=" + process.env.GEMINI_API_KEY + " url=" + process.env.DATABASE_URL + " direct=" + process.env.DATABASE_URL_UNPOOLED);
+        console.log("Pipeline task worker summary:", JSON.stringify({ claimed: 0, completed: 0, failed: 0, deadLettered: 0 }, null, 2));
+        process.exit(0);`);
+      const result = await run([...argv(), ...applying(dir, ["--max-passes=1"])], { workerPreloads: [printing] });
+      expect(result.code, result.text).toBe(1);
+      const log = fs.readFileSync(path.join(dir, "pass_1.log"), "utf8");
+      expect(log).toContain("key=<hidden>");
+      expect(log).not.toMatch(/dummy-not-a-key|password|postgres:\/\//);
     }, 60_000);
 
     it("checks the checkout again before every pass", async () => {
