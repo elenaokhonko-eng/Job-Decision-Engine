@@ -333,6 +333,22 @@ Worked example: fit 80, coverage 60, evidence 70, lane 100 gives (80 x 37.5 + 60
 - **Output** is only under `private/review/`. A build writes a job id file and a sealed draft; it writes the sheet and key only when the same-day availability check (`scripts/check_availability_now.ts`) has nothing left to read for the listed jobs. A job confirmed closed leaves the lists and the next one takes its place. A closure the check read from page wording alone (`check_by_hand`) is not confirmed: the job stays, as not verified, and is listed for the coordinator in `private/review/for_coordinator/`.
 - **The sheet is blind:** the stored posting text, in one layout, with no link, saved mark, list or rank. Every posting line is indented, so no posting can break out of its block or answer for the rater. Real links (a scheme, `www.`, short-link and form hosts, e-mail addresses, the job's own addresses and ids) and stored lines that are only job-board status wording are removed; no sentence is dropped. A posting that cleaning would leave empty or cut by more than a small share is left off and counted. The key keeps those encoded. `--reveal` shows links and saved marks for answered jobs only, writes only under `private/review/`, and records those answers so that a later change is warned about. `--score` prints nothing but the unanswered rows until every job is rated; then it applies the pass rule, saved jobs counted (the overall list includes them), and reports what the check dropped. 
 
+### Production run (a command, not a stage)
+
+`scripts/production_run.ts` re-scores one explicitly named database once, from the owner's computer, as rehearsed on 29 November 2026. It adds no stage, state or table: its passes are the pipeline worker above, run with fixed settings.
+
+| Part | Where |
+|---|---|
+| Stop rules (pure) | `src/modules/decision/domain/` |
+| Wiring: arguments, checkout checks, preflight, pass loop, worker settings, network guard | `src/app/productionRun/` |
+| Queries | `src/platform/persistence/decision/` |
+
+- **Target.** `--target replay|production`, no default, with the expected branch id and commit. Production also needs the confirmation flags and workspace id of the migration command. The branch of the connection is compared before and after every pass.
+- **Checkout.** No `.env` or `.env.local`, no uncommitted or untracked change, exactly the given commit, checked again before every pass.
+- **Embeddings only.** Stages `EXTRACT_DETERMINISTIC_REQUIREMENTS`, `APPLY_HARD_GATES`, `PUBLISH_EMBEDDING`, `ROUTE_LANE`, `MATCH_PROFILE_EVIDENCE`, `DECIDE_RECOMMENDATION` (`NORMALIZE_OBSERVATION` only with `--include-normalize`). Quoted extraction off, AI held. The worker may send only the embedding request; any other request ends it and stops the run, a posting page asked by the gate's work-mode read included.
+- **Preflight** (read only; `--plan`, the default, does only this): applied migrations equal the checkout's, one active non-fallback embedding space, every profile fact the matcher compares is embedded, and the active preference revisions are those given.
+- **Stop rules**, compared with the state before the first pass (kept in the log folder, so a resumed run compares with the same state): a new dead letter, more `PROCESSING_ERROR` jobs, a saved or rated-yes job newly hard-rejected and not in the owner's private list, a requirement score lost without a hard reject, a zero check leaving zero (`terminal_outcome_conflict` excepted), provider-task failures (3 or more and over 5 percent), a blocked request, a pass without a worker summary, unreadable state or branch, and counts unchanged for 3 passes while tasks are claimed. A `STOP` file in the log folder pauses between passes.
+
 ## 10. Job states, decisions and status
 
 ### Job states

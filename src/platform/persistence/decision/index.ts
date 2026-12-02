@@ -245,3 +245,5 @@ export async function deleteEndedRematchWaits(
     [workspaceId, canonicalJobIds],
   );
 }
+
+export * from "./rescoreRun.js";
