@@ -539,11 +539,12 @@ describe("command", () => {
   afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
   const privateDir = path.join(root, "private");
   const designFile = path.join(privateDir, "profile", "ranking_design.json");
+  const TARGET = ["--target=replay", "--expect-branch=br-invented-branch"];
   const run = (argv: string[], env: NodeJS.ProcessEnv = {}) =>
-    runReviewListsCommand([`--private-dir=${privateDir}`, ...argv], env, { log: () => undefined });
+    runReviewListsCommand([`--private-dir=${privateDir}`, ...TARGET, ...argv], env, { log: () => undefined });
 
   it("writes only under a directory named private", () => {
-    expect(() => parseReviewListArguments([`--private-dir=${root}`], new Date())).toThrow(/named private/);
+    expect(() => parseReviewListArguments([`--private-dir=${root}`, ...TARGET], new Date())).toThrow(/named private/);
     expect(() => parseReviewListArguments(["--name=../x"], new Date())).toThrow(/--name/);
     expect(() => parseReviewListArguments(["--apply"], new Date())).toThrow(/Unknown/);
   });
@@ -562,8 +563,8 @@ describe("command", () => {
     raw.employer_override.approved = true;
     fs.writeFileSync(designFile, JSON.stringify(raw));
     const env = { DATABASE_URL: "postgres://u:p@localhost:5432/x" };
-    await expect(run([], env)).rejects.toThrow(/REPLAY_BRANCH_ID/);
-    await expect(run([], { ...env, REPLAY_BRANCH_ID: "br-invented-branch" })).rejects.toThrow(/REPLAY_DATABASE_URL is not set/);
+    await expect(run([], env)).rejects.toThrow(/needs REPLAY_DATABASE_URL/);
+    await expect(run([], { ...env, REPLAY_DATABASE_URL: "postgres://u:p@localhost:5432/x" })).rejects.toThrow(/REPLAY_BRANCH_ID/);
   });
 
   it("does not replace a sheet that holds answers, or lists whose links were shown", async () => {
@@ -604,7 +605,10 @@ describe("command", () => {
         };
       },
     };
-    const command = (argv: string[]) => runReviewListsCommand([`--private-dir=${privateDir}`, ...argv], {}, dependencies);
+    const command = (argv: string[]) => runReviewListsCommand(
+      [`--private-dir=${privateDir}`, ...(argv.some((a) => a === "--score" || a === "--reveal") ? [] : TARGET), ...argv],
+      {}, dependencies,
+    );
     const sheetFile = path.join(review, "review_lists_sheet_first.md");
     const keyFile = path.join(review, "review_lists_key_first.json");
     const idsFile = path.join(review, "review_lists_job_ids_first.txt");

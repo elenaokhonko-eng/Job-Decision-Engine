@@ -1,16 +1,28 @@
 /**
- * Wiring of the review-lists command (scripts/build_review_lists.ts). A build writes no sheet while a listed job still
- * awaits today's availability check (the check command's own plan says which). Build reads a replay copy only
- * (REPLAY_DATABASE_URL and REPLAY_BRANCH_ID, the connected branch checked, one READ ONLY transaction) and writes three
- * files under private/review/. Reveal and score read the filled sheet and its key. Only counts are printed: no title,
- * employer, host or setting, and nothing about which job was saved.
+ * Wiring of the review-lists command (scripts/build_review_lists.ts). Build reads the database the caller names
+ * (--target replay|production, no default, and the branch id it must report) and writes only files, under the private
+ * directory given. The session is set read only and every query runs in one READ ONLY transaction; no connection but the
+ * database's own is possible; no environment file is loaded. A database that cannot be identified, or that lacks a
+ * migration of this checkout, is refused. Unless --without-check is given, no sheet is written while a listed job still
+ * awaits today's availability check (the check command's own plan says which). Reveal and score read the filled sheet and
+ * its key and no database. Only counts are printed: no title, employer, host or setting, and nothing about which job was
+ * saved.
  */
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
 import { configPath } from "../config/configPaths.js";
 import { loadStructuredFile } from "../config/structuredLoader.js";
+import {
+  assertExpectedIdentity,
+  directReplayUrl,
+  resolveMigrationTarget,
+  type ConnectedIdentity,
+  type MigrationTargetName,
+  type ResolvedMigrationTarget,
+} from "../db/migrationTarget.js";
 import { pgConnectionConfig } from "../db/pgSsl.js";
 import { OWNER_SAVED_SOURCE_NAMES } from "../services/jobArchiveHardRejectedPolicy.js";
 import { isUnknownEmployerName, normalizePostingUrl } from "../ingestion/postingIdentity.js";
@@ -43,7 +55,7 @@ import {
   type ReviewListRules,
   type RoleKind,
 } from "../modules/decision/index.js";
-import { withReadOnlySession, type SessionQueryable } from "../platform/persistence/index.js";
+import { databaseEndpoint, selectAppliedMigrations, withReadOnlySession, type SessionQueryable } from "../platform/persistence/index.js";
 import { classifyCareerTrack } from "../pipeline/careerTrack.js";
 import { blockedLinkReason, loadJobBoardHosts } from "../ingestion/availabilityCheckLinks.js";
 import { postingRequestUrl } from "../ingestion/jobContentFetcher.js";
@@ -51,8 +63,9 @@ import { detectCustomerFacingDelivery, detectPeopleManagementCore } from "../pip
 import { topKCapabilityScore } from "../pipeline/scoringPolicy.js";
 import { requireApprovedReplayTarget, requireReplayDatabaseUrl } from "../reporting/replayGuard.js";
 import { resolveWorkspaceContext } from "../workspace/context.js";
+import { installNetworkGuard, requireUntrackedOutput, ReviewListsRefusal, type NetworkGuard } from "./reviewListsGuards.js";
 
-export class ReviewListsRefusal extends Error {}
+export { ReviewListsRefusal };
 
 const FALLBACK_KINDS: Readonly<Record<string, RoleKind>> = {
   HANDS_ON_AI_DATA: "DATA_ML",
@@ -100,6 +113,15 @@ export async function loadCompanyIndustryTags(file = configPath("companies.yml")
 
 export interface CommandArguments {
   readonly mode: "build" | "reveal" | "score";
+  /** The database a build reads; null for reveal and score, which read none. */
+  readonly target: MigrationTargetName | null;
+  /** The branch id the connected database must report. */
+  readonly expectBranch: string | null;
+  /** Production only, as for the migration command. */
+  readonly confirmProduction: boolean;
+  readonly confirmWorkspace: string | null;
+  /** Write the lists without waiting for today's availability check, and say so on the sheet. */
+  readonly withoutCheck: boolean;
   readonly privateDir: string;
   readonly designPath: string;
   readonly name: string;
@@ -114,13 +136,17 @@ export interface CommandArguments {
 const singaporeDate = (value: Date): string =>
   new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Singapore", year: "numeric", month: "2-digit", day: "2-digit" }).format(value);
 
+const VALUE_ARGUMENTS = [
+  "private-dir", "design", "name", "seed", "sheet", "key", "revealed", "target", "expect-branch", "confirm-workspace",
+];
+
 export function parseReviewListArguments(argv: readonly string[], now: Date): CommandArguments {
   const values = new Map<string, string>();
   const flags = new Set<string>();
   for (const argument of argv) {
     const [, key, value] = /^--([a-z-]+)(?:=(.*))?$/.exec(argument) ?? [];
-    if (key && value === undefined && (key === "replace" || key === "score" || key === "reveal")) flags.add(key);
-    else if (key && value && ["private-dir", "design", "name", "seed", "sheet", "key", "revealed"].includes(key)) values.set(key, value);
+    if (key && value === undefined && ["replace", "score", "reveal", "without-check", "confirm-production"].includes(key)) flags.add(key);
+    else if (key && value && VALUE_ARGUMENTS.includes(key)) values.set(key, value);
     else throw new ReviewListsRefusal(`Unknown or empty argument: --${key ?? "?"}`);
   }
   const privateDir = path.resolve(values.get("private-dir") ?? "private");
@@ -135,8 +161,27 @@ export function parseReviewListArguments(argv: readonly string[], now: Date): Co
   if (mode !== "build" && !(values.has("sheet") && values.has("key"))) {
     throw new ReviewListsRefusal(`--${mode} needs --sheet=<filled sheet> and --key=<key file>.`);
   }
+  const target = values.get("target") ?? null;
+  const expectBranch = values.get("expect-branch")?.trim() || null;
+  const withoutCheck = flags.has("without-check");
+  if (mode === "build") {
+    if (target !== "replay" && target !== "production") {
+      throw new ReviewListsRefusal("--target=replay or --target=production is required: this command never chooses a database for you.");
+    }
+    if (!expectBranch) throw new ReviewListsRefusal("--expect-branch=<branch id> is required: the branch the database must report.");
+    if (!values.has("private-dir")) throw new ReviewListsRefusal("--private-dir=<your private folder> is required.");
+    // The availability check runs against a replay copy only, so a production sheet could never become final.
+    if (target === "production" && !withoutCheck) {
+      throw new ReviewListsRefusal("--target=production needs --without-check: the availability check does not run against production.");
+    }
+  }
   return {
     mode,
+    target: mode === "build" ? (target as MigrationTargetName) : null,
+    expectBranch,
+    confirmProduction: flags.has("confirm-production"),
+    confirmWorkspace: values.get("confirm-workspace") ?? null,
+    withoutCheck,
     privateDir,
     designPath: path.resolve(values.get("design") ?? path.join(privateDir, "profile", "ranking_design.json")),
     name,
@@ -215,6 +260,7 @@ export function formatReviewSummary(result: ReviewListResult): string {
 }
 
 export interface StoreRequest {
+  readonly withoutCheck: boolean;
   readonly design: RankingDesign;
   readonly companyTags: readonly CompanyIndustryTags[];
   readonly ratedIds: readonly string[];
@@ -230,9 +276,12 @@ export interface StoreResult {
 export interface CommandDependencies {
   readonly log?: (line: string) => void;
   readonly now?: Date;
-  /** Reads the lists from the store; the default is the guarded read-only replay session. */
+  /** Reads the lists from the store; the default is the guarded read-only session on the chosen database. */
   readonly read?: (request: StoreRequest, env: NodeJS.ProcessEnv) => Promise<StoreResult>;
-  /** Replaces the replay-branch check of the real read, so that a test can run it on its own database. */
+  /**
+   * Replaces the replay guard's database-name and host check, so that a test can run the real read on its own database.
+   * The connected branch is compared with --expect-branch whatever this does.
+   */
   readonly approve?: (url: string, identity: Parameters<typeof requireApprovedReplayTarget>[1], branch: string) => void;
 }
 
@@ -253,32 +302,112 @@ export async function uncheckedJobCount(
   });
 }
 
-async function readFromReplay(
+const MIGRATIONS_DIRECTORY = fileURLToPath(new URL("../../migrations/", import.meta.url));
+
+/** Refuses a database that lacks any migration of this checkout: its read models may not be the ones the code reads. */
+export function requireMigrations(applied: readonly string[] | null, directory = MIGRATIONS_DIRECTORY): void {
+  const required = fs.readdirSync(directory).filter((file) => file.endsWith(".sql") && !file.startsWith(".")).sort();
+  if (applied === null) {
+    throw new ReviewListsRefusal("Refusing to run: the database keeps no record of migrations, so it cannot be identified.");
+  }
+  const has = new Set(applied);
+  const missing = required.filter((file) => !has.has(file));
+  if (missing.length) {
+    throw new ReviewListsRefusal(
+      `Refusing to run: this version of the command needs every migration up to ${required.at(-1)}; the database lacks ` +
+      `${missing.join(", ")}. Nothing was written.`,
+    );
+  }
+}
+
+interface ChosenDatabase {
+  readonly url: string;
+  readonly resolved: ResolvedMigrationTarget;
+}
+
+function requireSafeUrl(resolved: ResolvedMigrationTarget): void {
+  if (resolved.target === "replay") {
+    requireReplayDatabaseUrl(resolved.databaseUrl);
+    return;
+  }
+  const url = new URL(resolved.databaseUrl);
+  if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
+    throw new ReviewListsRefusal("Refusing to connect: DATABASE_URL_UNPOOLED is not a postgres URL.");
+  }
+  // The driver lets a query parameter replace the host the URL appears to name.
+  if ([...url.searchParams.keys()].some((key) => /^host(addr)?$/i.test(key))) {
+    throw new ReviewListsRefusal("Refusing to connect: DATABASE_URL_UNPOOLED must not set the host in its query.");
+  }
+}
+
+/**
+ * The connection of the named target, with the rules of the migration command (src/db/migrationTarget.ts): a replay reads
+ * REPLAY_DATABASE_URL and REPLAY_BRANCH_ID only; production reads DATABASE_URL_UNPOOLED only and needs
+ * --confirm-production and --confirm-workspace. DATABASE_URL is never read. --expect-branch must name the same branch.
+ */
+export function chooseDatabase(args: CommandArguments, env: NodeJS.ProcessEnv): ChosenDatabase {
+  const argv = [
+    `--target=${args.target}`,
+    ...(args.confirmProduction ? ["--confirm-production"] : []),
+    ...(args.confirmWorkspace ? [`--confirm-workspace=${args.confirmWorkspace}`] : []),
+  ];
+  let resolved: ResolvedMigrationTarget;
+  try {
+    resolved = resolveMigrationTarget(argv, env);
+    requireSafeUrl(resolved);
+  } catch (error) {
+    // Neither refusal echoes a URL, and a URL that cannot be parsed is not shown either.
+    throw new ReviewListsRefusal(
+      error instanceof TypeError ? "Refusing to run: the database URL is not a valid URL." : (error as Error).message,
+    );
+  }
+  if (args.expectBranch!.toLowerCase() !== resolved.expectedBranchId.toLowerCase()) {
+    throw new ReviewListsRefusal(
+      resolved.target === "production"
+        ? "Refusing to run: --expect-branch is not the known production branch."
+        : "Refusing to run: --expect-branch is not the branch REPLAY_BRANCH_ID names.",
+    );
+  }
+  return { url: resolved.target === "replay" ? directReplayUrl(resolved.databaseUrl) : resolved.databaseUrl, resolved };
+}
+
+async function readFromDatabase(
   request: StoreRequest,
+  args: CommandArguments,
   env: NodeJS.ProcessEnv,
+  network: NetworkGuard,
   approve: NonNullable<CommandDependencies["approve"]> = requireApprovedReplayTarget,
 ): Promise<StoreResult> {
-  const branch = env.REPLAY_BRANCH_ID?.trim();
-  if (!branch) throw new ReviewListsRefusal("REPLAY_BRANCH_ID is not set.");
-  const url = requireReplayDatabaseUrl(env.REPLAY_DATABASE_URL);
+  const { url, resolved } = chooseDatabase(args, env);
+  const connection = pgConnectionConfig(url);
+  // The only endpoint this process may connect to.
+  network.allow(databaseEndpoint(connection));
+  let branch = "";
   const read = await withReadOnlySession(
-    pgConnectionConfig(url),
-    (identity) => {
+    connection,
+    (identity: ConnectedIdentity) => {
       try {
-        approve(url, identity, branch);
+        assertExpectedIdentity(identity, resolved);
+        if (resolved.target === "replay") approve(url, identity, resolved.expectedBranchId);
       } catch {
-        // The guard's own message names the database host, which this command does not print.
-        throw new ReviewListsRefusal("Refusing to run: REPLAY_DATABASE_URL is not the approved replay branch.");
+        // The guards' own messages can name the database host, which this command does not print.
+        throw new ReviewListsRefusal(`Refusing to run: the connected database is not the approved ${resolved.target} branch.`);
       }
+      branch = identity.branchId!;
     },
     async (db) => {
+      requireMigrations(await selectAppliedMigrations(db));
       const workspace = await resolveWorkspaceContext(db as never);
+      if (resolved.confirmWorkspaceId && workspace.workspaceId.toLowerCase() !== resolved.confirmWorkspaceId.toLowerCase()) {
+        throw new ReviewListsRefusal("Refusing to run: --confirm-workspace is not the id of the workspace in this database.");
+      }
       const result = await buildReviewListsFromStore(db, {
         ...request,
         workspaceId: workspace.workspaceId,
         rules: REVIEW_LIST_RULES,
         leadDefinitionSql: loadLeadDefinitionSql(),
       });
+      if (request.withoutCheck) return { result, unchecked: 0 };
       const listed = listedPositions(result.lists).map((position) => position.id);
       return { result, unchecked: await uncheckedJobCount(db, workspace.workspaceId, listed, new Date()) };
     },
@@ -286,7 +415,12 @@ async function readFromReplay(
   return { branch, ...read };
 }
 
-async function build(args: CommandArguments, env: NodeJS.ProcessEnv, dependencies: CommandDependencies): Promise<void> {
+async function build(
+  args: CommandArguments,
+  env: NodeJS.ProcessEnv,
+  dependencies: CommandDependencies,
+  network: NetworkGuard,
+): Promise<void> {
   const log = dependencies.log ?? console.log;
   const now = dependencies.now ?? new Date();
   if (!fs.existsSync(args.designPath)) throw new ReviewListsRefusal("The ranking design file does not exist.");
@@ -294,34 +428,40 @@ async function build(args: CommandArguments, env: NodeJS.ProcessEnv, dependencie
   const design = args.seed ? { ...parsed, lists: { ...parsed.lists, seed: args.seed } } : parsed;
   requireApprovedDesign(design);
   const files = reviewListFiles(args.privateDir, args.name);
+  requireUntrackedOutput(files.directory);
+  requireUntrackedOutput(path.dirname(files.checkByHand));
   // A draft holds what the check has dropped so far. A run on a later day must not silently start another.
-  const unfinished = unfinishedDrafts(files.directory);
+  const unfinished = args.withoutCheck ? [] : unfinishedDrafts(files.directory);
   if (!args.nameGiven && unfinished.length && !unfinished.includes(args.name)) {
     throw new ReviewListsRefusal(`Refusing to start new lists: pass --name=${unfinished.at(-1)} to continue the unfinished draft, or another --name.`);
   }
   requireWritable(files, args.replace);
   const rated = ratedIdsFromReviewFolder(files.directory, files.key);
   const companyTags = await loadCompanyIndustryTags();
-  const request: StoreRequest = { design, companyTags, ratedIds: rated.ids };
+  const request: StoreRequest = { design, companyTags, ratedIds: rated.ids, withoutCheck: args.withoutCheck };
   const { branch, result, unchecked } = dependencies.read
     ? await dependencies.read(request, env)
-    : await readFromReplay(request, env, dependencies.approve);
+    : await readFromDatabase(request, args, env, network, dependencies.approve);
 
   const { lists } = result;
-  const draft = updateDraft(
+  // Without the check there is no draft to keep and no job id file to hand to it.
+  const draft = args.withoutCheck ? EMPTY_DRAFT : updateDraft(
     fs.existsSync(files.draft) ? openDraft(fs.readFileSync(files.draft, "utf8")) : EMPTY_DRAFT,
     lists,
     new Set(result.closedIds),
     new Set(result.postings.map((job) => job.id)),
   );
   fs.mkdirSync(files.directory, { recursive: true });
-  fs.writeFileSync(files.draft, sealDraft(draft), "utf8");
+  if (!args.withoutCheck) fs.writeFileSync(files.draft, sealDraft(draft), "utf8");
   fs.mkdirSync(path.dirname(files.checkByHand), { recursive: true });
   fs.writeFileSync(files.checkByHand, renderCheckByHand(lists, new Set(result.checkByHandIds)), "utf8");
-  fs.writeFileSync(files.jobIds, jobIdOrder(lists, design.lists.seed).map((id) => `${id}\n`).join(""), "utf8");
+  if (!args.withoutCheck) {
+    fs.writeFileSync(files.jobIds, jobIdOrder(lists, design.lists.seed).map((id) => `${id}\n`).join(""), "utf8");
+  }
 
-  log(`branch=${branch} earlier key files=${rated.files} rated ids=${rated.ids.length}`);
-  if (unchecked > 0) {
+  log(`target=${args.target} branch=${branch} earlier key files=${rated.files} rated ids=${rated.ids.length}`);
+  if (args.withoutCheck) log("availability NOT CHECKED for this list: any listed posting may be closed.");
+  if (!args.withoutCheck && unchecked > 0) {
     // A sheet from an earlier, unfilled run would be of other lists.
     for (const stale of [files.sheet, files.key]) fs.rmSync(stale, { force: true });
     // No number: after a drop it would say how many replacements came in.
@@ -335,9 +475,9 @@ async function build(args: CommandArguments, env: NodeJS.ProcessEnv, dependencie
   const key = buildReviewKey(lists, { name: args.name, createdAt: now.toISOString(), seed: design.lists.seed, dropped: draft.dropped });
   // A board stores its slug as the company: the sheet writes the employer's name, as other records do.
   const boardNames = new Map(companyTags.flatMap((company) => company.names.slice(1).map((slug) => [slug.toLowerCase(), company.names[0]!] as const)));
-  fs.writeFileSync(files.sheet, renderReviewSheet(lists, design.lists.seed, boardNames), "utf8");
+  fs.writeFileSync(files.sheet, renderReviewSheet(lists, design.lists.seed, boardNames, { availabilityNotChecked: args.withoutCheck }), "utf8");
   fs.writeFileSync(files.key, `${JSON.stringify(key, null, 2)}\n`, "utf8");
-  log(`wrote ${key.items.length} jobs: review_lists_{sheet,key}_${args.name} under private/review/`);
+  log(`wrote ${key.items.length} jobs: review_lists_{sheet,key}_${args.name} under <private-dir>/review/`);
 }
 
 /** The run a key file belongs to, and that run's files under the private directory: nothing is written anywhere else. */
@@ -353,6 +493,7 @@ const readIfThere = (file: string): string => (fs.existsSync(file) ? fs.readFile
 function reveal(args: CommandArguments, log: (line: string) => void): void {
   const { details } = openReviewKey(fs.readFileSync(args.keyPath!, "utf8"));
   const { name, files } = filesOfKey(args);
+  requireUntrackedOutput(files.directory);
   const sheet = fs.readFileSync(args.sheetPath!, "utf8");
   const record = readIfThere(files.shown);
   const shown = renderReveal(sheet, details, readIfThere(files.revealed), record ? openShownAnswers(record) : {});
@@ -408,7 +549,13 @@ export async function runReviewListsCommand(
 ): Promise<void> {
   const args = parseReviewListArguments(argv, dependencies.now ?? new Date());
   const log = dependencies.log ?? console.log;
-  if (args.mode === "score") score(args, log);
-  else if (args.mode === "reveal") reveal(args, log);
-  else await build(args, env, dependencies);
+  // No mode may reach a job site or a provider: until a build names its database, no connection at all.
+  const network = installNetworkGuard();
+  try {
+    if (args.mode === "score") score(args, log);
+    else if (args.mode === "reveal") reveal(args, log);
+    else await build(args, env, dependencies, network);
+  } finally {
+    network.restore();
+  }
 }

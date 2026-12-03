@@ -315,7 +315,12 @@ Worked example: fit 80, coverage 60, evidence 70, lane 100 gives (80 x 37.5 + 60
 
 ### Review lists (a command, not a stage)
 
-`scripts/build_review_lists.ts` builds lists for the owner to rate, so that a proposed ordering can be tested before it changes anything. It reads a replay copy only, in one read-only transaction, and writes nothing to the database: no job state, decision, read model or table changes, and nothing is rejected. It makes no model call and reads no posting site.
+`scripts/build_review_lists.ts` builds lists for the owner to rate, so that a proposed ordering can be tested before it changes anything. It reads the database the caller names (`--target=replay` or `--target=production`, no default), in one read-only transaction of a read-only session, and writes nothing to the database: no job state, decision, read model or table changes, and nothing is rejected. It makes no model call and reads no posting site.
+
+- **Target** is named with the migration command's rules (`src/db/migrationTarget.ts`): `replay` reads `REPLAY_DATABASE_URL` and `REPLAY_BRANCH_ID` on the direct endpoint; `production` reads `DATABASE_URL_UNPOOLED` and needs `--confirm-production` and `--confirm-workspace`. `DATABASE_URL` and environment files are never read. `--expect-branch` must be the target's branch and the connected database must report it.
+- **Refused:** a database that reports no branch or another one, another workspace (production), or one that lacks any migration of the checkout that runs the command.
+- **Limits:** while the command runs, the process can connect only to the database's host and port. Inside a git repository it writes only under the top-level `private/` folder.
+- **Without the check** (`--without-check`, required for production because the check command runs against a replay copy only): the sheet and key are written at once, no job id file or draft is written, and the sheet says at the top and on every job that availability was not checked. Stored confirmed closures and passed closing dates are still left out.
 
 | Part | Where |
 |---|---|
@@ -323,14 +328,15 @@ Worked example: fit 80, coverage 60, evidence 70, lane 100 gives (80 x 37.5 + 60
 | Candidate loading | `src/modules/decision/handlers/reviewLists.ts` |
 | Queries | `src/platform/persistence/decision/index.ts` |
 | Read-only session | `src/platform/persistence/index.ts` |
-| Wiring, replay guard, files | `src/app/reviewLists.ts` |
+| Wiring, target checks, files | `src/app/reviewLists.ts` |
+| Connection and output limits | `src/app/reviewListsGuards.ts` |
 
 - **The ranking design is profile data.** Role types, statuses, sectors and employer lists are in `private/profile/ranking_design.json`, checked by a strict schema. The repository holds an invented example, `fixtures/ranking_design.example.json`. A missing or invalid design stops the command, and so does an employer override list that is not marked approved. A design that holds no such list overrides no employer.
 - **Sector** is the employer's industry: the design's lists, the industry tags of `config/companies.yml` that the design maps (never a tag that names a function), or words in the employer's name. A job's lane and its posting text do not decide it. Unknown is neutral.
 - **Hard rejections** and jobs the gates have not decided stay out.
 - **Role type** comes from the title, with the career track as a fallback. An unknown role stays in the pool. A "never" role type or sector is only left out of the lists.
 - **Candidates**: live, not a fixture, gate `PASS` or `NEEDS_VERIFICATION` (an unknown fact never excludes: the sheet names what is not confirmed, from the latest gate decision's codes), the full posting text (`v_job_content_state`, the rule under which no job is decided), with a link, not a lead (`v_job_lead_state`; on a database without migration 123 the same view bodies are read from the migration's text and run as query expressions, creating nothing), not known `CLOSED` and with no passed closing date awaiting a re-check (`v_job_availability_current`), and not rated in an earlier key file under `private/review/`. Records of one posting are collapsed; a posting rated, removed, known closed or with a passed closing date under any record (archived ones included) stays out, and one saved under any record is marked saved. An unknown employer decides nothing.
-- **Output** is only under `private/review/`. A build writes a job id file and a sealed draft; it writes the sheet and key only when the same-day availability check (`scripts/check_availability_now.ts`) has nothing left to read for the listed jobs. A job confirmed closed leaves the lists and the next one takes its place. A closure the check read from page wording alone (`check_by_hand`) is not confirmed: the job stays, as not verified, and is listed for the coordinator in `private/review/for_coordinator/`.
+- **Output** is only under `private/review/`. A build with the check writes a job id file and a sealed draft; it writes the sheet and key only when the same-day availability check (`scripts/check_availability_now.ts`) has nothing left to read for the listed jobs. A job confirmed closed leaves the lists and the next one takes its place. A closure the check read from page wording alone (`check_by_hand`) is not confirmed: the job stays, as not verified, and is listed for the coordinator in `private/review/for_coordinator/`.
 - **The sheet is blind:** the stored posting text, in one layout, with no link, saved mark, list or rank. Every posting line is indented, so no posting can break out of its block or answer for the rater. Real links (a scheme, `www.`, short-link and form hosts, e-mail addresses, the job's own addresses and ids) and stored lines that are only job-board status wording are removed; no sentence is dropped. A posting that cleaning would leave empty or cut by more than a small share is left off and counted. The key keeps those encoded. `--reveal` shows links and saved marks for answered jobs only, writes only under `private/review/`, and records those answers so that a later change is warned about. `--score` prints nothing but the unanswered rows until every job is rated; then it applies the pass rule, saved jobs counted (the overall list includes them), and reports what the check dropped. 
 
 ### Production run (a command, not a stage)

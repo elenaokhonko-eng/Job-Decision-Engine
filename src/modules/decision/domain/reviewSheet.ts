@@ -56,13 +56,20 @@ const COMMENT_LABEL = "Comment:";
  */
 const POSTING_INDENT = "    ";
 
-function sheetBlock(job: PoolJob, n: number, boardNames: ReadonlyMap<string, string>): string[] {
+export interface SheetOptions {
+  /** The list was written without today's availability check: said at the top and on every job alike. */
+  readonly availabilityNotChecked?: boolean;
+}
+
+function sheetBlock(job: PoolJob, n: number, boardNames: ReadonlyMap<string, string>, options: SheetOptions): string[] {
   const links = job.sourceLinks;
   const content = [
     `Title:     ${headerLine(job.title, links).toLowerCase()}`,
     `Company:   ${sheetCompany(job.company, boardNames, links)}`,
     `Location:  ${sheetLocation(job.location, links)}`,
     `Work mode: ${sheetWorkMode(job.workMode)}`,
+    // The same words on every job, so they say nothing about any of them.
+    ...(options.availabilityNotChecked ? ["Availability: not checked for this list"] : []),
     // The only words on the sheet that come from a decision: the missing facts, and nothing about the list or the job.
     ...(job.unconfirmed.length ? [`Not confirmed: ${job.unconfirmed.join("; ")}`] : []),
     "",
@@ -80,7 +87,12 @@ function sheetBlock(job: PoolJob, n: number, boardNames: ReadonlyMap<string, str
   ];
 }
 
-export function renderReviewSheet(lists: ReviewLists, seed: string, boardNames: ReadonlyMap<string, string> = new Map()): string {
+export function renderReviewSheet(
+  lists: ReviewLists,
+  seed: string,
+  boardNames: ReadonlyMap<string, string> = new Map(),
+  options: SheetOptions = {},
+): string {
   return [
     "# Review sheet: would you apply?",
     "",
@@ -88,7 +100,10 @@ export function renderReviewSheet(lists: ReviewLists, seed: string, boardNames: 
     "A comment is optional. Do not change anything else. Links to the posting are shown only after you have answered.",
     "A company's own web address may still appear in a posting.",
     "",
-    ...sheetJobs(lists, seed).flatMap((job, index) => sheetBlock(job, index + 1, boardNames)),
+    ...(options.availabilityNotChecked
+      ? ["**Availability was not checked for this list: any posting here may be closed. Open it before you act on it.**", ""]
+      : []),
+    ...sheetJobs(lists, seed).flatMap((job, index) => sheetBlock(job, index + 1, boardNames, options)),
   ].join("\n");
 }
 

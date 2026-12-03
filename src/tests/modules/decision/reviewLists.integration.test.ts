@@ -446,10 +446,10 @@ describe.skipIf(skipReal)("review lists on the read models", () => {
       fs.writeFileSync(designFile, JSON.stringify(raw));
       // The test database reports no branch and is not the approved database: only the guard stops the read.
       await expect(runReviewListsCommand(
-        [`--private-dir=${privateDir}`, `--design=${designFile}`],
+        [`--private-dir=${privateDir}`, `--design=${designFile}`, "--target=replay", "--expect-branch=br-invented-branch"],
         { REPLAY_DATABASE_URL: databaseUrl, REPLAY_BRANCH_ID: "br-invented-branch" },
         { log: () => undefined },
-      )).rejects.toThrow("Refusing to run: REPLAY_DATABASE_URL is not the approved replay branch.");
+      )).rejects.toThrow("Refusing to run: the connected database is not the approved replay branch.");
       expect(fs.existsSync(path.join(privateDir, "review"))).toBe(false);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -559,12 +559,14 @@ describe.skipIf(skipReal)("review lists on the read models", () => {
       fs.mkdirSync(privateDir, { recursive: true });
       fs.writeFileSync(designFile, JSON.stringify(raw));
       const url = new URL(databaseUrl);
-      url.searchParams.set("options", `-c search_path=${schema},public`);
+      // A local server reports whatever branch id the session is given.
+      url.searchParams.set("options", `-c search_path=${schema},public -c neon.branch_id=br-invented-branch`);
       const output: string[] = [];
       const command = (argv: string[]) => runReviewListsCommand(
-        [`--private-dir=${privateDir}`, `--design=${designFile}`, "--name=real", ...argv],
+        [`--private-dir=${privateDir}`, `--design=${designFile}`, "--name=real", "--target=replay",
+          "--expect-branch=br-invented-branch", ...argv],
         { REPLAY_DATABASE_URL: url.toString(), REPLAY_BRANCH_ID: "br-invented-branch" },
-        // The replay-branch check is replaced for this local database only; it has its own test above.
+        // The database-name and host check is replaced for this local database only; it has its own test above.
         { log: (line) => output.push(line), approve: () => undefined },
       );
       const sheet = path.join(privateDir, "review", "review_lists_sheet_real.md");
