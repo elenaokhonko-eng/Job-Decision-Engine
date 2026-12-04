@@ -6,6 +6,7 @@ import dotenv from "dotenv";
 import { runMigrations } from "../../db/migrate.js";
 import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
 import { ModelRateLimitedError } from "../../services/modelCallResilience.js";
+import { DECIDER_VERSION } from "../../pipeline/deciderVersion.js";
 import { enqueuePipelineTask } from "../../tasks/pipelineTasks.js";
 import {
   runPipelineStageTaskWorker,
@@ -14,6 +15,7 @@ import {
 import { parsePipelineWorkerConcurrency } from "../../tasks/pipelineWorkerLanes.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
 import { COMPLETE_TEST_POSTING_DESCRIPTION, insertCompletePostingEvidence } from "../fixtures/completePostingEvidence.js";
+import { openAiWorkForSuite, TEST_SCORE_POLICY } from "../fixtures/aiWorkSwitch.js";
 
 dotenv.config();
 dotenv.config({ path: ".env.local" });
@@ -56,9 +58,10 @@ async function createDecisionJobs(
     const canonical = await db().query<{ id: string }>(
       `INSERT INTO canonical_jobs (
          workspace_id, company_name, normalized_title, canonical_url, location_summary,
-         workplace_type, employment_type, processing_state, processing_status
+         workplace_type, employment_type, processing_state, processing_status, recommendation_requirement_score,
+         recommendation_score_policy
        ) VALUES ($1, $2, 'Concurrency Fixture Role', $3, 'Remote', 'REMOTE', 'FULL_TIME',
-         'ROUTING_DEFERRED', 'ROUTING_DEFERRED')
+         'ROUTING_DEFERRED', 'ROUTING_DEFERRED', 0.8, '${TEST_SCORE_POLICY}')
        RETURNING id::text AS id`,
       [workspace().workspaceId, `Concurrency Fixture ${index}`, `https://concurrency.example.test/${crypto.randomUUID()}`],
     );
@@ -122,6 +125,19 @@ function deciderProbe(behaviour: (jobVersionId: string, client: pg.Pool | pg.Poo
            AND version.id = $1::uuid`,
         [jobVersionId],
       );
+      // A decider that completes writes a decision for the version: the worker's completion guard requires one.
+      await client.query(
+        `WITH snapshot AS (
+           INSERT INTO workspace_policy_snapshots (workspace_id, snapshot_hash, resolved_snapshot)
+           SELECT version.workspace_id, 'snapshot-' || gen_random_uuid()::text, '{}'::jsonb FROM job_versions version WHERE version.id = $1::uuid
+           RETURNING id, workspace_id)
+         INSERT INTO deterministic_decisions (workspace_id, canonical_job_id, job_version_id, policy_snapshot_id, decision_hash, decision_json,
+                                              recommendation_eligibility, recommendation_outcome, decider_version)
+         SELECT version.workspace_id, version.canonical_job_id, version.id, snapshot.id, 'decision-' || gen_random_uuid()::text,
+                '{}'::jsonb, 'INELIGIBLE', 'SKIP', $2
+           FROM job_versions version, snapshot WHERE version.id = $1::uuid`,
+        [jobVersionId, DECIDER_VERSION],
+      );
       return { updated: 1, decisionsInserted: 0, errors: 0, policySnapshotId: "fixture", policySnapshotHash: "fixture" };
     } finally {
       inFlight -= 1;
@@ -167,6 +183,8 @@ describe("parsePipelineWorkerConcurrency", () => {
     }
   });
 });
+
+openAiWorkForSuite();
 
 describe.skipIf(skipReal)("pipeline stage worker lanes (PostgreSQL)", () => {
   beforeAll(async () => {

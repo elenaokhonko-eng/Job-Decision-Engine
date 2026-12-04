@@ -231,8 +231,27 @@ describe.skipIf(skipReal)("status buckets and technical-error support actions (P
     const summary = ApplicationWorkspaceSummarySchema.parse(summaryRows.rows[0]);
     expect(summary).toMatchObject({ rejected_count: 1, unmatched_count: 1, removed_count: 1, rejected_unmatched_count: 3 });
 
-    const countRows = await pool.query(streamlitQuery("STATUS_BUCKET_COUNTS_QUERY"), [ctx.workspaceId]);
-    const counts = JobStatusBucketCountsSchema.parse(countRows.rows[0]);
+    // The dashboard counts the bucket rows itself (one read for the counts and their passed-date marks).
+    const countRows = await pool.query<{ status_bucket: string; job_count: number; passed_count: number }>(
+      streamlitQuery("STATUS_BUCKET_COUNTS_QUERY"), [[skipped.canonicalJobId], ctx.workspaceId]);
+    expect(countRows.rows.filter((row) => row.passed_count > 0)).toMatchObject([{ status_bucket: "SKIP", passed_count: 1 }]);
+    const viewRows = await pool.query(`SELECT * FROM v_job_status_bucket_counts_scoped WHERE workspace_id = $1`, [ctx.workspaceId]);
+    const counts = JobStatusBucketCountsSchema.parse(viewRows.rows[0]);
+    for (const [field, value] of Object.entries(counts)) {
+      if (field === "workspace_id" || field === "total_jobs") continue;
+      const bucket = field.replace(/_count$/, "").toUpperCase();
+      expect(countRows.rows.find((row) => row.status_bucket === bucket)?.job_count ?? 0, field).toBe(value);
+    }
+    expect(countRows.rows.reduce((total, row) => total + row.job_count, 0)).toBe(counts.total_jobs);
+
+    // Each dashboard count is marked from rows the app loads; they must be the rows the summary view counts.
+    const shortlist = (await pool.query(streamlitQuery("SHORTLIST_READ_MODEL_QUERY"), [ctx.workspaceId, 5000])).rows;
+    expect(shortlist.filter((row) => row.pipeline_display_category === "PROCESSING_AUTOMATICALLY"))
+      .toHaveLength(summary.processing_count);
+    expect(shortlist.filter((row) => row.recommendation_outcome === "SKIP")).toHaveLength(summary.skip_count);
+    expect(shortlist.reduce((total, row) => total
+      + Math.max(row.technical_error_count ?? 0, row.processing_state === "PROCESSING_ERROR" ? 1 : 0), 0))
+      .toBe(summary.technical_errors);
     expect(counts.total_jobs).toBe(summary.total_jobs);
     expect(counts).toMatchObject({
       rejected_count: 1, unmatched_count: 1, removed_count: 1, processing_count: 2,

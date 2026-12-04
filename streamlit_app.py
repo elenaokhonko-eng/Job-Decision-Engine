@@ -19,8 +19,11 @@ from streamlit_application_workflow import (
 from streamlit_archive import render_archive_hold_form, render_archive_jobs
 from streamlit_database import read_only_database_ssl_options
 from streamlit_formatters import as_number, format_percent, format_score, format_signal
-from streamlit_formatters import format_career_track, safe_http_url
+from streamlit_formatters import awaiting_rematch_label, format_career_track, safe_http_url
+from streamlit_formatters import CLOSING_DATE_MARK, closing_date_passed_label, count_past_closing_date
 from streamlit_job_review import (
+    LEAD_LABEL,
+    lead_job_ids,
     CATEGORY_OPTIONS,
     CLOSED_OUT_CATEGORY_BUCKETS,
     DEFAULT_CATEGORY_INDEX,
@@ -30,13 +33,17 @@ from streamlit_job_review import (
     SERVER_PAGED_CATEGORIES,
     VERIFY_THEN_APPLY_CATEGORY,
     apply_now_exclusion_summary,
+    degree_asked_for_label,
     escape_markdown,
     filter_by_sidebar,
     job_eligibility,
     job_outcome,
+    low_confidence_label,
     page_count,
+    ranking_sort_key,
     review_option_label,
     review_selector_options,
+    role_signal_labels,
     string_list,
     unresolved_readiness_checks,
     verification_action_applies,
@@ -57,6 +64,8 @@ from streamlit_workspace_contracts import (
     validate_ranked_job_row,
     validate_review_row,
     validate_status_bucket_counts,
+    status_bucket_counts_row,
+    APPLIED_STATUSES,
     validate_status_bucket_row,
     validate_support_issue_row,
     validate_track_row,
@@ -205,6 +214,9 @@ def _read_model_query(query, params):
         connection.close()
 
 
+# Shown wherever a list is sorted by the composite overall rank (Apply Now, Top 10). No weights are described here.
+OVERALL_RANK_NOTE = "Overall rank is a combined rank: requirement fit after downranks plus other inputs."
+
 SHORTLIST_READ_MODEL_QUERY = """
     SELECT
       s.canonical_job_id,
@@ -268,8 +280,17 @@ SHORTLIST_READ_MODEL_QUERY = """
       s.user_action_category,
       s.user_action_status,
       s.technical_error_count,
-      s.pipeline_display_category
+      s.pipeline_display_category,
+      r.ranking_score,
+      r.raw_match_score,
+      r.score_policy,
+      r.degree_asked_for,
+      r.role_signals,
+      r.evidence_confidence
     FROM v_canonical_shortlist_actions_scoped s
+    LEFT JOIN v_job_ranking_scoped r
+      ON r.workspace_id = s.workspace_id
+     AND r.canonical_job_id = s.canonical_job_id
     LEFT JOIN v_application_readiness_current readiness
       ON readiness.workspace_id = s.workspace_id
      AND readiness.canonical_job_id = s.canonical_job_id
@@ -277,6 +298,21 @@ SHORTLIST_READ_MODEL_QUERY = """
     WHERE s.workspace_id = %s
     ORDER BY s.observed_at DESC NULLS LAST, s.canonical_job_id DESC
     LIMIT %s
+"""
+
+AWAITING_REMATCH_QUERY = """
+    SELECT canonical_job_id::text AS canonical_job_id, waiting_since
+    FROM v_job_awaiting_rematch
+    WHERE workspace_id = %s
+"""
+
+# Jobs whose closing date has passed with no re-check confirming them open since (migration 125). All, the status
+# buckets and the counts keep showing them under the stored outcome, with a mark. Each count's mark is taken
+# from the rows that count counts.
+CLOSING_DATE_PASSED_QUERY = """
+    SELECT canonical_job_id::text AS canonical_job_id
+    FROM v_job_availability_current
+    WHERE workspace_id = %s AND availability_closing_date_passed
 """
 
 REJECTED_READ_MODEL_QUERY = """
@@ -313,14 +349,16 @@ APPLICATION_WORKSPACE_SUMMARY_QUERY = """
     LIMIT 1
 """
 
-# One status bucket per current job (migration 112); the bucket counts sum to total_jobs.
+# One status bucket per current job (migration 112); the bucket counts sum to total_jobs. Counted from the bucket
+# rows so that one read gives each count and how many of the counted jobs have a passed closing date.
+# Parameters: the passed-date job ids, then the workspace.
 STATUS_BUCKET_COUNTS_QUERY = """
-    SELECT workspace_id, total_jobs, apply_now_count, review_awaiting_ai_count,
-           review_evaluated_not_ready_count, track_count, needs_verification_count,
-           processing_count, skip_count, technical_error_count, rejected_count,
-           unmatched_count, removed_count
-    FROM v_job_status_bucket_counts_scoped
+    SELECT status_bucket,
+           COUNT(*)::int AS job_count,
+           COUNT(*) FILTER (WHERE canonical_job_id = ANY(%s::uuid[]))::int AS passed_count
+    FROM v_job_status_buckets_scoped
     WHERE workspace_id = %s
+    GROUP BY status_bucket
 """
 
 # Rejected, Unmatched and Removed rows, newest first, paged by the read model.
@@ -435,13 +473,13 @@ TOP_TEN_READY_QUERY = """
 """
 
 APPLY_NOW_JOBS_QUERY = """
-    SELECT workspace_id, canonical_job_id, job_version_id, title, company,
+    SELECT jobs.workspace_id, jobs.canonical_job_id, jobs.job_version_id, title, company,
            canonical_url, source, location, workplace_type, employment_type,
            description, gate_status, rejection_codes, gate_evidence_quotes,
            primary_lane, secondary_lanes, lane_confidence, priority_score,
            deterministic_match_score, deterministic_match_coverage,
-           processing_state, processing_status, recommendation_eligibility,
-           recommendation_outcome, recommendation_requirement_score,
+           processing_state, processing_status, jobs.recommendation_eligibility,
+           jobs.recommendation_outcome, recommendation_requirement_score,
            recommendation_coverage_score, recommendation_evidence_completeness,
            recommendation_decided_at, nd_friendly_score, politics_stress_score,
            sensory_overload_index, next_action, strategic_value, evaluation_summary,
@@ -459,7 +497,9 @@ APPLY_NOW_JOBS_QUERY = """
            current_readiness.readiness_status,
            current_readiness.readiness_fingerprint, current_readiness.readiness_expires_at,
            current_readiness.readiness_reason_codes, current_readiness.availability_status,
-           current_readiness.availability_recheck_at
+           current_readiness.availability_recheck_at,
+           r.ranking_score, r.raw_match_score, r.score_policy, r.degree_asked_for,
+           r.role_signals, r.evidence_confidence
     FROM v_apply_now_jobs_stage3_scoped AS jobs
     LEFT JOIN LATERAL (
       SELECT application_readiness, readiness_status, readiness_fingerprint, readiness_expires_at,
@@ -470,10 +510,15 @@ APPLY_NOW_JOBS_QUERY = """
         AND readiness.job_version_id::text = jobs.job_version_id::text
       LIMIT 1
     ) AS current_readiness ON TRUE
+    -- Stored adjusted score and role-shape evidence (migration 121). LEFT JOIN: a job the decider
+    -- has not scored yet stays listed, with a NULL ranking_score that sorts last.
+    LEFT JOIN v_job_ranking_scoped AS r
+      ON r.workspace_id = jobs.workspace_id
+     AND r.canonical_job_id = jobs.canonical_job_id
     WHERE jobs.workspace_id = %s
     ORDER BY overall_rank_score DESC NULLS LAST,
-             CASE recommendation_outcome WHEN 'PRIORITY' THEN 0 ELSE 1 END,
-             deterministic_match_score DESC NULLS LAST,
+             CASE jobs.recommendation_outcome WHEN 'PRIORITY' THEN 0 ELSE 1 END,
+             r.ranking_score DESC NULLS LAST,
              observed_at DESC NULLS LAST
     LIMIT 5000
 """
@@ -499,7 +544,39 @@ VERIFY_THEN_APPLY_JOBS_QUERY = """
            jobs.blocked_task_count,
            current_readiness.application_readiness,
            current_readiness.readiness_status,
-           current_readiness.readiness_reason_codes
+           current_readiness.readiness_reason_codes,
+           r.ranking_score, r.raw_match_score, r.score_policy, r.degree_asked_for,
+           r.role_signals, r.evidence_confidence
+    FROM v_canonical_shortlist_scoped AS jobs
+    JOIN v_application_readiness_current AS current_readiness
+      ON current_readiness.workspace_id = jobs.workspace_id
+     AND current_readiness.canonical_job_id = jobs.canonical_job_id
+     AND current_readiness.job_version_id::text = jobs.job_version_id::text
+    LEFT JOIN v_job_ranking_scoped AS r
+      ON r.workspace_id = jobs.workspace_id
+     AND r.canonical_job_id = jobs.canonical_job_id
+    WHERE jobs.workspace_id = %s
+      AND jobs.gate_status = 'NEEDS_VERIFICATION'
+      AND jobs.processing_state = 'MATCHED'
+      AND jobs.recommendation_eligibility = 'VERIFY'
+      AND jobs.recommendation_outcome = 'REVIEW'
+      AND current_readiness.readiness_status = 'NEEDS_VERIFICATION'
+      -- A passed closing date hides the job until a re-check (migration 125); the count query says how many.
+      AND NOT EXISTS (
+        SELECT 1 FROM v_job_availability_current AS hidden
+        WHERE hidden.workspace_id = jobs.workspace_id
+          AND hidden.canonical_job_id = jobs.canonical_job_id
+          AND hidden.availability_closing_date_passed
+      )
+    ORDER BY r.ranking_score DESC NULLS LAST,
+             jobs.recommendation_coverage_score DESC NULLS LAST,
+             jobs.lane_confidence DESC NULLS LAST,
+             jobs.observed_at DESC NULLS LAST
+    LIMIT 5000
+"""
+
+VERIFY_HIDDEN_BY_CLOSING_DATE_COUNT_QUERY = """
+    SELECT COUNT(*)::int AS awaiting_count
     FROM v_canonical_shortlist_scoped AS jobs
     JOIN v_application_readiness_current AS current_readiness
       ON current_readiness.workspace_id = jobs.workspace_id
@@ -511,12 +588,12 @@ VERIFY_THEN_APPLY_JOBS_QUERY = """
       AND jobs.recommendation_eligibility = 'VERIFY'
       AND jobs.recommendation_outcome = 'REVIEW'
       AND current_readiness.readiness_status = 'NEEDS_VERIFICATION'
-    ORDER BY jobs.deterministic_match_score DESC NULLS LAST,
-             jobs.recommendation_requirement_score DESC NULLS LAST,
-             jobs.recommendation_coverage_score DESC NULLS LAST,
-             jobs.lane_confidence DESC NULLS LAST,
-             jobs.observed_at DESC NULLS LAST
-    LIMIT 5000
+      AND EXISTS (
+        SELECT 1 FROM v_job_availability_current AS hidden
+        WHERE hidden.workspace_id = jobs.workspace_id
+          AND hidden.canonical_job_id = jobs.canonical_job_id
+          AND hidden.availability_closing_date_passed
+      )
 """
 
 TRACK_JOBS_QUERY = """
@@ -537,7 +614,9 @@ TRACK_JOBS_QUERY = """
            current_readiness.readiness_status,
            current_readiness.readiness_fingerprint, current_readiness.readiness_expires_at,
            current_readiness.readiness_reason_codes, current_readiness.availability_status,
-           current_readiness.availability_recheck_at
+           current_readiness.availability_recheck_at,
+           r.ranking_score, r.raw_match_score, r.score_policy, r.degree_asked_for,
+           r.role_signals, r.evidence_confidence
     FROM v_track_jobs_scoped AS jobs
     LEFT JOIN LATERAL (
       SELECT application_readiness, readiness_status, readiness_fingerprint, readiness_expires_at,
@@ -548,6 +627,9 @@ TRACK_JOBS_QUERY = """
         AND readiness.job_version_id::text = jobs.job_version_id::text
       LIMIT 1
     ) AS current_readiness ON TRUE
+    LEFT JOIN v_job_ranking_scoped AS r
+      ON r.workspace_id = jobs.workspace_id
+     AND r.canonical_job_id = jobs.canonical_job_id
     -- Same single read-model statement of "currently open" as Review (migration 114). A Track job
     -- whose posting is not confirmed open leaves this list and is counted by
     -- TRACK_AWAITING_AVAILABILITY_COUNT_QUERY, so list plus count equal every TRACK job.
@@ -557,7 +639,7 @@ TRACK_JOBS_QUERY = """
      AND availability.job_version_id::text = jobs.job_version_id::text
      AND availability.availability_current
     WHERE jobs.workspace_id = %s
-    ORDER BY jobs.deterministic_match_score DESC NULLS LAST, jobs.observed_at DESC NULLS LAST
+    ORDER BY r.ranking_score DESC NULLS LAST, jobs.observed_at DESC NULLS LAST
     LIMIT 5000
 """
 
@@ -603,7 +685,9 @@ REVIEW_JOBS_QUERY = """
              WHERE apply_now.workspace_id = jobs.workspace_id
                AND apply_now.canonical_job_id = jobs.canonical_job_id
                AND apply_now.job_version_id::text = jobs.job_version_id::text
-           ) AS in_apply_now
+           ) AS in_apply_now,
+           r.ranking_score, r.raw_match_score, r.score_policy, r.degree_asked_for,
+           r.role_signals, r.evidence_confidence
     FROM v_canonical_shortlist_scoped AS jobs
     LEFT JOIN LATERAL (
       SELECT application_readiness, readiness_status, readiness_fingerprint, readiness_expires_at,
@@ -614,6 +698,9 @@ REVIEW_JOBS_QUERY = """
         AND readiness.job_version_id::text = jobs.job_version_id::text
       LIMIT 1
     ) AS current_readiness ON TRUE
+    LEFT JOIN v_job_ranking_scoped AS r
+      ON r.workspace_id = jobs.workspace_id
+     AND r.canonical_job_id = jobs.canonical_job_id
     -- One read-model statement of "currently open" (migration 114). A job whose posting
     -- is not confirmed open leaves this list and is counted by
     -- REVIEW_AWAITING_AVAILABILITY_COUNT_QUERY, so list plus count equal every REVIEW job.
@@ -624,8 +711,7 @@ REVIEW_JOBS_QUERY = """
      AND availability.availability_current
     WHERE jobs.workspace_id = %s
       AND jobs.recommendation_outcome = 'REVIEW'
-    ORDER BY jobs.deterministic_match_score DESC NULLS LAST,
-             jobs.recommendation_requirement_score DESC NULLS LAST,
+    ORDER BY r.ranking_score DESC NULLS LAST,
              jobs.observed_at DESC NULLS LAST
     LIMIT 5000
 """
@@ -640,6 +726,32 @@ REVIEW_AWAITING_AVAILABILITY_COUNT_QUERY = """
     WHERE jobs.workspace_id = %s
       AND jobs.recommendation_outcome = 'REVIEW'
       AND NOT COALESCE(availability.availability_current, FALSE)
+"""
+
+# LinkedIn is never requested, so a lapsed job whose re-check link is on LinkedIn (v_job_recheck_link, the link the
+# re-check would read) stays hidden until a saved-jobs export. These are the ranked outcomes the lists would show if
+# the posting were confirmed open; a confirmed closure is not "lapsed". A passed closing date is counted apart: only
+# a re-check supersedes it, so an export does not bring that job back.
+LINKEDIN_LAPSED_HIDDEN_COUNT_QUERY = """
+    SELECT COUNT(*) FILTER (WHERE NOT COALESCE(availability.availability_closing_date_passed, FALSE))::int
+             AS awaiting_count,
+           COUNT(*) FILTER (WHERE COALESCE(availability.availability_closing_date_passed, FALSE))::int
+             AS closing_date_count
+    FROM v_canonical_shortlist_scoped AS jobs
+    JOIN v_job_recheck_link AS recheck
+      ON recheck.workspace_id = jobs.workspace_id
+     AND recheck.canonical_job_id = jobs.canonical_job_id
+     AND recheck.job_version_id::text = jobs.job_version_id::text
+     AND recheck.linkedin_link
+    LEFT JOIN v_job_availability_current AS availability
+      ON availability.workspace_id = jobs.workspace_id
+     AND availability.canonical_job_id = jobs.canonical_job_id
+     AND availability.job_version_id::text = jobs.job_version_id::text
+    WHERE jobs.workspace_id = %s
+      AND jobs.recommendation_outcome IN ('PRIORITY', 'REVIEW', 'TRACK')
+      AND jobs.processing_state NOT IN ('HARD_REJECTED', 'MANUALLY_REMOVED')
+      AND NOT COALESCE(availability.availability_current, FALSE)
+      AND NOT COALESCE(availability.availability_confirmed_closed, FALSE)
 """
 
 APPLICATIONS_READ_MODEL_QUERY = """
@@ -792,13 +904,13 @@ def _active_workspace_id():
         connection.close()
 
 
-def fetch_status_bucket_counts():
-    """Per-workspace status-bucket counts from v_job_status_bucket_counts_scoped."""
+def fetch_status_bucket_counts(passed_ids):
+    """(status-bucket counts, {status_bucket: how many of its jobs are in passed_ids}) from one read."""
     workspace_id = _active_workspace_id()
-    rows = _read_model_query(STATUS_BUCKET_COUNTS_QUERY, (workspace_id,))
-    if not rows:
-        raise RuntimeError("No status bucket counts are available for this workspace.")
-    return _validate_workspace_rows(rows, workspace_id, validate_status_bucket_counts)[0]
+    rows = _read_model_query(STATUS_BUCKET_COUNTS_QUERY, (sorted(passed_ids), workspace_id))
+    counts = status_bucket_counts_row(rows, workspace_id)
+    validate_status_bucket_counts(counts, workspace_id)
+    return counts, {str(row["status_bucket"]): int(row["passed_count"]) for row in rows}
 
 
 def fetch_status_bucket_jobs(status_bucket, limit=PAGE_SIZE, offset=0):
@@ -845,6 +957,25 @@ def fetch_verify_then_apply_jobs():
         connection.close()
     rows = _read_model_query(VERIFY_THEN_APPLY_JOBS_QUERY, (workspace_id,))
     return _validate_workspace_rows(rows, workspace_id, validate_verify_then_apply_row)
+
+
+def fetch_verify_hidden_by_closing_date_count():
+    connection = _open_read_only_connection()
+    try:
+        workspace_id = _read_model_workspace_id(connection)
+    finally:
+        connection.close()
+    rows = _read_model_query(VERIFY_HIDDEN_BY_CLOSING_DATE_COUNT_QUERY, (workspace_id,))
+    return int(rows[0]["awaiting_count"]) if rows else 0
+
+
+def fetch_linkedin_lapsed_hidden_counts():
+    """(hidden until an export, hidden by a passed closing date) LinkedIn jobs."""
+    workspace_id = _active_workspace_id()
+    rows = _read_model_query(LINKEDIN_LAPSED_HIDDEN_COUNT_QUERY, (workspace_id,))
+    if not rows:
+        return 0, 0
+    return int(rows[0]["awaiting_count"]), int(rows[0]["closing_date_count"])
 
 
 def fetch_review_jobs():
@@ -896,6 +1027,16 @@ def fetch_applications_from_read_model(limit=250):
         connection.close()
     rows = _read_model_query(APPLICATIONS_READ_MODEL_QUERY, (workspace_id, user_id, limit))
     return _validate_workspace_rows(rows, workspace_id, validate_application_row, user_id)
+
+
+def fetch_lead_job_ids(canonical_job_ids):
+    """Return which of these jobs are leads (see ``streamlit_job_review.lead_job_ids``)."""
+    connection = _open_read_only_connection()
+    try:
+        workspace_id = _read_model_workspace_id(connection)
+    finally:
+        connection.close()
+    return lead_job_ids(_read_model_query, workspace_id, canonical_job_ids)
 
 
 def fetch_document_selection(application_record_id):
@@ -977,6 +1118,38 @@ def fetch_company_culture_evidence(workspace_company_id):
         (workspace_id, workspace_company_id, 100),
     )
     return _validate_workspace_rows(rows, workspace_id, validate_company_culture_evidence_row)
+
+
+def fetch_awaiting_rematch():
+    """Jobs that keep a stored score while they wait for a re-match, as {canonical_job_id: waiting_since}."""
+    connection = _open_read_only_connection()
+    try:
+        workspace_id = _read_model_workspace_id(connection)
+    finally:
+        connection.close()
+    rows = _read_model_query(AWAITING_REMATCH_QUERY, (workspace_id,))
+    return {str(row["canonical_job_id"]): row["waiting_since"] for row in rows}
+
+
+def fetch_closing_date_passed():
+    """Ids of the jobs with a passed closing date."""
+    workspace_id = _active_workspace_id()
+    rows = _read_model_query(CLOSING_DATE_PASSED_QUERY, (workspace_id,))
+    return {str(row["canonical_job_id"]) for row in rows}
+
+
+def closing_date_mark(job):
+    return closing_date_passed_label(str(job.get("canonical_job_id")) in closing_date_ids)
+
+
+def past_closing_date_among(rows):
+    """How many distinct jobs of a loaded list have a passed closing date."""
+    return len({str(row.get("canonical_job_id")) for row in rows or ()} & closing_date_ids)
+
+
+def awaiting_mark(job):
+    job_id = str(job.get("canonical_job_id"))
+    return awaiting_rematch_label(job_id in awaiting_rematch, awaiting_rematch.get(job_id))
 
 
 def fetch_jobs_from_postgres_read_model():
@@ -1794,9 +1967,24 @@ if database_problem:
 # Fetch data
 jobs_list = fetch_jobs_from_db()
 rejected_jobs_audit = fetch_rejected_jobs_from_db()
+try:
+    awaiting_rematch = fetch_awaiting_rematch()
+except Exception as exc:
+    awaiting_rematch = {}
+    st.error(f"The awaiting re-match mark is unavailable, so a stored result may be shown unmarked: {exc}")
+try:
+    closing_date_ids = fetch_closing_date_passed()
+except Exception as exc:
+    closing_date_ids = set()
+    st.error(f"The passed closing date mark is unavailable, so a job and a count may be shown unmarked: {exc}")
 
 for job in jobs_list:
     eligibility, outcome, req_score, cov_score, evidence_completeness = derive_deterministic_recommendation(job)
+    # A job that waits for a re-match keeps its stored result: the "still processing" placeholder must not hide it.
+    if str(job.get("canonical_job_id")) in awaiting_rematch and job.get("recommendation_outcome"):
+        eligibility, outcome = job.get("recommendation_eligibility"), job.get("recommendation_outcome")
+        req_score, cov_score = job.get("recommendation_requirement_score"), job.get("recommendation_coverage_score")
+        evidence_completeness = job.get("recommendation_evidence_completeness")
     job["decision_eligibility"] = eligibility
     job["decision_outcome"] = outcome
     job["decision_requirement_score"] = req_score
@@ -2065,23 +2253,10 @@ else:
     processing_count = application_workspace_summary["processing_count"]
 
 try:
-    status_bucket_counts = fetch_status_bucket_counts()
+    status_bucket_counts, closing_date_buckets = fetch_status_bucket_counts(closing_date_ids)
 except Exception as exc:
-    status_bucket_counts = None
+    status_bucket_counts, closing_date_buckets = None, {}
     st.sidebar.error(f"Status bucket counts are unavailable: {exc}")
-
-st.sidebar.subheader("Application workspace")
-for metric_label, metric_value in metric_values.items():
-    st.sidebar.metric(metric_label, metric_value)
-
-st.sidebar.subheader("Passed the gates, not in Apply Now yet")
-for metric_label, metric_value in bucket_metrics(status_bucket_counts, IN_BETWEEN_BUCKETS):
-    st.sidebar.metric(metric_label, metric_value)
-
-st.sidebar.subheader("Closed out")
-for metric_label, metric_value in closed_out_values.items():
-    st.sidebar.metric(metric_label, metric_value)
-render_status_help()
 
 try:
     top_ten_ready_jobs = fetch_top_ten_ready_jobs()
@@ -2090,10 +2265,69 @@ except Exception as exc:
     st.error(f"Top 10 Ranked is unavailable: {exc}")
 
 try:
+    apply_now_jobs = fetch_apply_now_jobs()
+except Exception as exc:
+    apply_now_jobs = None
+    st.error(f"Apply Now is unavailable: {exc}")
+
+try:
     application_records = fetch_applications_from_read_model()
 except Exception as exc:
     application_records = None
     st.error(f"Application tracker is unavailable: {exc}")
+
+# Every count says how many of the counted jobs have a passed closing date. The mark comes from the rows the count
+# counts, never from another list or bucket that is only named alike.
+applied_records = (
+    None
+    if application_records is None
+    else [record for record in application_records if record.get("application_status") in APPLIED_STATUSES]
+)
+processing_jobs = [job for job in jobs_list if job.get("pipeline_display_category") == "PROCESSING_AUTOMATICALLY"]
+# Categories without an entry carry no mark: Verify then apply, Review and Track list no passed-date job, and the
+# Archive list is not marked.
+category_passed = {
+    "Top 10": past_closing_date_among(top_ten_ready_jobs),
+    "Apply Now": past_closing_date_among(apply_now_jobs),
+    "Processing": past_closing_date_among(processing_jobs),
+    "Applied": past_closing_date_among(applied_records),
+    # The stored outcome, as the summary view counts it; decision_outcome may hold a display placeholder.
+    "Skip": past_closing_date_among([job for job in jobs_list if job.get("recommendation_outcome") == "SKIP"]),
+    **{label: closing_date_buckets.get(bucket, 0) for label, bucket in CLOSED_OUT_CATEGORY_BUCKETS.items()},
+    "All": sum(closing_date_buckets.values()),
+}
+# The sidebar number is of errors, not of jobs: the same expression as v_application_workspace_summary_scoped.
+technical_errors_passed = sum(
+    max(int(job.get("technical_error_count") or 0), int(job.get("processing_state") == "PROCESSING_ERROR"))
+    for job in jobs_list
+    if str(job.get("canonical_job_id")) in closing_date_ids
+)
+sidebar_passed = {
+    "Top 10 Ready": category_passed["Top 10"],
+    "Apply Now": category_passed["Apply Now"],
+    "Applied": category_passed["Applied"],
+    "Technical Errors": technical_errors_passed,
+}
+closed_out_values = {
+    label: count_past_closing_date(value, category_passed[label]) for label, value in closed_out_values.items()
+}
+processing_count = count_past_closing_date(processing_count, category_passed["Processing"])
+
+st.sidebar.subheader("Application workspace")
+for metric_label, metric_value in metric_values.items():
+    st.sidebar.metric(metric_label, count_past_closing_date(metric_value, sidebar_passed[metric_label]))
+
+st.sidebar.subheader("Passed the gates, not in Apply Now yet")
+for (field, _label), (metric_label, metric_value) in zip(
+    IN_BETWEEN_BUCKETS, bucket_metrics(status_bucket_counts, IN_BETWEEN_BUCKETS)
+):
+    bucket_key = field.removesuffix("_count").upper()
+    st.sidebar.metric(metric_label, count_past_closing_date(metric_value, closing_date_buckets.get(bucket_key, 0)))
+
+st.sidebar.subheader("Closed out")
+for metric_label, metric_value in closed_out_values.items():
+    st.sidebar.metric(metric_label, metric_value)
+render_status_help()
 
 application_by_job = None
 if application_records is not None:
@@ -2220,6 +2454,7 @@ with tab_dashboard:
     st.header("Application command centre")
     st.caption("PRIORITY = strongest opportunity; REVIEW = apply after review; TRACK = more fit evidence needed; SKIP = completed negative decision.")
     st.markdown("## Top 10 — apply first")
+    st.caption(f"Sorted by overall rank, highest first. {OVERALL_RANK_NOTE}")
 
     if top_ten_ready_jobs is None:
         st.error("Ranked opportunities could not be loaded from the current ranking read model.")
@@ -2261,6 +2496,10 @@ with tab_dashboard:
                     f"Interaction burden: {format_percent(ranked_job.get('interaction_burden_score'))} · "
                     f"Strategic value: {format_percent(ranked_job.get('strategic_value_score'))}"
                 )
+                if closing_date_mark(ranked_job):
+                    st.warning(closing_date_mark(ranked_job))
+                if awaiting_mark(ranked_job):
+                    st.warning(awaiting_mark(ranked_job))
                 st.caption(
                     f"Decision: {ranked_job.get('recommendation_outcome')} · "
                     f"{ranked_job.get('evaluation_summary') or 'No concise evaluation summary is available.'}"
@@ -2383,7 +2622,39 @@ with tab_dashboard:
         except Exception as exc:
             category_count = None
             st.error(f"Archive count is unavailable: {exc}")
-    st.subheader(f"{workspace_category} ({category_count if category_count is not None else 'unavailable'})")
+    category_label = count_past_closing_date(
+        category_count if category_count is not None else "unavailable",
+        category_passed.get(workspace_category, 0),
+    )
+    st.subheader(f"{workspace_category} ({category_label})")
+    # Shown on every category: these jobs are missing from the lists, so no one list can carry the number.
+    try:
+        linkedin_lapsed, linkedin_closing_date = fetch_linkedin_lapsed_hidden_counts()
+    except Exception as exc:
+        linkedin_lapsed = linkedin_closing_date = None
+        st.error(f"The count of lapsed LinkedIn jobs is unavailable: {exc}")
+    if linkedin_lapsed is not None:
+        closing_date_note = (
+            f" {linkedin_closing_date} more have a passed closing date and stay hidden even after an export."
+            if linkedin_closing_date
+            else ""
+        )
+        st.caption(
+            "LinkedIn jobs hidden from Top 10, Apply Now, Review and Track until your next saved-jobs export: "
+            f"{linkedin_lapsed}.{closing_date_note} LinkedIn is never requested automatically; unsaved LinkedIn "
+            "jobs and manual links are not in that export."
+        )
+    if workspace_category == VERIFY_THEN_APPLY_CATEGORY:
+        try:
+            closing_date_hidden = fetch_verify_hidden_by_closing_date_count()
+        except Exception as exc:
+            closing_date_hidden = None
+            st.error(f"The count of verification jobs hidden by a passed closing date is unavailable: {exc}")
+        if closing_date_hidden:
+            st.caption(
+                f"{closing_date_hidden} more job(s) are hidden because their closing date has passed "
+                "(awaiting availability re-check)."
+            )
     if workspace_category == REVIEW_CATEGORY:
         try:
             awaiting_recheck = fetch_review_awaiting_availability_count()
@@ -2425,9 +2696,9 @@ with tab_dashboard:
             category_rows = fetch_archive_jobs(page_size, category_offset)
             archive_operations_status = fetch_archive_operational_status()
         elif workspace_category == "Top 10":
-            category_rows = fetch_top_ten_ready_jobs()
+            category_rows = top_ten_ready_jobs
         elif workspace_category == "Apply Now":
-            category_rows = fetch_apply_now_jobs()
+            category_rows = apply_now_jobs
         elif workspace_category == VERIFY_THEN_APPLY_CATEGORY:
             category_rows = verification_jobs
         elif workspace_category == REVIEW_CATEGORY:
@@ -2435,19 +2706,13 @@ with tab_dashboard:
         elif workspace_category == "Track":
             category_rows = track_jobs
         elif workspace_category == "Applied":
-            category_rows = None if application_records is None else [
-                record for record in application_records
-                if record.get("application_status") in (
-                    "APPLIED", "ASSESSMENT", "SUBMITTED", "FOLLOW_UP", "INTERVIEW",
-                    "OFFER", "REJECTED", "WITHDRAWN"
-                )
-            ]
+            category_rows = applied_records
         elif workspace_category in CLOSED_OUT_CATEGORY_BUCKETS:
             category_rows = fetch_status_bucket_jobs(
                 CLOSED_OUT_CATEGORY_BUCKETS[workspace_category], page_size, category_offset
             )
         elif workspace_category == "Processing":
-            category_rows = [job for job in jobs_list if job.get("pipeline_display_category") == "PROCESSING_AUTOMATICALLY"]
+            category_rows = processing_jobs
         elif workspace_category == "Skip":
             category_rows = [job for job in jobs_list if job.get("decision_outcome") == "SKIP"]
         else:
@@ -2484,10 +2749,6 @@ with tab_dashboard:
             category_rows = [job for job in category_rows if job.get("canonical_job_id") in global_job_ids]
         filtered_jobs = category_rows
 
-    processing_jobs = [
-        job for job in jobs_list
-        if job.get("pipeline_display_category") == "PROCESSING_AUTOMATICALLY"
-    ]
     support_issues_error = None
     try:
         support_issues = fetch_support_issues()
@@ -2505,6 +2766,7 @@ with tab_dashboard:
                     "Company": job.get("company"),
                     "State": job.get("processing_state"),
                     "Reason": job.get("current_artifact_reason") or "Automatic pipeline work",
+                    "Closing date": closing_date_mark(job),
                 }
                 for job in processing_jobs[:100]
             ], width="stretch")
@@ -2523,7 +2785,10 @@ with tab_dashboard:
         )
 
     support_job_count = support_issue_job_count(support_issues)
-    support_count_label = support_job_count if support_job_count is not None else "unavailable"
+    support_count_label = count_past_closing_date(
+        support_job_count if support_job_count is not None else "unavailable",
+        past_closing_date_among(support_issues),
+    )
     with st.expander(f"🛠️ Technical errors requiring support ({support_count_label})", expanded=False):
         st.caption(
             "Operational failures, never career decisions. Each row offers the actions that can "
@@ -2532,7 +2797,11 @@ with tab_dashboard:
         if support_issues is None:
             st.error(f"Technical errors are unavailable from the read model: {support_issues_error}")
         else:
-            render_support_issues(support_issues, api_request, api_configured=bool(get_api_base_url()))
+            render_support_issues(
+                [{**issue, "closing_date_mark": closing_date_mark(issue)} for issue in support_issues],
+                api_request,
+                api_configured=bool(get_api_base_url()),
+            )
 
     # Interactive search filters inside the main tab
     search_col1, search_col2 = st.columns(2)
@@ -2568,24 +2837,19 @@ with tab_dashboard:
                 "ROUTING_DEFERRED": 7,
             }.get(status, 99)
 
-            match_score = as_number(j.get("deterministic_match_score"))
-            match_sort = -(match_score if match_score is not None else -1)
-
             priority_score = as_number(j.get("priority_score"))
             priority_sort = -(priority_score if priority_score is not None else -1)
             rank_score = as_number(j.get("overall_rank_score"))
             rank_sort = -(rank_score if rank_score is not None else -1)
             rank_missing = 1 if rank_score is None else 0
 
-            return (rank_missing, rank_sort, outcome_rank, eligibility_rank, status_rank, match_sort, priority_sort)
+            return (rank_missing, rank_sort, outcome_rank, eligibility_rank, status_rank, ranking_sort_key(j), priority_sort)
 
         if workspace_category in SELF_SOURCED_CATEGORIES:
             sorted_filtered_jobs = sorted(
                 filtered_jobs,
                 key=lambda job: (
-                    as_number(job.get("deterministic_match_score")) is None,
-                    -(as_number(job.get("deterministic_match_score")) or 0),
-                    -(as_number(job.get("recommendation_requirement_score")) or 0),
+                    ranking_sort_key(job),
                     -(as_number(job.get("recommendation_coverage_score")) or 0),
                     job.get("observed_at") or "",
                 ),
@@ -2633,9 +2897,13 @@ with tab_dashboard:
         else:
             st.subheader(f"{workspace_category} opportunities")
             if workspace_category == VERIFY_THEN_APPLY_CATEGORY:
-                st.caption("Sorted by deterministic profile-match score. These jobs have a current match and decision, but stay out of READY and document generation until the open workability question is resolved.")
+                st.caption("Sorted by the stored adjusted match score (highest first, unscored last). These jobs have a current match and decision, but stay out of READY and document generation until the open workability question is resolved.")
             elif workspace_category == REVIEW_CATEGORY:
-                st.caption("Every current REVIEW decision, sorted by deterministic profile-match score. Each card says why the job is, or is not, also in Apply Now.")
+                st.caption("Every current REVIEW decision, sorted by the stored adjusted match score (highest first, unscored last). Each card says why the job is, or is not, also in Apply Now.")
+            elif workspace_category in ("Apply Now", "Top 10"):
+                st.caption(f"Sorted by overall rank, highest first. {OVERALL_RANK_NOTE} Ties: decision outcome, pipeline status, then the adjusted match score.")
+            elif workspace_category in ("Track", "All", "Processing", "Skip"):
+                st.caption("Grouped by decision and pipeline status, then the stored adjusted match score (highest first, unscored last).")
         if workspace_category == "Archive":
             pass
         elif not active_jobs and not rejected_jobs:
@@ -2664,8 +2932,13 @@ with tab_dashboard:
                     else:
                         badge_style = "📌"
                     
-                    with st.expander(f"{badge_style} {escape_markdown(title)} — {escape_markdown(company)} ({escape_markdown(status)})"):
+                    past_date = f" · {CLOSING_DATE_MARK}" if closing_date_mark(job) else ""
+                    with st.expander(f"{badge_style} {escape_markdown(title)} — {escape_markdown(company)} ({escape_markdown(status)}){past_date}"):
                         st.text(f"Decision: {outcome} ({eligibility}) | Gate: {gate_status}")
+                        if closing_date_mark(job):
+                            st.warning(closing_date_mark(job))
+                        if awaiting_mark(job):
+                            st.warning(awaiting_mark(job))
                         if workspace_category == REVIEW_CATEGORY:
                             st.text(apply_now_exclusion_summary(job))
                         verification_action = verification_action_applies(job, workspace_category)
@@ -2699,15 +2972,29 @@ with tab_dashboard:
                         else:
                             st.markdown("**Verification Link:** N/A")
 
-                        match_score = job.get("deterministic_match_score")
                         coverage = job.get("deterministic_match_coverage")
-                        match_str = format_score(match_score)
+                        adjusted_str = format_percent(job.get("ranking_score"), fraction=True)
+                        overall_rank_text = (
+                            f"**Overall rank:** `{format_score(job.get('overall_rank_score'))}` (list order) | "
+                            if job.get("overall_rank_score") is not None
+                            else ""
+                        )
+                        raw_str = format_score(job.get("raw_match_score"))
                         cov_str = format_percent(coverage)
 
                         evidence_pct = job.get("decision_evidence_completeness")
                         evidence_str = format_percent(evidence_pct, fraction=True, decimals=0)
 
-                        st.markdown(f"**Deterministic match:** `{match_str}` | **Coverage:** `{cov_str}` | **Evidence completeness:** `{evidence_str}`")
+                        st.markdown(f"{overall_rank_text}**Adjusted match:** `{adjusted_str}` | **Raw match:** `{raw_str}` (display only) | **Coverage:** `{cov_str}` | **Evidence completeness:** `{evidence_str}`")
+
+                        ranking_flags = [
+                            label for label in (degree_asked_for_label(job), low_confidence_label(job)) if label
+                        ]
+                        if ranking_flags:
+                            st.markdown(" | ".join(f"**{flag}**" for flag in ranking_flags))
+                        role_labels = role_signal_labels(job)
+                        if role_labels:
+                            st.markdown("**Role signals:** " + " | ".join(role_labels))
 
                         aut = job.get("nd_friendly_score")
                         pol = job.get("politics_stress_score")
@@ -2781,14 +3068,18 @@ with tab_dashboard:
             if rejected_jobs:
                 st.markdown("---")
                 is_search_active = bool(search_title or search_company or search_query)
-                with st.expander(f"🔴 View Rejected/Discarded Listings ({len(rejected_jobs)} jobs)", expanded=is_search_active):
+                rejected_label = count_past_closing_date(len(rejected_jobs), past_closing_date_among(rejected_jobs))
+                with st.expander(f"🔴 View Rejected/Discarded Listings ({rejected_label} jobs)", expanded=is_search_active):
                     # Limit rendering of rejected popovers to top 50 to prevent severe browser lag
                     display_limit = 50
                     for idx, job in enumerate(rejected_jobs[:display_limit]):
                         company = job.get("company", "Unknown")
                         title = job.get("title", "Job Title")
                         
-                        with st.popover(f"🔴 {title} — {company}"):
+                        past_date = f" · {CLOSING_DATE_MARK}" if closing_date_mark(job) else ""
+                        with st.popover(f"🔴 {title} — {company}{past_date}"):
+                            if closing_date_mark(job):
+                                st.warning(closing_date_mark(job))
                             st.markdown(f"**Source Board:** `{job.get('source')}`")
                             url = safe_http_url(job.get("canonical_url"))
                             if url:
@@ -2838,7 +3129,8 @@ with tab_dashboard:
             selected_key = st.selectbox(
                 f"Select a job to review ({len(review_options)} in {workspace_category})",
                 list(review_options),
-                format_func=lambda key: review_option_label(review_options[key]),
+                format_func=lambda key: review_option_label(review_options[key])
+                + (f" · {CLOSING_DATE_MARK}" if closing_date_mark(review_options[key]) else ""),
                 key=f"review_job_selector_{workspace_category}",
             )
             job_to_show = review_options.get(selected_key)
@@ -2848,6 +3140,8 @@ with tab_dashboard:
                 f"#### Selected: **{escape_markdown(job_to_show.get('title') or 'Untitled role')}** "
                 f"at *{escape_markdown(job_to_show.get('company') or 'Unknown company')}*"
             )
+            if closing_date_mark(job_to_show):
+                st.warning(closing_date_mark(job_to_show))
             url = safe_http_url(job_to_show.get("canonical_url"))
             if url:
                 st.markdown(f"🔗 [View Posting]({url})")
@@ -2869,7 +3163,6 @@ with tab_dashboard:
             if job_outcome(job_to_show) == "REVIEW":
                 st.text(apply_now_exclusion_summary(job_to_show))
 
-            match_score = job_to_show.get("deterministic_match_score")
             coverage = job_to_show.get("deterministic_match_coverage")
             evidence_pct = job_to_show.get("decision_evidence_completeness")
             if evidence_pct is None:
@@ -2877,7 +3170,8 @@ with tab_dashboard:
 
             metric_a, metric_b, metric_c = st.columns(3)
             with metric_a:
-                st.metric("Deterministic Match", format_score(match_score))
+                st.metric("Adjusted match", format_percent(job_to_show.get("ranking_score"), fraction=True))
+                st.caption(f"Raw match (display only): {format_score(job_to_show.get('raw_match_score'))}")
             with metric_b:
                 st.metric("Match Coverage", format_percent(coverage))
             with metric_c:
@@ -2969,12 +3263,22 @@ with tab_applications:
         st.info("No application records yet. Add a current Apply Now job to your tracker from the ranked list.")
     else:
         st.caption("Status changes are written through the managed API and recorded as append-only application events.")
+        try:
+            saved_lead_ids = fetch_lead_job_ids([record["canonical_job_id"] for record in application_records])
+        except Exception as exc:
+            saved_lead_ids = set()
+            st.warning(f"Lead labels are unavailable: {exc}")
         tracker_rows = [
             {
                 "Company": record.get("company"),
                 "Role": record.get("title"),
                 "Status": record.get("application_status"),
-                "Recommendation": record.get("recommendation_outcome"),
+                "Recommendation": " · ".join(
+                    part
+                    for part in (record.get("recommendation_outcome"), awaiting_mark(record), closing_date_mark(record))
+                    if part
+                ),
+                "Listing": LEAD_LABEL if str(record.get("canonical_job_id")) in saved_lead_ids else "",
                 "Rank context": "Current job version" if record.get("is_current_job_version") else "Historical job version",
                 "CV": record.get("cv_document_status") or "NOT_GENERATED",
                 "Cover letter": record.get("cover_letter_document_status") or "NOT_GENERATED",
@@ -3218,7 +3522,8 @@ with tab_cv:
         st.info("No canonical shortlist jobs with version IDs are currently available.")
     else:
         def _job_label(j):
-            return f"{j.get('company')} - {j.get('title')} [{j.get('processing_state')}] ({str(j.get('job_version_id'))[:8]})"
+            past_date = f" · {CLOSING_DATE_MARK}" if closing_date_mark(j) else ""
+            return f"{j.get('company')} - {j.get('title')} [{j.get('processing_state')}] ({str(j.get('job_version_id'))[:8]}){past_date}"
 
         options = {_job_label(j): j for j in eligible_jobs}
         selected_label = st.selectbox("Select canonical job/version", list(options.keys()))
@@ -3227,6 +3532,10 @@ with tab_cv:
         st.markdown(f"**Canonical Job ID:** {selected_job.get('canonical_job_id')}")
         st.markdown(f"**Job Version ID:** {selected_job.get('job_version_id')}")
         st.markdown(f"**Company:** {selected_job.get('company')} | **Role:** {selected_job.get('title')}")
+        if closing_date_mark(selected_job):
+            st.warning(closing_date_mark(selected_job))
+        if awaiting_mark(selected_job):
+            st.warning(awaiting_mark(selected_job))
         url = safe_http_url(selected_job.get("canonical_url"))
         if url:
             st.markdown(f"🔗 [View Posting]({url})")

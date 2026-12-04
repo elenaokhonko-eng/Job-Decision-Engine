@@ -1170,7 +1170,7 @@ export function assessLaneIntentPreference(
 }
 
 // "finance" is a role family ("Finance Manager", "Head of Finance") but not when it names the
-// product's domain ("Technical Product Lead - AI Finance App"), so the domain forms are skipped.
+// product's domain ("Engineering Product Owner - AI Finance App"), so the domain forms are skipped.
 const NON_TECHNICAL_ROLE_FAMILY = /\b(?:sales|business\s+development|account\s+(?:executive|manager|cto)|customer\s+success|counselor|social\s+worker|people\s+(?:partner|business)|human\s+resources|hr\b|brand(?:s)?|marketing|(?<!\b(?:ai|digital|decentralised|decentralized|embedded|open)\s)finance(?!\s+(?:app|apps|application|applications|platform|platforms|technology|tech|data|product|products|engineering)\b)|fp\s*&\s*a|accounting|tax|designer|design\s+director|art\s+director|leather|investigator|recruiter|talent|operations?)\b/i;
 
 /** Investigator titles are the approved function of INVESTIGATIONS_ENFORCEMENT and nowhere else. */
@@ -1242,7 +1242,7 @@ export function hasNonTechnicalProjectSubject(title: string, scopeText: string):
  *  - the title names a security function and no AI/ML work ("Security Engineer", "AppSec Lead");
  *  - the scope describes security work: at least CYBERSECURITY_CONTENT_MIN_SIGNALS distinct security
  *    phrases and more of them than distinct AI/ML engineering phrases. This catches a title like
- *    "Staff Software Engineer (AI Engineer)" whose duties are threat detection and vulnerability work,
+ *    "Principal Platform Developer (AI Engineer)" whose duties are threat detection and vulnerability work,
  *    while an ML role that merely mentions security keeps its lane.
  * Never invents a verdict from missing text: an empty scope with a non-security title is not cybersecurity.
  */
@@ -1637,7 +1637,7 @@ export const LANE_SCOPE_TEXT_MAX_CHARS = 12000;
 const EMPLOYER_BOILERPLATE_PHRASES = /\b(?<!\b(?:a|an|the|leading|digital|online|global|regional|national|largest)\s)(?:(?:comprehensive|private|family|group)\s+)?(?:health(?:care)?|medical|dental|vision|life)\s+(?:insurance|coverage|cover|benefits?|plans?|care\s+(?:benefits?|plans?|coverage))\b(?!\s+(?:company|companies|provider|providers|products?|platform|platforms|carrier|carriers|business|businesses|market|markets|industry|sector|claims?|policies|policy|members?|customers|payers?|products))|\bmental\s+health\b|\bhealth\s+(?:and|&)\s+(?:well-?being|wellness|safety)\b|\b(?:occupational|employee)\s+health\b|\b(?:wellness|well-?being)\s+(?:programs?|programmes?|benefits?|allowance|stipend|days?)\b|\b(?:group|staff|employee)\s+insurance\b|\b(?:recruitment|recruiting|hiring|job|employment)\s+(?:fraud|scams?)\b|\b(?:medical|health)\s+(?:condition|conditions|status|leave|history)\b|\bgenetic\s+information\b|\bwork[- ]life\b|\bcustomer\s+care\b/gi;
 
 /**
- * A benefits enumeration ("benefit offerings such as medical, dental, and flexible time off",
+ * A benefits enumeration ("benefit offerings such as medical, dental and leave",
  * "healthcare, 401(k) and paid time off") names perks, not the role's sector, even when no
  * "insurance" or "coverage" follows the health word. The clause around a perk marker is
  * removed, bounded to 160 characters either side so a list without punctuation cannot erase
@@ -1669,8 +1669,8 @@ const OTHER_INDUSTRY = /\b(?:finance|financial\s+services|banking|insurance|paym
 
 /**
  * Removes lists of industries ("serves the defense, space, healthcare, and energy sectors";
- * "critical infrastructure including medical devices, power grids and telecommunication
- * networks"). A health word in such a list says whom the employer serves, not that the work
+ * "equipment sold into mining, medical devices
+ * and aerospace"). A health word in such a list says whom the employer serves, not that the work
  * is about a healthcare system. A list of health terms alone ("clinicians, nurses and
  * patients") is kept.
  */
@@ -1972,6 +1972,18 @@ export function routeLaneCandidates(input: LaneRoutingInput): LaneRoutingResult 
     processingStatus: noActiveLaneMatch ? "UNMATCHED" : "LANE_ROUTED",
   };
 }
+
+/**
+ * A job the matcher has already finished with (alias-free: the canonical_jobs row being updated). A route
+ * that keeps such a job in a lane records the lane decision and leaves its state alone: setting it back to
+ * LANE_ROUTED strands it, because the follow-up match task of the same identity has already completed. An
+ * UNMATCHED job with routing_disposition ROUTED was parked by the matcher, not by the router.
+ */
+const MATCHED_OR_LATER_SQL = `(
+  COALESCE(processing_state, processing_status) IN
+    ('MATCHED', 'QUEUED_FOR_AI', 'DEFERRED_BUDGET', 'EVALUATING', 'AI_EVALUATED', 'EVALUATED', 'NEEDS_MANUAL_REVIEW')
+  OR (COALESCE(processing_state, processing_status) = 'UNMATCHED' AND routing_disposition = 'ROUTED')
+)`;
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
@@ -2695,8 +2707,14 @@ export async function runLaneRouter(
             `UPDATE canonical_jobs
              SET primary_lane       = $1,
                  semantic_score     = $2,
-                 processing_state   = $3::varchar,
-                 processing_status  = $3::varchar,
+                 processing_state   = CASE
+                   WHEN $3::varchar = 'LANE_ROUTED' AND ${MATCHED_OR_LATER_SQL} THEN processing_state
+                   ELSE $3::varchar
+                 END,
+                 processing_status  = CASE
+                   WHEN $3::varchar = 'LANE_ROUTED' AND ${MATCHED_OR_LATER_SQL} THEN processing_status
+                   ELSE $3::varchar
+                 END,
                  lane_confidence    = $4,
                  secondary_lanes    = $5::jsonb,
                  lane_evidence      = $6::jsonb,
@@ -2706,6 +2724,8 @@ export async function runLaneRouter(
                    ELSE 'TECHNICAL_DEFERRED'
                  END,
                  rejection_reason = CASE
+                   -- A kept state keeps its reason too (gate open questions, the matcher's parking reason).
+                   WHEN $3::varchar = 'LANE_ROUTED' AND ${MATCHED_OR_LATER_SQL} THEN rejection_reason
                    WHEN $3::varchar = 'LANE_ROUTED' THEN NULL
                    WHEN $10::boolean THEN 'NO_ACTIVE_LANE_MATCH'
                    ELSE rejection_reason

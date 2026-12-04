@@ -21,6 +21,7 @@ import {
   type LinkedInJobDetail,
   type SearchApiCallResult,
 } from "./searchApi/searchApiClient.js";
+import { isLinkedInUrl } from "../platform/security/index.js";
 
 const MAX_REDIRECTS = 5;
 const MAX_RESPONSE_BYTES = 3 * 1024 * 1024;
@@ -36,6 +37,9 @@ export type ContentBlockReason =
   | "UNSUPPORTED_SOURCE"
   | "MISSING_POSTING_URL"
   | "UNSAFE_REDIRECT"
+  // The link, or a redirect of it, leads to LinkedIn, which is never requested. Nothing was learned about
+  // the posting: it is not a content outcome and never counts towards expiry or archiving.
+  | "LINKEDIN_NOT_REQUESTED"
   // The LinkedIn posting could not be read and the employer's public ATS board lookup did not
   // produce exactly one posting (see employerBoardLookup.ts). The job stays recoverable.
   | "EMPLOYER_BOARD_NOT_FOUND"
@@ -149,6 +153,12 @@ export interface PublicAddress {
 }
 
 export interface PostingFetcherDependencies {
+  /** Asked before every request, redirect hops included; true means the URL is never requested. */
+  readonly refuseRequest?: (url: URL) => boolean;
+  /** Awaited before every request, redirect hops included (pacing); the time spent does not count against the read's limit. */
+  readonly beforeRequest?: (url: URL) => Promise<void>;
+  /** Told of every response, redirects included. */
+  readonly onResponse?: (url: URL, response: SafeHttpResponse) => void;
   readonly fetchOnce?: (
     url: URL,
     timeoutMs: number,
@@ -176,6 +186,14 @@ export class UnsafePostingUrlError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "UnsafePostingUrlError";
+  }
+}
+
+/** The read stopped before a LinkedIn request. An UnsafePostingUrlError, so every read stops on it. */
+export class LinkedInPostingUrlError extends UnsafePostingUrlError {
+  constructor() {
+    super("The posting URL or a redirect leads to LinkedIn, which is never requested.");
+    this.name = "LinkedInPostingUrlError";
   }
 }
 
@@ -494,12 +512,24 @@ export async function fetchSafe(
   let current = parseHttpUrl(decodeTrackingWrapper(input));
   const redirects: string[] = [];
   const totalTimeoutMs = Math.min(MAX_TOTAL_TIME_MS, Math.max(1, dependencies.totalTimeoutMs ?? MAX_TOTAL_TIME_MS));
-  const deadline = Date.now() + totalTimeoutMs;
+  let deadline = Date.now() + totalTimeoutMs;
   const controller = new AbortController();
-  const deadlineTimer = setTimeout(() => controller.abort(), totalTimeoutMs);
+  let deadlineTimer = setTimeout(() => controller.abort(), totalTimeoutMs);
 
   try {
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      if (dependencies.refuseRequest?.(current)) {
+        throw new UnsafePostingUrlError("Posting URL or redirect is on a site this read must not request.");
+      }
+      // Not a dependency: no caller can switch it off.
+      if (isLinkedInUrl(current)) throw new LinkedInPostingUrlError();
+      if (dependencies.beforeRequest) {
+        clearTimeout(deadlineTimer);
+        const pausedAt = Date.now();
+        await dependencies.beforeRequest(current);
+        deadline += Date.now() - pausedAt;
+        deadlineTimer = setTimeout(() => controller.abort(), Math.max(0, deadline - Date.now()));
+      }
       const remainingMs = Math.min(DEFAULT_REQUEST_TIMEOUT_MS, deadline - Date.now());
       if (remainingMs <= 0) throw new Error("Posting fetch exceeded its total request time limit.");
       if (!dependencies.fetchOnce) {
@@ -518,6 +548,7 @@ export async function fetchSafe(
         fetchOnce(current, requestRemainingMs, addresses, controller.signal, maxBytes),
         controller.signal,
       );
+      dependencies.onResponse?.(current, response);
       if (response.body.byteLength > maxBytes) throw new Error(bodyLimitMessage(maxBytes));
       if (![301, 302, 303, 307, 308].includes(response.status)) {
         return { response, redirects };
@@ -930,6 +961,16 @@ function atsPostingAddress(url: URL): AtsPostingAddress | null {
     };
   }
   return null;
+}
+
+/** The URL the reader requests first for a posting link (an ATS link is read from the board's public API). */
+export function postingRequestUrl(link: string): URL {
+  const source = parseHttpUrl(decodeTrackingWrapper(link));
+  if (/(?:^|\.)jobs\.lever\.co$/i.test(source.hostname)) {
+    return new URL("https://api.lever.co/v0/postings/" + source.pathname.split("/").filter(Boolean).slice(0, 2).join("/"));
+  }
+  const address = atsPostingAddress(source);
+  return address ? new URL(address.apiUrl) : source;
 }
 
 const fetchIdentityIds = new WeakMap<Function, number>();
@@ -1606,6 +1647,7 @@ async function fetchJobContentDirect(
       fetched = await fetchSafe(atsAddress?.apiUrl ?? requestedUrl, dependencies, now);
     }
   } catch (error) {
+    if (error instanceof LinkedInPostingUrlError) return { kind: "BLOCKED", reason: "LINKEDIN_NOT_REQUESTED" };
     if (error instanceof UnsafePostingUrlError) {
       return { kind: "BLOCKED", reason: "UNSAFE_REDIRECT" };
     }
@@ -1644,6 +1686,7 @@ async function fetchJobContentDirect(
     try {
       apiFetched = await fetchSafe(apiUrl.toString(), dependencies, now);
     } catch (error) {
+      if (error instanceof LinkedInPostingUrlError) return { kind: "BLOCKED", reason: "LINKEDIN_NOT_REQUESTED" };
       if (error instanceof UnsafePostingUrlError) return { kind: "BLOCKED", reason: "UNSAFE_REDIRECT" };
       return { kind: "RETRYABLE_FAILURE", reason: error instanceof Error ? error.message : String(error) };
     }

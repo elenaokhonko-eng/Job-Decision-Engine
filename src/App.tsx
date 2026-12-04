@@ -20,6 +20,8 @@ import {
 import {
   formatRelativeTime,
   jobOutcomeLabel,
+  CLOSING_DATE_MARK,
+  pastClosingDateDetail,
   safeExternalHref,
   summarizeDesktopCounts,
 } from "./desktop/viewModel.js";
@@ -404,11 +406,11 @@ export default function App() {
 
         {activeView === "overview" ? (
           <section className="overview-grid">
-            <Metric label="Recommended" value={counts.priorityJobs} detail="priority opportunities" />
-            <Metric label="Processing automatically" value={counts.processingAutomaticallyJobs} detail="no user action needed" />
-            <Metric label="User action" value={counts.manualActionJobs} detail="open verified questions only" />
-            <Metric label="Technical errors" value={counts.technicalErrorJobs} detail="support follow-up" />
-            <Metric label="Applications" value={counts.activeApplications} detail={`${counts.submittedApplications} submitted`} />
+            <Metric label="Recommended" value={counts.priorityJobs} detail={pastClosingDateDetail("priority opportunities", counts.pastClosingDate.priorityJobs)} />
+            <Metric label="Processing automatically" value={counts.processingAutomaticallyJobs} detail={pastClosingDateDetail("no user action needed", counts.pastClosingDate.processingAutomaticallyJobs)} />
+            <Metric label="User action" value={counts.manualActionJobs} detail={pastClosingDateDetail("open verified questions only", counts.pastClosingDate.manualActionJobs)} />
+            <Metric label="Technical errors" value={counts.technicalErrorJobs} detail={pastClosingDateDetail("support follow-up", counts.pastClosingDate.technicalErrorJobs)} />
+            <Metric label="Applications" value={counts.activeApplications} detail={pastClosingDateDetail(`${counts.submittedApplications} submitted`, counts.pastClosingDate.applications)} />
             <Metric label="Tasks" value={counts.runningTasks} detail="active or waiting" />
             <div className="panel wide">
               <PanelHeader title="Priority Shortlist" actionLabel="View all" onAction={() => setActiveView("jobs")} />
@@ -627,7 +629,7 @@ function PanelHeader({ title, actionLabel, onAction }: { title: string; actionLa
   );
 }
 
-function JobList({
+export function JobList({
   jobs,
   selectedJobId,
   onSelect,
@@ -651,13 +653,14 @@ function JobList({
             <small>{job.company}</small>
           </span>
           <span className={`pill ${statusTone(jobOutcomeLabel(job))}`}>{jobOutcomeLabel(job)}</span>
+          {job.closing_date_passed ? <span className="pill warn">{CLOSING_DATE_MARK}</span> : null}
         </button>
       ))}
     </div>
   );
 }
 
-function JobDetail({
+export function JobDetail({
   job,
   hasApplication,
   onCreateApplication,
@@ -683,6 +686,16 @@ function JobDetail({
         <Info label="Coverage" value={scorePercent(job.recommendation_coverage_score)} />
         <Info label="Observed" value={compactDate(job.observed_at)} />
       </div>
+      {job.closing_date_passed ? (
+        <div className="notice warning">
+          <strong>Closing date passed:</strong> not re-checked as open since. The outcome shown is the stored one.
+        </div>
+      ) : null}
+      {job.awaiting_rematch ? (
+        <div className="notice warning">
+          <strong>Awaiting re-match{job.awaiting_rematch_since ? ` since ${compactDate(job.awaiting_rematch_since)}` : ""}:</strong> the score and outcome shown are the stored ones.
+        </div>
+      ) : null}
       {!artifactIsCurrent ? (
         <div className="notice warning">
           <strong>Verification required:</strong> {job.current_artifact_status}
@@ -729,7 +742,7 @@ function Info({ label, value }: { label: string; value: string }) {
   );
 }
 
-function ApplicationList({
+export function ApplicationList({
   applications,
   onStatusChange,
 }: {
@@ -746,6 +759,7 @@ function ApplicationList({
             <small>{application.company} - {compactDate(application.updated_at)}</small>
           </div>
           <div className="row-actions">
+            {application.closing_date_passed ? <span className="pill warn">{CLOSING_DATE_MARK}</span> : null}
             <span className={`pill ${statusTone(application.application_status)}`}>{application.application_status}</span>
             {application.application_status !== "SUBMITTED" ? (
               <button type="button" className="button ghost" onClick={() => onStatusChange(application, "SUBMITTED")}>

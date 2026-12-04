@@ -47,6 +47,7 @@ const CONTEXT_PAYLOAD_KEYS = [
   "career_track_policy_version",
   "career_track_assessment_hash",
   "decider_version",
+  "gate_outcome_hash",
   "role_downrank_policy_version",
   "role_downrank_assessment_hash",
   "evidence_confidence_policy_version",
@@ -60,10 +61,14 @@ const CONTEXT_PAYLOAD_KEYS = [
   "repair_existing_state",
   "repair_dependency",
   "repair_generation",
+  "embedding_repair_round",
+  "embedding_repair_seq",
   "repair_match_run_id",
   "reassessment_reason",
+  "carried_result_hash",
   "verification_answer_revision_id",
   "queue_budget_run_id",
+  "lead_superseded_queue_id",
 ] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {

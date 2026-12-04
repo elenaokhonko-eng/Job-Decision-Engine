@@ -61,6 +61,9 @@ export const ShortlistRowV2Schema = z.object({
   recommendation_coverage_score: PostgresUnitIntervalSchema,
   recommendation_evidence_completeness: PostgresUnitIntervalSchema,
   recommendation_decided_at: z.coerce.date().nullable(),
+  // The job keeps a stored score and outcome and waits for a re-match (v_job_awaiting_rematch).
+  awaiting_rematch: z.boolean().default(false),
+  awaiting_rematch_since: z.coerce.date().nullable().default(null),
   nd_friendly_score: PostgresPercentIntegerSchema,
   politics_stress_score: PostgresPercentIntegerSchema,
   sensory_overload_index: PostgresPercentIntegerSchema,
@@ -118,6 +121,7 @@ export const RejectedJobRowSchema = z.object({
   politics_stress_score: z.coerce.number().nullable(),
   sensory_overload_index: z.coerce.number().nullable(),
   observed_at: z.coerce.date().nullable(),
+  closing_date_passed: z.boolean().default(false),
 });
 
 export const StreamlitJobDetailSchema = z.object({

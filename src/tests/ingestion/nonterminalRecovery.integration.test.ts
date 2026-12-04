@@ -109,6 +109,17 @@ describe.skipIf(skipReal)("stranded nonterminal jobs (PostgreSQL)", () => {
     expect(report.count).toBe(5);
   });
 
+  it("a hidden QUEUED_FOR_AI job is parked on purpose; a hidden LANE_ROUTED job with no work is still stranded", async () => {
+    const ws = await newWorkspace();
+    const parked = await job(ws, "hidden-queued", "QUEUED_FOR_AI");
+    const routed = await job(ws, "hidden-routed", "LANE_ROUTED");
+    // Without a closing date both are stranded.
+    expect((await findStrandedNonterminalJobs(db(), ws)).count).toBe(2);
+    await db().query(`UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 hour' WHERE canonical_job_id = ANY($1::uuid[])`,
+      [[parked, routed]]);
+    expect(await findStrandedNonterminalJobs(db(), ws)).toEqual({ count: 1, sample: [routed] });
+  });
+
   it("a live job with an active evaluation queue row is not stranded", async () => {
     const ws = await newWorkspace();
     const queued = await job(ws, "queued", "QUEUED_FOR_AI");

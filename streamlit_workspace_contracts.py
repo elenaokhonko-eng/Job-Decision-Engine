@@ -7,7 +7,7 @@ Example:
     validate_track_row(row, workspace_id)
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from decimal import Decimal
 import math
@@ -48,6 +48,17 @@ APPLICATION_STATUSES = frozenset(
         "WITHDRAWN",
         "CLOSED",
     }
+)
+# The statuses v_application_workspace_summary_scoped counts as applied (applied_count).
+APPLIED_STATUSES = (
+    "APPLIED",
+    "ASSESSMENT",
+    "SUBMITTED",
+    "FOLLOW_UP",
+    "INTERVIEW",
+    "OFFER",
+    "REJECTED",
+    "WITHDRAWN",
 )
 
 
@@ -234,6 +245,35 @@ def validate_status_bucket_counts(
         raise ValueError("Status bucket counts do not add up to total_jobs.")
 
 
+def status_bucket_counts_row(
+    rows: Iterable[Mapping[str, object]], workspace_id: object
+) -> dict[str, object]:
+    """One counts row from the grouped read of v_job_status_buckets_scoped.
+
+    A bucket with no job is 0. An unknown bucket stays in total_jobs only, so
+    validate_status_bucket_counts rejects the row.
+
+    Args:
+        rows: One row per status bucket with ``status_bucket`` and ``job_count``.
+        workspace_id: The workspace the rows were read for.
+
+    Returns:
+        A row in the shape of v_job_status_bucket_counts_scoped.
+
+    Example:
+        >>> status_bucket_counts_row([], "w")["total_jobs"]
+        0
+    """
+    by_bucket = {str(row["status_bucket"]): int(row["job_count"]) for row in rows}
+    counts: dict[str, object] = {
+        f"{bucket.lower()}_count": by_bucket.get(bucket, 0)
+        for bucket in JOB_STATUS_BUCKETS
+    }
+    counts["workspace_id"] = workspace_id
+    counts["total_jobs"] = sum(by_bucket.values())
+    return counts
+
+
 def validate_status_bucket_row(row: Mapping[str, object], workspace_id: object) -> None:
     """Validate one row of v_job_status_buckets_scoped."""
     _require_fields(
@@ -344,11 +384,14 @@ def validate_ranked_job_row(row: Mapping[str, object], workspace_id: object) -> 
         "profile_version_id",
         "match_run_id",
         "deterministic_decision_id",
-        "ai_evaluation_id",
         "ranking_context_fingerprint",
         "primary_lane",
     ):
         _require_string(row, field)
+    # A job can be ranked before it has an AI evaluation (the AI only adds labels). The column
+    # must be present (_require_fields above) but may be NULL; a non-NULL value must be a string.
+    if row.get("ai_evaluation_id") is not None:
+        _require_string(row, "ai_evaluation_id")
     if row.get("recommendation_eligibility") != "ELIGIBLE":
         raise ValueError("Top 10 rows must have a deterministic ELIGIBLE decision.")
     if row.get("recommendation_outcome") not in {"PRIORITY", "REVIEW"}:

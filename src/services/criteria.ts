@@ -2,9 +2,11 @@ import crypto from "crypto";
 import { RawJob } from "../db/db.ts";
 import { normalizeWorkMode } from "../pipeline/workModeNormalizer.js";
 import { neutralizeWorkplacePerkPhrases } from "../pipeline/workplacePerkPhrases.js";
+import { readOfficeDayWords } from "../pipeline/officeDayWords.js";
+import { findOfficeFirstDays } from "../pipeline/officeFirstDays.js";
 import { findExplicitOnsiteStatement, isSingaporeLocatedJob, withoutNonOfferedWorkModes } from "../pipeline/onsiteStatements.js";
 import { findPostingLocationLine, isUnknownJobLocation } from "../pipeline/postingLocationLine.js";
-import { findCustomerFacingRoleDuty } from "../pipeline/customerFacingDuties.js";
+import { findExplicitSalesDuty } from "../pipeline/customerFacingDuties.js";
 import { isOccurrenceNegated } from "../requirements/clauseAnalysis.js";
 
 export { normalizeWorkMode };
@@ -97,12 +99,37 @@ export const NON_TECHNICAL_FUNCTION_TITLES: RegExp[] = [
   // Industrial and physical engineering domains.
   /\b(?:(?:mechanical|civil|chemical|structural|aerospace|automotive|manufacturing|electrical|hardware)\s+(?:\w+\s+)?(?:engineers?|engineering|designers?)|crashworthiness|crash\s+(?:safety|simulation|analysis))\b/i,
 ];
+const PHYSICAL_ENGINEERING_TITLE = NON_TECHNICAL_FUNCTION_TITLES[NON_TECHNICAL_FUNCTION_TITLES.length - 1];
+
+// gate-2026-11.9: the family rule judges the main role of a title, not any word in it.
+/** A role the title names in its own right, so a family word after it is a secondary mention. */
+// The role word names a person, so a department ("Product Engineering") is not a role; a data centre is infrastructure.
+const DISTINCT_MAIN_ROLE = /\b(?:ai|ml|llm|machine\s+learning|artificial\s+intelligence|data(?!\s+cent(?:er|re)s?\b)|full[\s-]?stack|back[\s-]?end|front[\s-]?end|product|applications?|analytics|research|quant(?:itative)?)\b[\w\s&\/+.-]{0,30}?\b(?:engineer|developer|scientist|architect|analyst|manager|lead|researcher)\b/i;
+/** Families that reject wherever the title names them, a distinct leading role or not (owner decision). */
+const NEVER_SECONDARY_FAMILY = /\b(?:customer success|systems?\s+administrators?|sysadmin)\b/i;
+/** Punctuation that starts a qualifier. A hyphen splits only when spaced ("full-stack" stays whole). */
+const TITLE_QUALIFIER_BREAK = /\s+-\s*|\s*-\s+|\s*[–—|(,:[]\s*/;
+/** A second role joined after a complete first role: "AI Engineer & DevOps Lead". */
+const SECOND_ROLE_AFTER = /^(.*?\b(?:engineer|developer|scientist|architect|analyst|manager|lead|researcher))\s*(?:&|\/|\+|\band\b)/i;
+
+/** The leading role of a title, before any qualifier or second role. */
+function mainRoleOfTitle(title: string): string {
+  const head = title.split(TITLE_QUALIFIER_BREAK)[0] ?? title;
+  return head.match(SECOND_ROLE_AFTER)?.[1] ?? head;
+}
 
 /** The matched non-technical function title phrase, or null. */
 export function nonTechnicalFunctionTitle(title: string): string | null {
+  const text = String(title || "");
+  const mainRole = mainRoleOfTitle(text);
+  // A generic head ("Senior Engineer - DevOps", "AVP, Site Reliability Engineer") is judged by the whole title.
+  // Industrial and physical engineering names the domain of the work, so it rejects wherever it appears.
+  const hasDistinctMainRole = DISTINCT_MAIN_ROLE.test(mainRole);
   for (const pattern of NON_TECHNICAL_FUNCTION_TITLES) {
-    const match = String(title || "").match(pattern);
-    if (match) return match[0];
+    const match = text.match(pattern);
+    if (!match) continue;
+    if (hasDistinctMainRole && pattern !== PHYSICAL_ENGINEERING_TITLE && !pattern.test(mainRole) && !NEVER_SECONDARY_FAMILY.test(text)) continue;
+    return match[0];
   }
   return null;
 }
@@ -110,7 +137,10 @@ export function nonTechnicalFunctionTitle(title: string): string | null {
 // 1c. Owner policy (gate-2026-11.5): a pre-sales title ("Presales Solutions Architect",
 // "Solutions Engineer (Pre-Sales)") is GATE_HIGH_INTERACTION for any title, whatever the
 // description says and whatever the external-client policy allows.
-const PRESALES_TITLE = /\bpre[\s‐‑-]?sales?\b/i;
+// gate-2026-11.7: sales-engineer titles ("Sales Engineer", "Senior Sales Engineer", "Sales Engineering Lead") are the same role
+// and keep rejecting as titles; before, only the bare "sales engineering" keyword in the description (removed in 11.7) did.
+// "Solutions Engineer" and "Solution Architect" are not matched.
+const PRESALES_TITLE = /\b(?:pre[\s‐‑-]?sales?|sales[\s‐‑-]+engineer(?:s|ing)?)\b/i;
 
 /** The matched pre-sales title phrase, or null. */
 export function presalesTitle(title: string): string | null {
@@ -337,6 +367,8 @@ function numericRange(match: RegExpMatchArray): [number, number] {
 /** Extract only attendance phrases; unrelated durations such as annual leave are ignored. */
 export function extractHybridAttendance(description: string): HybridAttendanceFacts | null {
   const text = String(description || "").toLowerCase();
+  // Same length as `text`; office counts spelled in words become digits (gate-2026-11.10).
+  const officeText = readOfficeDayWords(text);
   const ranges: Array<{ range: [number, number]; evidence: string }> = [];
   const officePatterns = [
     /\b(\d+)(?:\s*(?:-|–|to)\s*(\d+))?\s*(?:days?|d)\s*(?:per\s*week|a\s*week|\/week)?\s*(?:in|at)\s+(?:the\s+)?(?:office|on-?site|onsite)\b/gi,
@@ -350,9 +382,9 @@ export function extractHybridAttendance(description: string): HybridAttendanceFa
   ];
 
   for (const pattern of officePatterns) {
-    for (const match of text.matchAll(pattern)) {
+    for (const match of officeText.matchAll(pattern)) {
       const range = numericRange(match);
-      ranges.push({ range, evidence: match[0] });
+      ranges.push({ range, evidence: text.slice(match.index, match.index + match[0].length) });
     }
   }
   for (const pattern of wfhPatterns) {
@@ -571,8 +603,9 @@ function evaluateWorkabilityRules(
   // explicit work-location evidence and must be evaluated here.
   // Workplace perks ("onsite gym", "on-site cafe") are neutral, never work-mode evidence.
   const workModeText = neutralizeWorkplacePerkPhrases(d);
-  const officeDaysMatch = workModeText.match(/\b([1-5])\s*days?\s*(?:per\s*week|a\s*week|\/week)?\s*(?:in|at)?\s*(?:the\s*)?office\b/i)
-    || workModeText.match(/\b([1-5])\s*days?\s*(?:per\s*week|a\s*week|\/week)?\s*on-?site\b/i);
+  const officeDayText = readOfficeDayWords(workModeText);
+  const officeDaysMatch = officeDayText.match(/\b([1-5])\s*days?\s*(?:per\s*week|a\s*week|\/week)?\s*(?:in|at)?\s*(?:the\s*)?office\b/i)
+    || officeDayText.match(/\b([1-5])\s*days?\s*(?:per\s*week|a\s*week|\/week)?\s*on-?site\b/i);
   const onsiteStatement = findExplicitOnsiteStatement(workModeText, d, {
     singapore: isSingaporeLocatedJob(loc, d),
     location: loc,
@@ -644,9 +677,11 @@ function evaluateWorkabilityRules(
       ? locationTerritories
       : [];
   const relevantLocationTerritories = isRemote ? remoteLocationTerritories : locationTerritories;
-  const workerTerritoryRequirements = extractExplicitWorkerTerritoryRequirements(d, {
+  // The text as written: capitals tell the country "US" from the pronoun "us".
+  const workerTerritoryRequirements = extractExplicitWorkerTerritoryRequirements(description || "", {
     jobLocation: loc,
     authorizedRegions: [...authorizedRegions],
+    splitIgnoringCase: true,
   });
   const workerTerritoryEvaluation = evaluateWorkerTerritoryRequirements(
     workerTerritoryRequirements,
@@ -931,7 +966,7 @@ function makeVerification(codes: string[], evidence: string[], facts?: Partial<G
  */
 /** The posting's own words for each incompatible worker condition, quoted for the gate evidence. */
 function quotedRestrictionEvidence(evaluation: { readonly incompatibleRequirements: readonly { readonly evidenceText: string }[] }): string {
-  const quotes = [...new Set(evaluation.incompatibleRequirements.map((requirement) => requirement.evidenceText.trim()).filter(Boolean))]
+  const quotes = [...new Set(evaluation.incompatibleRequirements.map((requirement) => requirement.evidenceText.trim().toLowerCase()).filter(Boolean))]
     .slice(0, 3)
     .map((quote) => `"${quote.slice(0, 300)}"`);
   return quotes.length > 0 ? `. Evidence: ${quotes.join("; ")}` : "";
@@ -1116,7 +1151,7 @@ function evaluateGlobalGates(
   const workability = evaluateWorkability(
     job.location || "",
     job.workplace_type || "",
-    d,
+    descriptionCorpus(job),
     job.employment_type || "",
     effectivePolicy,
     answerContext,
@@ -1285,30 +1320,43 @@ function evaluateGlobalGates(
   );
   // Workplace perks ("in-office snacks", "onsite gym") are neutral for office-day reads.
   const workModeText = neutralizeWorkplacePerkPhrases(d);
-  const configuredOfficeDaysMatch = workModeText.match(configuredOfficeDaysRegex);
+  const officeDayText = readOfficeDayWords(workModeText);
+  const configuredOfficeDaysMatch = officeDayText.match(configuredOfficeDaysRegex);
+  // Evidence is the posting's own words at the matched offset.
+  const postingWords = (match: RegExpMatchArray): string => workModeText.slice(match.index, (match.index ?? 0) + match[0].length);
   const configuredOfficeDaysConflict = configuredOfficeDaysMatch !== null && (Number(configuredOfficeDaysMatch[1]) >= effectivePolicy.hardFailOfficeDaysPerWeek
     || Number(configuredOfficeDaysMatch[1]) > effectivePolicy.maxOfficeDaysPerWeek);
   if (configuredOfficeDaysConflict && onsiteException) {
-    recordOnsiteException(`"${configuredOfficeDaysMatch?.[0]}"`);
+    recordOnsiteException(`"${configuredOfficeDaysMatch ? postingWords(configuredOfficeDaysMatch) : ""}"`);
   } else if (configuredOfficeDaysMatch && configuredOfficeDaysConflict) {
     return makeReject(
       ["GATE_HIGH_OFFICE_DAYS"],
-      [configuredOfficeDaysMatch[0]],
+      [postingWords(configuredOfficeDaysMatch)],
       {
         office_days_min: Number(configuredOfficeDaysMatch[1]),
         office_days_max: Number(configuredOfficeDaysMatch[1]),
       }
     );
   }
+  // The count after the office ("in the office four days a week"), judged by the same thresholds.
+  const officeFirst = findOfficeFirstDays(workModeText);
+  const officeFirstConflict = officeFirst !== null && (officeFirst.max >= effectivePolicy.hardFailOfficeDaysPerWeek
+    || officeFirst.max > effectivePolicy.maxOfficeDaysPerWeek);
+  if (officeFirst && officeFirstConflict && onsiteException) {
+    recordOnsiteException(`"${officeFirst.quote}"`);
+  } else if (officeFirst && officeFirstConflict) {
+    return makeReject(["GATE_HIGH_OFFICE_DAYS"], [officeFirst.quote], { office_days_min: officeFirst.min, office_days_max: officeFirst.max });
+  }
   const hardOnsiteKeyword = hardOnsiteKw.find((kw) => workModeText.includes(kw));
-  const hardOnsiteMatch = workModeText.match(hardOnsiteRegex);
+  const hardOnsiteMatch = officeDayText.match(hardOnsiteRegex);
+  const hardOnsiteWords = hardOnsiteMatch ? postingWords(hardOnsiteMatch) : undefined;
   const hardOnsiteDays = hardOnsiteKeyword?.match(/\b([45])\s*days?\b/i)?.[1] ?? hardOnsiteMatch?.[1];
   const hardOnsiteAllowedByAnswer =
     hardOnsiteDays !== undefined && effectivePolicy.maxOfficeDaysPerWeek >= Number(hardOnsiteDays);
   if ((hardOnsiteKeyword !== undefined || hardOnsiteMatch !== null) && !hardOnsiteAllowedByAnswer && onsiteException) {
-    recordOnsiteException(`"${hardOnsiteKeyword ?? hardOnsiteMatch?.[0] ?? "on-site requirement"}"`);
+    recordOnsiteException(`"${hardOnsiteKeyword ?? hardOnsiteWords ?? "on-site requirement"}"`);
   } else if ((hardOnsiteKeyword !== undefined || hardOnsiteMatch !== null) && !hardOnsiteAllowedByAnswer) {
-    const evidenceKeyword = hardOnsiteKeyword ?? hardOnsiteMatch?.[0] ?? "on-site requirement";
+    const evidenceKeyword = hardOnsiteKeyword ?? hardOnsiteWords ?? "on-site requirement";
     return makeReject(["GATE_HIGH_OFFICE_DAYS"], findEvidence(d, [evidenceKeyword]), { office_days_min: 4, office_days_max: 5 });
   }
 
@@ -1319,8 +1367,8 @@ function evaluateGlobalGates(
     "office to be evaluated", "partner discussions", "location flexible", "location tbd"
   ];
   const hasExplicitDays = hardOnsiteKw.some(k => workModeText.includes(k))
-    || hardOnsiteRegex.test(workModeText)
-    || /\b[1-5]\s*(?:day|days)\s*(?:per week|a week|\/week)?\s*(?:in|at)?\s*(?:the\s*)?office/i.test(workModeText)
+    || hardOnsiteRegex.test(officeDayText)
+    || /\b[1-5]\s*(?:day|days)\s*(?:per week|a week|\/week)?\s*(?:in|at)?\s*(?:the\s*)?office/i.test(officeDayText)
     || d.includes("1 day/week") || d.includes("2 days/week") || d.includes("3 days/week")
     || d.includes("remote-first") || d.includes("fully remote") || d.includes("work from home");
 
@@ -1355,9 +1403,10 @@ function evaluateGlobalGates(
       ? locationTerritories
       : [];
   const relevantLocationTerritories = explicitlyRemote ? remoteLocationTerritories : locationTerritories;
-  const workerTerritoryRequirements = extractExplicitWorkerTerritoryRequirements(d, {
+  const workerTerritoryRequirements = extractExplicitWorkerTerritoryRequirements(descriptionCorpus(job), {
     jobLocation: String(job.location || ""),
     authorizedRegions: [...authorizedRegions],
+    splitIgnoringCase: true,
   });
   const disallowedLocationTerritories = relevantLocationTerritories.filter((territory) =>
     effectivePolicy.rejectExplicitForeignTerritory
@@ -1459,15 +1508,18 @@ function evaluateGlobalGates(
   }
 
   // ── 6. Sales / Client-facing ──
-  // Owner policy (gate-2026-11.4): a role placed in a pre-sales, post-sales, customer success
-  // or customer engagement organisation, or whose own duties are the customer journey, proof
-  // of value, representing the company or sales-cycle revenue, is a hard reject for any
-  // title (no architect exception). Company boilerplate and "our customers" never count.
-  const customerFacingDuty = effectivePolicy.externalClientPrimaryAllowed ? null : findCustomerFacingRoleDuty(d);
-  if (customerFacingDuty) {
-    return makeReject(["GATE_HIGH_INTERACTION"], [`Pre-sales / customer-engagement role duty: "${customerFacingDuty}"`]);
+  // Owner decision 2026-11-25 (gate-2026-11.7, decision #213): a bare customer-engagement or pre-sales duty phrase
+  // ("own the customer journey", "works with the pre-sales team", "sales engineering experience") is not a
+  // workability fact. It lowers the rank (role-shape CUSTOMER_FACING_DELIVERY) and never rejects. A hard reject needs
+  // explicit evidence: a stated quota, sales target, commission-based pay or cold outbound duty, a pre-sales or
+  // forward-deployed title, or an interaction share over the cap (the rules above and below).
+  const explicitSalesDuty = effectivePolicy.externalClientPrimaryAllowed ? null : findExplicitSalesDuty(d);
+  if (explicitSalesDuty) {
+    return makeReject(["GATE_HIGH_INTERACTION"], [`Explicit sales-target duty: "${explicitSalesDuty}"`]);
   }
-  const highInteractionKw = ["sales engineering", "presales", "pre-sales", "client relationship management", "manage large teams", "escalations manager"];
+  // Bare keywords "sales engineering", "presales" and "pre-sales" are no longer here (same decision); the keywords below
+  // are unchanged and still reject on the phrase alone (reported to the owner).
+  const highInteractionKw = ["client relationship management", "manage large teams", "escalations manager"];
   const targetTechnicalClientRole = isTechnicalRole(job.title || "", d).isTechnical
     && /\barchitect\b/i.test(t)
     && /\b(?:ai|ml|genai|machine learning|data|bioinformatics|genomics|regtech|legaltech|quant|fintech|trading|market data|software|cloud|technology)\b/i.test(`${t}\n${d}`)
@@ -1550,10 +1602,9 @@ function evaluateGlobalGates(
   }
 
   // ── 14. Universal Negative Domain Exclusions ──
-  const universalNegativeKw = [
-    "payments", "merchant acquiring", "remittance", "bnpl", "buy now pay later",
-    "consumer lending", "card issuing", "credit card", "pos terminals"
-  ];
+  // Payments is neutral (owner decision, gate-2026-11.11): no payments title is rejected here,
+  // and none is preferred anywhere.
+  const universalNegativeKw = ["consumer lending"];
   for (const kw of universalNegativeKw) {
     if (t.includes(kw)) {
       return makeReject(["GATE_OUT_OF_SCOPE_DOMAIN"], [`Universal negative domain in title: "${kw}"`]);

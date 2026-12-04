@@ -1,3 +1,4 @@
+import { GATE_VERSION } from "../contracts/version.js";
 import crypto from "crypto";
 import pg from "pg";
 import dotenv from "dotenv";
@@ -19,8 +20,13 @@ import { DETERMINISTIC_EXTRACTOR_VERSION } from "../requirements/deterministicEx
 import { LANE_ROUTER_RULE_VERSION, runLaneRouting as defaultRunLaneRouting } from "../pipeline/laneRouter.js";
 import { loadWorkspaceLanesConfig } from "../pipeline/laneConfigLoader.js";
 import { laneRoutingCurrentSql, workspaceActiveLaneRoutingSql } from "../lanes/laneRoutingCurrency.js";
+import { isClosingDatePassedJobVersion, isLeadJobVersion, listClosingDatePassedJobIds, listLeadJobIds } from "../modules/catalog/index.js";
+import { LEAD_QUEUE_NOTE, supersedeLeadEvaluationQueueRows } from "../pipeline/evaluationQueueLineage.js";
 import {
+  AI_EVALUATION_OUTCOMES,
   AI_EVALUATION_OUTCOMES_SQL,
+  carriedScoreDecisionSql,
+  liftedAwaitingRematchSql,
   PROFILE_REMATCH_OUTCOMES,
   currentMatcherPolicySql,
   currentProfileMatchSql,
@@ -29,10 +35,20 @@ import {
   isAiEvaluationOutcome,
   profileMatchSupersededSql,
   uniqueActiveProfileSql,
+  unmatchedParkedByOtherMatcherSql,
 } from "../pipeline/profileMatchCurrency.js";
 import { runDeterministicMatcher as defaultRunDeterministicMatcher } from "../pipeline/deterministicMatcher.js";
 import { runRecommendationDecider as defaultRunRecommendationDecider } from "../pipeline/recommendationDecider.js";
 import { runExplanationQueueEnqueuer as defaultRunExplanationQueueEnqueuer } from "../pipeline/explanationQueueEnqueuer.js";
+import { readAiWorkSettings } from "../platform/config/index.js";
+import {
+  AI_WORK_TASK_TYPE,
+  claimableTaskTypes,
+  describeAiWork,
+  jobVersionMayReceiveAiWork,
+  jobVersionsThatMayReceiveAiWork,
+  type AiWorkReport,
+} from "../modules/evaluation/index.js";
 import { classifyDescriptionQuality, completeRetrievedPostingPredicate, sourceContentEvidencePredicate } from "../pipeline/descriptionQuality.js";
 import { applicationReadinessViewAvailable } from "../services/currentApplicationReadiness.js";
 import { isRoutableWorkabilityVerification, routableWorkabilityVerificationSql } from "../pipeline/verificationRouting.js";
@@ -48,7 +64,11 @@ import {
   SERIAL_PIPELINE_TASK_TYPES,
   pipelineTaskTargetKey,
 } from "./pipelineWorkerLanes.js";
-import { scopeSeedQuery } from "./seedQueryScope.js";
+import { DECIDER_VERSION } from "../pipeline/deciderVersion.js";
+import { OUTCOME_CONFLICT_REPAIR_ACTION, applyLiveJobScope, deciderSeedableSql, scopeSeedQuery, seedPastQueuedWork, withSeedLimit } from "./seedQueryScope.js";
+import { decidableJobVersionSql } from "./completedWithoutResult.js";
+import { syncRematchWaits } from "../modules/decision/index.js";
+import { RECHECK_LINK_NOT_READ, decisionNotStampable, matchNotApplicable } from "./designedNoOps.js";
 import { deciderVersionReassessmentReason, deciderVersionRefreshSql } from "../pipeline/deciderVersion.js";
 import {
   pipelineTaskStageVersion,
@@ -60,12 +80,16 @@ import {
   claimPipelineTasks,
   completePipelineTaskAndRun,
   enqueuePipelineTask,
+  enqueuePipelineTasks,
   failPipelineTask,
   deferPipelineTaskForRateLimit,
   rateLimitedRetryAt,
   heartbeatPipelineTask,
   releasePipelineTaskForRetry,
   type ClaimedPipelineTask,
+  type EnqueuePipelineTaskInput,
+  JOB_IS_LEAD_NO_OP_REPAIR_ACTION,
+  CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION,
 } from "./pipelineTasks.js";
 import {
   diffProviderCalls,
@@ -102,6 +126,11 @@ export const PIPELINE_STAGE_TASK_TYPES = [
 ] as const;
 
 const SEMANTIC_MATCH_REPAIR_GENERATION = "semantic_match_repair_v2";
+/** Rounds of PUBLISH_EMBEDDING repair a job's requirement embeddings get before the job goes to NEEDS_MANUAL_REVIEW. */
+export const MAX_REQUIREMENT_EMBEDDING_REPAIR_ROUNDS = 3;
+/** Hard ceiling on repair tasks per job version (progress resets the round counter, this never resets). */
+export const MAX_REQUIREMENT_EMBEDDING_REPAIR_SEQUENCE = 50;
+export const EMBEDDING_REPAIR_EXHAUSTED_REASON = "REQUIREMENT_EMBEDDING_REPAIR_EXHAUSTED";
 export const ROUTABLE_VERIFICATION_SQL = routableWorkabilityVerificationSql("c");
 
 /**
@@ -132,10 +161,80 @@ export const SUPERSEDED_LANE_ROUTING_SQL = `(
  */
 // A function, not a constant: the matcher policy version (SCORING_POLICY) is read when the SQL is built,
 // the same moment the matcher and task currentness read it, so they cannot disagree about the active policy.
+// Second branch: an UNMATCHED job parked by an older matcher policy (see unmatchedParkedByOtherMatcherSql); the seed and the
+// matcher stale-stage check share this one function, so they cannot disagree.
 export const supersededProfileMatchSql = (): string => `(
-  ${eligibleRoutedJobSql("c", PROFILE_REMATCH_OUTCOMES)}
-  AND ${profileMatchSupersededSql("c", "mr")}
+  (
+    ${eligibleRoutedJobSql("c", PROFILE_REMATCH_OUTCOMES)}
+    AND ${profileMatchSupersededSql("c", "mr")}
+  )
+  OR ${unmatchedParkedByOtherMatcherSql("c", "mr")}
 )`;
+
+/**
+ * The latest match run of a job that is LANE_ROUTED although that run COMPLETED for its current version, or NULL.
+ * The matcher never leaves a job LANE_ROUTED after a completed run, so a later route put it back and nothing else
+ * moves it on. NULL while a match task for the version is still outstanding.
+ */
+function strandedAfterMatchRunSql(canonicalAlias: string, versionAlias: string): string {
+  return `(
+    SELECT stranded.id
+      FROM match_runs stranded
+     WHERE COALESCE(${canonicalAlias}.processing_state, ${canonicalAlias}.processing_status) = 'LANE_ROUTED'
+       AND stranded.workspace_id = ${canonicalAlias}.workspace_id
+       AND stranded.id = ${canonicalAlias}.latest_match_run_id
+       AND stranded.job_version_id = ${versionAlias}.id
+       AND stranded.status = 'COMPLETED'
+       AND NOT EXISTS (
+         SELECT 1 FROM pipeline_tasks outstanding
+          WHERE outstanding.workspace_id = ${canonicalAlias}.workspace_id
+            AND outstanding.task_type = 'MATCH_PROFILE_EVIDENCE'
+            AND outstanding.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'BLOCKED_DEPENDENCY')
+            AND outstanding.payload->>'job_version_id' = ${versionAlias}.id::text
+       )
+  )`;
+}
+
+/** States in which a decision is made from a profile match; so is any job whose gate result is PASS. */
+const MATCH_DEPENDENT_STATES = ["LANE_ROUTED", "MATCHED", "QUEUED_FOR_AI", "EVALUATING", "AI_EVALUATED", "EVALUATED"] as const;
+/** States decided without a match whatever the gate said, or not decided at all. */
+const MATCH_FREE_STATES = ["ROUTING_DEFERRED", "UNMATCHED", "MANUALLY_REMOVED", "RAW_STAGED", "PREQUALIFIED"] as const;
+
+/**
+ * SQL form of the DECIDE_RECOMMENDATION handler's rule: the job (canonical alias) cannot be decided without a current
+ * match, so a decision task blocks while there is none. A restore decision never blocks and is not covered here.
+ */
+export function decisionRequiresMatchSql(canonicalAlias: string): string {
+  const state = `COALESCE(${canonicalAlias}.processing_state, ${canonicalAlias}.processing_status, '')`;
+  const list = (states: readonly string[]) => states.map((value) => `'${value}'`).join(", ");
+  return `(${state} NOT IN (${list(MATCH_FREE_STATES)})
+    AND (COALESCE(${canonicalAlias}.gate_decision, '') = 'PASS' OR ${state} IN (${list(MATCH_DEPENDENT_STATES)})))`;
+}
+
+/** SQL predicate: the job's latest match is current for this job version and the active profile. */
+export function currentMatchForVersionSql(canonicalAlias: string, jobVersionIdSql: string, extraSql = ""): string {
+  return `EXISTS (
+       SELECT 1
+       FROM job_versions jv
+       JOIN profile_versions pv
+         ON pv.workspace_id = jv.workspace_id
+        AND pv.status = 'ACTIVE'
+       JOIN match_runs mr
+         ON mr.workspace_id = jv.workspace_id
+        AND mr.canonical_job_id = jv.canonical_job_id
+        AND mr.id = ${canonicalAlias}.latest_match_run_id
+        AND mr.job_version_id = jv.id
+        AND mr.profile_version_id = pv.id
+        AND mr.requirement_set_id = jv.active_requirement_set_id
+        AND mr.job_content_hash = jv.content_hash
+        AND mr.context_fingerprint IS NOT NULL
+        AND mr.status = 'COMPLETED'
+        ${extraSql}
+       WHERE jv.workspace_id = ${canonicalAlias}.workspace_id
+         AND jv.canonical_job_id = ${canonicalAlias}.id
+         AND jv.id = ${jobVersionIdSql}
+     )`;
+}
 
 export type PipelineStageTaskType = (typeof PIPELINE_STAGE_TASK_TYPES)[number];
 
@@ -199,6 +298,12 @@ export interface SeedPipelineTasksSummary {
   timeBudgetExceeded: boolean;
   byType: Record<string, { inserted: number; existing: number }>;
   /**
+   * Seed candidates the enqueue refused because the job is archived (JOB_ARCHIVED). Reported on its own, never
+   * as `existing`: the seed queries filter archived jobs before their cap, so a non-zero count means a seed
+   * selected a job it should not have, and it must stay visible instead of looking like already-queued work.
+   */
+  skippedArchived: number;
+  /**
    * Eligible routed jobs found with a lane decision from superseded lane routing content in
    * this seeding pass; each gets a ROUTE_LANE re-route task (inserted or already existing).
    */
@@ -209,6 +314,8 @@ export interface SeedPipelineTasksSummary {
    * active profile (inserted or already existing).
    */
   supersededProfileMatch?: number;
+  /** Blocked decision tasks put back to PENDING by this pass. */
+  reopenedBlockedDecisions?: number;
 }
 
 export type PipelineWorkerExitReason =
@@ -245,6 +352,8 @@ export interface PipelineStageWorkerSummary {
    * that decision completes.
    */
   decisionSuperseded: number;
+  /** The owner's AI switch during this run, with the waiting AI work (src/modules/evaluation). */
+  aiWork?: AiWorkReport;
   /** Model calls made by this run, by provider/model, with 429/timeout/retry counts. */
   providerCalls?: ProviderCallSummary;
   /** Logical AI calls by served path (FLEX/STANDARD/OPENAI/OPENAI_FALLBACK) with the go-live stop rules. */
@@ -331,10 +440,17 @@ function isPool(value: pg.Pool | pg.PoolClient): value is pg.Pool {
 function incrementSeed(
   summary: SeedPipelineTasksSummary,
   taskType: PipelineStageTaskType,
-  inserted: boolean
+  inserted: boolean,
+  skippedReason?: "JOB_ARCHIVED" | "JOB_IS_LEAD" | "AI_WORK_HELD",
 ): void {
+  // A lead's AI enqueue task is not created: neither inserted nor existing.
+  if (skippedReason === "JOB_IS_LEAD") return;
+  // Held AI work is neither inserted nor existing; the worker summary's aiWork counts it.
+  if (skippedReason === "AI_WORK_HELD") return;
   summary.byType[taskType] ??= { inserted: 0, existing: 0 };
-  if (inserted) {
+  if (skippedReason === "JOB_ARCHIVED") {
+    summary.skippedArchived += 1;
+  } else if (inserted) {
     summary.inserted += 1;
     summary.byType[taskType].inserted += 1;
   } else {
@@ -513,7 +629,105 @@ async function enqueueStageTask(
     mode?: "ENSURE_CURRENT" | "FORCE_RECOMPUTE";
   },
 ): Promise<boolean> {
-  const maxAttempts = MODEL_BACKED_STAGE_TASK_TYPES.has(taskType) ? 3 : 8;
+  return (await enqueueStageTaskResult(taskType, id, payload, clientOrPool, context, intentOptions)).inserted;
+}
+
+/**
+ * A reassessment of a terminal job would change its stored outcome. Deterministic, so never retried and never an engine error:
+ * the task is closed with a repair action, the job is untouched, and the terminal_outcome_conflict zero check keeps it visible.
+ */
+class TerminalOutcomeConflictError extends Error {
+  constructor(readonly jobVersionId: string, readonly details: readonly unknown[]) {
+    super(`${OUTCOME_CONFLICT_REPAIR_ACTION}: job_version_id=${jobVersionId}; the decider would change the stored outcome, so nothing was written.`);
+  }
+}
+
+/** A DECIDE task for the current version of a HARD_REJECTED or UNMATCHED job whose version the decider cannot select. */
+async function isAwaitingContentTerminalDecide(
+  task: ClaimedPipelineTask,
+  clientOrPool: pg.Pool | pg.PoolClient,
+  ctx: WorkspaceContext,
+): Promise<boolean> {
+  const jobVersionId = optionalStringPayload(task, "job_version_id");
+  if (!jobVersionId) return false;
+  const state = await lookupJobState(clientOrPool, ctx, jobVersionId);
+  if (state.latestJobVersionId !== jobVersionId) return false;
+  if (!["HARD_REJECTED", "UNMATCHED"].includes(state.processingState || "")) return false;
+  return !(await jobVersionIsDecidable(clientOrPool, ctx, jobVersionId));
+}
+
+/** The job's latest match run is `matchRunId` and it parked the job UNMATCHED under another matcher policy version. */
+async function isUnmatchedParkedByOtherMatcher(
+  clientOrPool: pg.Pool | pg.PoolClient,
+  ctx: WorkspaceContext,
+  jobVersionId: string,
+  matchRunId: string,
+): Promise<boolean> {
+  const { rows } = await clientOrPool.query<{ parked: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM canonical_jobs c
+         JOIN match_runs mr ON mr.workspace_id = c.workspace_id AND mr.id = c.latest_match_run_id
+        WHERE c.workspace_id = $1 AND c.latest_job_version_id = $2::uuid AND mr.id = $3::uuid
+          AND ${unmatchedParkedByOtherMatcherSql("c", "mr")}) AS parked`,
+    [ctx.workspaceId, jobVersionId, matchRunId],
+  );
+  return Boolean(rows[0]?.parked);
+}
+
+async function jobVersionHasDecision(
+  clientOrPool: pg.Pool | pg.PoolClient,
+  ctx: WorkspaceContext,
+  jobVersionId: string,
+  /** Only a decision stamped under this decider version counts (a decider-version reassessment). */
+  deciderVersion?: string,
+): Promise<boolean> {
+  const { rows } = await clientOrPool.query(
+    `SELECT 1 FROM deterministic_decisions
+      WHERE workspace_id = $1 AND job_version_id = $2 AND ($3::text IS NULL OR decider_version = $3) LIMIT 1`,
+    [ctx.workspaceId, jobVersionId, deciderVersion ?? null],
+  );
+  return rows.length > 0;
+}
+
+/** True when the decider can select the version: a complete description with source content evidence. */
+async function jobVersionIsDecidable(
+  clientOrPool: pg.Pool | pg.PoolClient,
+  ctx: WorkspaceContext,
+  jobVersionId: string,
+): Promise<boolean> {
+  const { rows } = await clientOrPool.query<{ decidable: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM job_versions v JOIN canonical_jobs c ON c.workspace_id = v.workspace_id AND c.id = v.canonical_job_id
+        WHERE v.workspace_id = $1 AND v.id = $2 AND ${decidableJobVersionSql("c", "v")}) AS decidable`,
+    [ctx.workspaceId, jobVersionId],
+  );
+  return Boolean(rows[0]?.decidable);
+}
+
+async function enqueueStageTaskResult(
+  taskType: PipelineStageTaskType,
+  id: string,
+  payload: Record<string, unknown>,
+  clientOrPool: pg.Pool | pg.PoolClient,
+  context: WorkspaceContext,
+  intentOptions?: {
+    producer?: string;
+    requestId?: string;
+    triggerRevisionId?: string | null;
+    mode?: "ENSURE_CURRENT" | "FORCE_RECOMPUTE";
+  },
+) {
+  // A lead never reaches the AI queue. No task is created, so none is left completed to suppress the enqueue once
+  // the job has the employer's or the owner's posting and stops being a lead.
+  if (taskType === AI_WORK_TASK_TYPE && (await isLeadJobVersion(clientOrPool, context.workspaceId, id))) {
+    return { taskId: "", inserted: false, reactivated: false, skippedReason: "JOB_IS_LEAD" as const };
+  }
+  // The one place every AI enqueue task is created (successors, re-route and seed): nothing is created while the
+  // owner's switch is closed or for a job not above the cut-off. The job keeps its state; the seed finds it later.
+  if (taskType === AI_WORK_TASK_TYPE &&
+    !(await jobVersionMayReceiveAiWork(clientOrPool, context.workspaceId, id, readAiWorkSettings()))) {
+    return { taskId: "", inserted: false, reactivated: false, skippedReason: "AI_WORK_HELD" as const };
+  }
   let taskPayload = payload;
   let profileVersionId: string | undefined;
   if (taskType === "MATCH_PROFILE_EVIDENCE") {
@@ -543,17 +757,8 @@ async function enqueueStageTask(
   const jobVersionId = typeof taskPayload.job_version_id === "string"
     ? taskPayload.job_version_id
     : null;
-  if (jobVersionId && [
-    "MATCH_PROFILE_EVIDENCE",
-    "DECIDE_RECOMMENDATION",
-    "ENQUEUE_EXPLANATION",
-  ].includes(taskType)) {
-    const currentContext = await clientOrPool.query<{
-      active_requirement_set_id: string | null;
-      content_hash: string | null;
-      latest_match_run_id: string | null;
-      latest_deterministic_decision_id: string | null;
-    }>(
+  if (jobVersionId && ARTIFACT_CONTEXT_TASK_TYPES.has(taskType)) {
+    const currentContext = await clientOrPool.query<StageArtifactContext>(
       `SELECT jv.active_requirement_set_id,
               jv.content_hash,
               c.latest_match_run_id,
@@ -567,21 +772,61 @@ async function enqueueStageTask(
        LIMIT 1`,
       [context.workspaceId, jobVersionId]
     );
-    const row = currentContext.rows[0];
-    if (row) {
-      taskPayload = {
-        ...taskPayload,
-        content_hash: row.content_hash,
-        active_requirement_set_id: row.active_requirement_set_id,
-        ...(taskType === "DECIDE_RECOMMENDATION" || taskType === "ENQUEUE_EXPLANATION"
-          ? {
-              match_run_id: row.latest_match_run_id,
-              deterministic_decision_id: row.latest_deterministic_decision_id,
-            }
-          : {}),
-      };
-    }
+    taskPayload = withArtifactContext(taskType, taskPayload, currentContext.rows[0]);
   }
+  return enqueuePipelineTask(
+    buildStageTaskInput(taskType, id, taskPayload, context, profileVersionId, intentOptions),
+    clientOrPool,
+    { context }
+  );
+}
+
+const ARTIFACT_CONTEXT_TASK_TYPES = new Set<PipelineStageTaskType>([
+  "MATCH_PROFILE_EVIDENCE",
+  "DECIDE_RECOMMENDATION",
+  "ENQUEUE_EXPLANATION",
+]);
+
+type StageArtifactContext = {
+  active_requirement_set_id: string | null;
+  content_hash: string | null;
+  latest_match_run_id: string | null;
+  latest_deterministic_decision_id: string | null;
+};
+
+function withArtifactContext(
+  taskType: PipelineStageTaskType,
+  payload: Record<string, unknown>,
+  row: StageArtifactContext | undefined,
+): Record<string, unknown> {
+  if (!row || !ARTIFACT_CONTEXT_TASK_TYPES.has(taskType)) return payload;
+  return {
+    ...payload,
+    content_hash: row.content_hash,
+    active_requirement_set_id: row.active_requirement_set_id,
+    ...(taskType === "DECIDE_RECOMMENDATION" || taskType === "ENQUEUE_EXPLANATION"
+      ? {
+          match_run_id: row.latest_match_run_id,
+          deterministic_decision_id: row.latest_deterministic_decision_id,
+        }
+      : {}),
+  };
+}
+
+/** The stored identity of a stage task (key, payload, intent), from a payload that already carries its context. */
+function buildStageTaskInput(
+  taskType: PipelineStageTaskType,
+  id: string,
+  taskPayload: Record<string, unknown>,
+  context: WorkspaceContext,
+  profileVersionId: string | undefined,
+  intentOptions?: {
+    producer?: string;
+    requestId?: string;
+    triggerRevisionId?: string | null;
+    mode?: "ENSURE_CURRENT" | "FORCE_RECOMPUTE";
+  },
+): EnqueuePipelineTaskInput {
   const routingReplayVersion =
     taskType === "ROUTE_LANE" &&
     typeof taskPayload.routing_deferred_replay_version === "string" &&
@@ -614,8 +859,33 @@ async function enqueueStageTask(
     taskPayload.superseded_match_run_id.trim() !== ""
       ? taskPayload.superseded_match_run_id.trim()
       : null;
-  const taskVariant = routingReplayVersion
+  // One embedding task per requirement set: a new active set (a re-extraction) is a new task.
+  const embeddingRequirementSetId =
+    taskType === "PUBLISH_EMBEDDING" &&
+    typeof taskPayload.embedding_requirement_set_id === "string" &&
+    taskPayload.embedding_requirement_set_id.trim() !== ""
+      ? taskPayload.embedding_requirement_set_id.trim()
+      : null;
+  // Each requirement-embedding repair round is its own task: a repeat repair of the same job version is not a no-op.
+  const embeddingRepairSequence =
+    taskType === "PUBLISH_EMBEDDING" && Number.isInteger(taskPayload.embedding_repair_seq) && Number(taskPayload.embedding_repair_seq) > 0
+      ? Number(taskPayload.embedding_repair_seq)
+      : null;
+  // A gate rule change is a new task: the key carries the gate version the job was last gated under.
+  const gateRuleVersion =
+    taskType === "APPLY_HARD_GATES" &&
+    typeof taskPayload.gate_rule_version === "string" &&
+    taskPayload.gate_rule_version.trim() !== ""
+      ? taskPayload.gate_rule_version.trim()
+      : null;
+  const taskVariant = embeddingRepairSequence !== null
+    ? `repair-embedding-${embeddingRepairSequence}`
+    : routingReplayVersion
     ? `repair-${routingReplayVersion}`
+    : embeddingRequirementSetId
+      ? `embed-${embeddingRequirementSetId}`
+    : gateRuleVersion
+      ? `gate-${gateRuleVersion}`
     : laneRoutingRerouteVersion
       ? `reroute-${laneRoutingRerouteVersion}`
       : supersededMatchRunId
@@ -633,18 +903,102 @@ async function enqueueStageTask(
     mode: intentOptions?.mode,
     payload: taskPayload,
   });
-  const result = await enqueuePipelineTask(
-    {
-      taskType,
-      taskKey,
-      payload: taskPayload,
-      maxAttempts,
-      intent,
-    },
-    clientOrPool,
-    { context }
-  );
-  return result.inserted;
+  const maxAttempts = MODEL_BACKED_STAGE_TASK_TYPES.has(taskType) ? 3 : 8;
+  return { taskType, taskKey, payload: taskPayload, maxAttempts, intent };
+}
+
+/**
+ * The seed's form of `enqueueStageTaskResult`: the same AI hold, archive guard, task identity and reopen paths, read
+ * and written for the whole candidate list in a fixed number of round trips (the database is far from the worker).
+ */
+async function enqueueSeedCandidates(
+  taskType: PipelineStageTaskType,
+  candidates: ReadonlyArray<{ id: string; payload: Record<string, unknown> }>,
+  client: QueryClient,
+  context: WorkspaceContext,
+  limit: number,
+  includeTestFixtures: boolean,
+): Promise<{ inserted: number; reopened: number; existing: number; skippedArchived: number }> {
+  let eligible = candidates;
+  // The job-lead rule of `enqueueStageTaskResult` for the whole list: a lead never reaches the AI queue and no task
+  // is created for it. The seed query already filters leads before its cap; this holds even if it did not.
+  if (taskType === AI_WORK_TASK_TYPE && eligible.length > 0) {
+    const leads = new Set(await listLeadJobIds(client as any, context.workspaceId));
+    eligible = eligible.filter((candidate) => !leads.has(String(candidate.payload.canonical_job_id)));
+  }
+  if (taskType === AI_WORK_TASK_TYPE && eligible.length > 0) {
+    const allowed = await jobVersionsThatMayReceiveAiWork(
+      client as any, context.workspaceId, eligible.map((candidate) => candidate.id), readAiWorkSettings());
+    eligible = eligible.filter((candidate) => allowed.has(candidate.id));
+  }
+
+  const jobVersionIdOf = (payload: Record<string, unknown>) =>
+    typeof payload.job_version_id === "string" ? payload.job_version_id : null;
+  const jobVersionIds = [...new Set(eligible.map((candidate) => jobVersionIdOf(candidate.payload))
+    .filter((value): value is string => value !== null))];
+  type SeedTarget = StageArtifactContext & { job_version_id: string; archived_at: Date | string | null; is_test_fixture: boolean | null };
+  const contexts = new Map<string, SeedTarget>();
+  if (jobVersionIds.length > 0) {
+    const { rows } = await client.query<SeedTarget>(
+      `SELECT jv.id::text AS job_version_id,
+              jv.active_requirement_set_id,
+              jv.content_hash,
+              c.latest_match_run_id,
+              c.latest_deterministic_decision_id,
+              c.archived_at,
+              c.is_test_fixture
+       FROM job_versions jv
+       JOIN canonical_jobs c
+         ON c.workspace_id = jv.workspace_id
+        AND c.id = jv.canonical_job_id
+       WHERE jv.workspace_id = $1
+         AND jv.id = ANY($2::uuid[])`,
+      [context.workspaceId, jobVersionIds],
+    );
+    for (const row of rows) contexts.set(row.job_version_id, row);
+  }
+  const archived = (payload: Record<string, unknown>) =>
+    Boolean(contexts.get(jobVersionIdOf(payload) ?? "")?.archived_at);
+  const notArchived = eligible.filter((candidate) => !archived(candidate.payload));
+  const skippedArchived = eligible.length - notArchived.length;
+  // The seed query already excludes fixtures; this holds even if one of them forgot to.
+  const live = includeTestFixtures
+    ? notArchived
+    : notArchived.filter((candidate) => contexts.get(jobVersionIdOf(candidate.payload) ?? "")?.is_test_fixture !== true);
+  if (live.length === 0) return { inserted: 0, reopened: 0, existing: 0, skippedArchived };
+
+  let activeProfileId: string | undefined;
+  if (taskType === "MATCH_PROFILE_EVIDENCE" &&
+      live.some((candidate) => !optionalSeedString(candidate.payload.profile_version_id))) {
+    activeProfileId = await resolveActiveProfileVersionId(client as any, context);
+  } else if (taskType === "DECIDE_RECOMMENDATION") {
+    const { rows } = await client.query<{ id: string }>(
+      `SELECT pv.id FROM profile_versions pv
+        WHERE pv.workspace_id = $1 AND pv.status = 'ACTIVE'
+        ORDER BY pv.created_at DESC LIMIT 1`,
+      [context.workspaceId],
+    );
+    activeProfileId = rows[0]?.id;
+  }
+
+  const inputs = live.map((candidate) => {
+    let payload = candidate.payload;
+    let profileVersionId: string | undefined;
+    if (taskType === "MATCH_PROFILE_EVIDENCE") {
+      profileVersionId = optionalSeedString(payload.profile_version_id) ?? activeProfileId;
+      payload = { ...payload, profile_version_id: profileVersionId };
+    } else if (taskType === "DECIDE_RECOMMENDATION" && activeProfileId) {
+      profileVersionId = activeProfileId;
+      payload = { ...payload, profile_version_id: profileVersionId };
+    }
+    payload = withArtifactContext(taskType, payload, contexts.get(jobVersionIdOf(payload) ?? ""));
+    return buildStageTaskInput(taskType, candidate.id, payload, context, profileVersionId);
+  });
+  return { ...(await enqueuePipelineTasks(inputs, client as any, { context, limit })), skippedArchived };
+}
+
+function optionalSeedString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
 function stageVersion(taskType: PipelineStageTaskType): string {
@@ -678,6 +1032,11 @@ function notBlockedOnJobContentSql(taskType: PipelineStageTaskType): string {
          )`;
 }
 
+/**
+ * One seed step. It always runs, whatever the time already spent: every stage's share of the seeding is guaranteed,
+ * and a step costs a fixed number of round trips. Work already stored under the same identity does not keep the
+ * candidates behind it from being seeded (`seedPastQueuedWork`).
+ */
 async function selectAndEnqueue(
   client: QueryClient,
   ctx: WorkspaceContext,
@@ -688,48 +1047,152 @@ async function selectAndEnqueue(
   build: (row: Record<string, unknown>) => { id: string; payload: Record<string, unknown> },
   enabledTypes?: Set<PipelineStageTaskType>,
   includeTestFixtures = false,
-  deadlineAt?: number,
   seedScope: { jobVersionIds?: readonly string[]; observationIds?: readonly string[] } = {},
   maxSeedPerType = 200,
 ): Promise<void> {
   if (enabledTypes && !enabledTypes.has(taskType)) return;
-  if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
-    summary.timeBudgetExceeded = true;
-    return;
-  }
-  const scopedQuery = scopeSeedQuery(sql, params, seedScope, maxSeedPerType);
-  const { rows } = await client.query<Record<string, unknown>>(scopedQuery.sql, scopedQuery.params);
-  const candidates = rows.map(build);
-  const canonicalJobIds = [...new Set(candidates
-    .map((candidate) => candidate.payload.canonical_job_id)
-    .filter((id): id is string => typeof id === "string" && id.length > 0))];
-  const fixtureIds = new Set<string>();
+  // The live-job scope sits inside the query, before its LIMIT. Only the observation seed has no canonical job.
+  const liveQuery = taskType === "NORMALIZE_OBSERVATION"
+    ? { sql, params }
+    : applyLiveJobScope(sql, params, { includeTestFixtures });
+  let skippedArchived = 0;
+  const result = await seedPastQueuedWork(maxSeedPerType, async (readLimit, slots) => {
+    const limited = withSeedLimit(liveQuery.sql, liveQuery.params, readLimit);
+    const scopedQuery = scopeSeedQuery(limited.sql, limited.params, seedScope, readLimit);
+    const { rows } = await client.query<Record<string, unknown>>(scopedQuery.sql, scopedQuery.params);
+    const look = await enqueueSeedCandidates(taskType, rows.map(build), client, ctx, slots, includeTestFixtures);
+    skippedArchived = look.skippedArchived;
+    return { ...look, read: rows.length };
+  });
+  if (result.inserted + result.existing + skippedArchived === 0) return;
+  summary.byType[taskType] ??= { inserted: 0, existing: 0 };
+  summary.byType[taskType].inserted += result.inserted;
+  summary.byType[taskType].existing += result.existing;
+  summary.inserted += result.inserted;
+  summary.existing += result.existing;
+  summary.skippedArchived += skippedArchived;
+}
 
-  if (!includeTestFixtures && canonicalJobIds.length > 0) {
-    const fixtures = await client.query<{ id: string }>(
-      `SELECT id
-       FROM canonical_jobs
-       WHERE workspace_id = $1
-         AND is_test_fixture = TRUE
-         AND id = ANY($2::uuid[])`,
-      [ctx.workspaceId, canonicalJobIds],
+/** The identity of the work that follows a lift: one per gate decision since it, so a later answer or re-gate is new work. */
+function liftGenerationSql(): string {
+  return `(SELECT 'GATE_LIFT:' || latest.id::text FROM gate_decisions latest
+            WHERE latest.workspace_id = c.workspace_id AND latest.canonical_job_id = c.id
+            ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)`;
+}
+
+/** The generation a gate task gives its successors when the job waits because a re-gate lifted it; otherwise null. */
+async function liftedRepairGeneration(
+  clientOrPool: pg.Pool | pg.PoolClient,
+  ctx: WorkspaceContext,
+  jobVersionId: string,
+): Promise<string | null> {
+  const { rows } = await (clientOrPool as QueryClient).query<{ generation: string | null }>(
+    `SELECT ${liftGenerationSql()} AS generation
+       FROM canonical_jobs c
+      WHERE c.workspace_id = $1 AND c.latest_job_version_id = $2::uuid AND ${liftedAwaitingRematchSql("c")}`,
+    [ctx.workspaceId, jobVersionId],
+  );
+  return rows[0]?.generation ?? null;
+}
+
+/**
+ * Open tasks that will themselves move a lifted job on towards its re-match. Any other open task (an AI step, blocked or
+ * not, or an availability read that may not be due for days) does not hold the lift's own step back.
+ */
+const LIFT_MOVING_TASK_TYPES: readonly PipelineStageTaskType[] = [
+  "APPLY_HARD_GATES", "EXTRACT_DETERMINISTIC_REQUIREMENTS", "PUBLISH_EMBEDDING", "ROUTE_LANE", "MATCH_PROFILE_EVIDENCE",
+];
+
+/**
+ * The decision step (an unroutable verification) is also held by an open decision of its own. A blocked decision does not
+ * hold it: it waits for a match this job will not get before the owner answers.
+ */
+function liftStepHeldBySql(step: PipelineStageTaskType, taskAlias: string): string {
+  const moving = `(${taskAlias}.task_type IN (${LIFT_MOVING_TASK_TYPES.map((type) => `'${type}'`).join(", ")})
+                AND ${taskAlias}.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'BLOCKED_DEPENDENCY'))`;
+  if (step !== "DECIDE_RECOMMENDATION") return moving;
+  return `(${moving} OR (${taskAlias}.task_type = 'DECIDE_RECOMMENDATION'
+                AND ${taskAlias}.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT')))`;
+}
+
+/**
+ * A job a re-gate lifted out of rejection gets the step the gate task would have queued. The tasks of its earlier run can
+ * suppress the ordinary seeds, so the identity is the lift's own. Not while a task that moves the job on is still open
+ * (LIFT_MOVING_TASK_TYPES), so no second copy of a step is queued.
+ */
+async function seedLiftedNextSteps(
+  client: QueryClient,
+  ctx: WorkspaceContext,
+  summary: SeedPipelineTasksSummary,
+  options: {
+    canonicalJobIds: readonly string[] | null;
+    maxPerType: number;
+    enabledTypes?: Set<PipelineStageTaskType>;
+    includeTestFixtures?: boolean;
+    seedScope?: { jobVersionIds?: readonly string[]; observationIds?: readonly string[] };
+  },
+): Promise<void> {
+  const steps: Array<[PipelineStageTaskType, string]> = [
+    ["PUBLISH_EMBEDDING", `(COALESCE(c.processing_state, c.processing_status) = 'PREQUALIFIED' OR ${ROUTABLE_VERIFICATION_SQL})`],
+    ["DECIDE_RECOMMENDATION", `(COALESCE(c.processing_state, c.processing_status) = 'NEEDS_VERIFICATION' AND NOT COALESCE(${ROUTABLE_VERIFICATION_SQL}, FALSE))`],
+  ];
+  for (const [taskType, stateSql] of steps) {
+    await selectAndEnqueue(
+      client,
+      ctx,
+      summary,
+      taskType,
+      `SELECT c.id AS canonical_job_id, jv.id AS job_version_id, ${liftGenerationSql()} AS generation
+       FROM canonical_jobs c
+       JOIN job_versions jv ON jv.workspace_id = c.workspace_id AND jv.id = c.latest_job_version_id
+       WHERE c.workspace_id = $1
+         AND ($3::uuid[] IS NULL OR c.id = ANY($3::uuid[]))
+         AND ${stateSql}
+         AND ${liftedAwaitingRematchSql("c")}
+         AND NOT EXISTS (
+           SELECT 1 FROM pipeline_tasks open_task
+            WHERE open_task.workspace_id = c.workspace_id
+              AND open_task.payload->>'job_version_id' = jv.id::text
+              AND ${liftStepHeldBySql(taskType, "open_task")})
+         AND ${notBlockedOnJobContentSql(taskType)}
+       ORDER BY jv.observed_at ASC
+       LIMIT $2`,
+      [ctx.workspaceId, options.maxPerType, options.canonicalJobIds],
+      (row) => ({
+        id: requiredSeedValue(row, "job_version_id"),
+        payload: {
+          canonical_job_id: requiredSeedValue(row, "canonical_job_id"),
+          job_version_id: requiredSeedValue(row, "job_version_id"),
+          reprocess_existing_state: true,
+          repair_existing_state: true,
+          repair_generation: requiredSeedValue(row, "generation"),
+        },
+      }),
+      options.enabledTypes,
+      options.includeTestFixtures,
+      options.seedScope,
+      options.maxPerType,
     );
-    for (const fixture of fixtures.rows) fixtureIds.add(fixture.id);
   }
+}
 
-  for (let index = 0; index < candidates.length; index += 1) {
-    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
-      summary.timeBudgetExceeded = true;
-      summary.deferredByBudget += candidates.length - index;
-      break;
-    }
-    const task = candidates[index];
-    if (!task) continue;
-    const canonicalJobId = task.payload.canonical_job_id;
-    if (!includeTestFixtures && typeof canonicalJobId === "string" && fixtureIds.has(canonicalJobId)) continue;
-    const inserted = await enqueueStageTask(taskType, task.id, task.payload, client as any, ctx);
-    incrementSeed(summary, taskType, inserted);
-  }
+/**
+ * For a re-gate run outside a worker pass (scripts/regate_job_ids.ts): queues the next step of those of the given jobs the
+ * re-gate lifted out of rejection. Returns how many tasks were queued.
+ */
+export async function queueLiftedNextSteps(
+  db: pg.Pool | pg.PoolClient,
+  context: WorkspaceContext,
+  canonicalJobIds: readonly string[],
+): Promise<number> {
+  if (canonicalJobIds.length === 0) return 0;
+  const summary: SeedPipelineTasksSummary = {
+    inserted: 0, existing: 0, deferredByBudget: 0, timeBudgetExceeded: false, byType: {}, skippedArchived: 0,
+  };
+  await seedLiftedNextSteps(db as unknown as QueryClient, context, summary, {
+    canonicalJobIds, maxPerType: canonicalJobIds.length,
+  });
+  return summary.inserted;
 }
 
 export async function seedRecoverablePipelineTasks(
@@ -744,6 +1207,8 @@ export async function seedRecoverablePipelineTasks(
     includeTestFixtures?: boolean;
     routingDeferredReplayVersion?: string;
     timeBudgetMs?: number;
+    /** The running gate version; defaults to GATE_VERSION. Injectable so the unparseable-version path is testable. */
+    gateVersion?: string;
   } = {}
 ): Promise<SeedPipelineTasksSummary> {
   const pool = clientOrPool || defaultPool;
@@ -754,6 +1219,7 @@ export async function seedRecoverablePipelineTasks(
     existing: 0,
     deferredByBudget: 0,
     timeBudgetExceeded: false,
+    skippedArchived: 0,
     byType: {},
   };
   const maxPerType = options.maxSeedPerType ?? 200;
@@ -812,17 +1278,25 @@ export async function seedRecoverablePipelineTasks(
         )`
       : "FALSE";
 
+    // Leads are filtered before the cap, so they take no seed slot.
+    const leadIds = await listLeadJobIds(client as any, ctx.workspaceId);
+    // The seed leaves out jobs hidden by a passed closing date, so they take none of its slots.
+    const closingDatePassedIds = await listClosingDatePassedJobIds(client as any, ctx.workspaceId);
+
+    const aiWork = readAiWorkSettings();
     // Seed AI enqueue first. Jobs matched and decided outside the task chain (rematch and replay
     // scripts) reach the AI queue only through this seed, and it is the last stage before Apply Now.
-    // Seeding stops at a shared time budget, so this seed must not wait behind the upstream seeds.
-    await selectAndEnqueue(
+    // Every step runs even after the time budget is spent; the order still decides which tasks are created first.
+    // Nothing is seeded while AI work is held. The cut-off filters before the cap, so jobs below it take no slot.
+    if (aiWork.mode === "OPEN") await selectAndEnqueue(
       client as any,
       ctx,
       summary,
       "ENQUEUE_EXPLANATION",
       `SELECT c.id AS canonical_job_id,
               COALESCE(c.latest_job_version_id, jv.id) AS job_version_id,
-              last_deferral.budget_run_id::text AS deferred_budget_run_id
+              last_deferral.budget_run_id::text AS deferred_budget_run_id,
+              last_lead_row.id::text AS lead_superseded_queue_id
        FROM canonical_jobs c
        LEFT JOIN LATERAL (
          SELECT id
@@ -840,11 +1314,25 @@ export async function seedRecoverablePipelineTasks(
          ORDER BY deferral.created_at DESC, deferral.id DESC
          LIMIT 1
        ) last_deferral ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT queue.id
+         FROM evaluation_queue queue
+         WHERE queue.workspace_id = c.workspace_id
+           AND queue.canonical_job_id = c.id
+           AND queue.job_version_id = COALESCE(c.latest_job_version_id, jv.id)
+           AND queue.status = 'SUPERSEDED'
+           AND strpos(queue.last_error, $6::text) > 0
+         ORDER BY queue.enqueued_at DESC, queue.id DESC
+         LIMIT 1
+       ) last_lead_row ON TRUE
        WHERE c.workspace_id = $1
          AND COALESCE(c.processing_state, c.processing_status) IN ('LANE_ROUTED', 'MATCHED', 'QUEUED_FOR_AI', 'DEFERRED_BUDGET')
          AND COALESCE(c.recommendation_eligibility, 'VERIFY') = 'ELIGIBLE'
          -- AI evaluation is for Apply Now outcomes only; TRACK is excluded by design.
          AND c.recommendation_outcome IN (${AI_EVALUATION_OUTCOMES_SQL})
+         AND c.recommendation_requirement_score > $3::numeric
+         AND c.recommendation_score_policy = $4::text
+         AND NOT (c.id = ANY($5::uuid[]))
          AND COALESCE(c.latest_job_version_id, jv.id) IS NOT NULL
          AND EXISTS (
            SELECT 1
@@ -893,7 +1381,13 @@ export async function seedRecoverablePipelineTasks(
          )
        ORDER BY c.updated_at ASC
        LIMIT $2`,
-      [ctx.workspaceId, maxPerType],
+      [
+        ctx.workspaceId,
+        maxPerType,
+        ...(aiWork.mode === "OPEN" ? [aiWork.scoreCutoff, aiWork.scorePolicy] : [null, null]),
+        [...leadIds, ...closingDatePassedIds],
+        LEAD_QUEUE_NOTE,
+      ],
       (row) => ({
         id: requiredSeedValue(row, "job_version_id"),
         payload: {
@@ -909,11 +1403,14 @@ export async function seedRecoverablePipelineTasks(
           ...(typeof row.deferred_budget_run_id === "string" && row.deferred_budget_run_id !== ""
             ? { queue_budget_run_id: row.deferred_budget_run_id }
             : {}),
+          // A queue row superseded because the job was a lead: once it is not one, the same context must run again.
+          ...(typeof row.lead_superseded_queue_id === "string"
+            ? { lead_superseded_queue_id: row.lead_superseded_queue_id }
+            : {}),
         },
       }),
       enabledTypes,
       includeTestFixtures,
-      deadlineAt,
     seedScope,
     maxPerType,
     );
@@ -938,7 +1435,6 @@ export async function seedRecoverablePipelineTasks(
       }),
       enabledTypes,
       includeTestFixtures,
-      deadlineAt,
     seedScope,
     maxPerType,
     );
@@ -1021,7 +1517,6 @@ export async function seedRecoverablePipelineTasks(
       }),
       enabledTypes,
       includeTestFixtures,
-      deadlineAt,
     seedScope,
     maxPerType,
     );
@@ -1073,9 +1568,80 @@ export async function seedRecoverablePipelineTasks(
       }),
       enabledTypes,
       includeTestFixtures,
-      deadlineAt,
     seedScope,
     maxPerType,
+    );
+
+    // The running gate version is parsed here, not in SQL: Postgres does not guarantee AND short-circuit, so a
+    // bad running version could make the cast error instead of selecting nothing. Unparseable: no query at all
+    // (an empty type set makes selectAndEnqueue return before querying).
+    const runningGateVersion = options.gateVersion ?? GATE_VERSION;
+    const runningGateVersionParses = /^(gate-)?[0-9]{1,17}([-.][0-9]{1,17})*$/.test(runningGateVersion);
+    if (!runningGateVersionParses) console.warn("APPLY_HARD_GATES version seed skipped: the running gate version does not parse as a dotted number.");
+    const gateVersionSeedTypes = runningGateVersionParses ? enabledTypes : new Set<PipelineStageTaskType>();
+    // Jobs last gated under an older gate version get a stamp-only version refresh, bounded by
+    // the per-type cap. The task key carries the gate version, so an unchanged version enqueues nothing.
+    await selectAndEnqueue(
+      client as any,
+      ctx,
+      summary,
+      "APPLY_HARD_GATES",
+      `SELECT c.id AS canonical_job_id, jv.id AS job_version_id
+       FROM canonical_jobs c
+       JOIN job_versions jv
+         ON jv.workspace_id = c.workspace_id
+        AND jv.id = COALESCE(c.latest_job_version_id, (
+          SELECT jv2.id FROM job_versions jv2
+           WHERE jv2.workspace_id = c.workspace_id AND jv2.canonical_job_id = c.id
+           ORDER BY jv2.observed_at DESC LIMIT 1))
+       JOIN LATERAL (
+         SELECT gate.gate_version
+         FROM gate_decisions gate
+         WHERE gate.workspace_id = c.workspace_id AND gate.job_version_id = jv.id
+         ORDER BY gate.created_at DESC, gate.id DESC
+         LIMIT 1
+       ) latest_gate ON TRUE
+       WHERE c.workspace_id = $1
+         AND c.archived_at IS NULL
+         AND ($4::boolean OR c.is_test_fixture IS NOT TRUE)
+         AND COALESCE(c.processing_state, c.processing_status) NOT IN ('RAW_STAGED', 'MANUALLY_REMOVED')
+         -- The gate skips a job whose posting is incomplete or has no source content; selecting it would only
+         -- refill the cap every run.
+         AND c.description_quality_status = 'COMPLETE'
+         AND ${sourceContentEvidencePredicate("c.workspace_id", "jv.id")}
+         -- "Older than", not "different from": a job a newer worker (desktop, rollback target) gated under a
+         -- newer version is never reopened. A stored version that does not parse as a dotted number (segments of
+         -- 1 to 17 digits, so the bigint cast cannot overflow) counts as older. The running version ($3) is
+         -- parsed in JS before this query is issued; an unparseable one selects nothing.
+         AND CASE WHEN latest_gate.gate_version ~ '^(gate-)?[0-9]{1,17}([-.][0-9]{1,17})*$'
+             THEN regexp_split_to_array(regexp_replace(latest_gate.gate_version, '^gate-', ''), '[-.]')::bigint[]
+                  < regexp_split_to_array(regexp_replace($3::text, '^gate-', ''), '[-.]')::bigint[]
+             ELSE TRUE END
+         -- One forced gate per job version: skip a job that already has a gate task in flight (for example the
+         -- successor of a forced re-extraction).
+         AND NOT EXISTS (
+           SELECT 1 FROM pipeline_tasks inflight
+            WHERE inflight.workspace_id = c.workspace_id AND inflight.task_type = 'APPLY_HARD_GATES'
+              AND inflight.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'BLOCKED_DEPENDENCY')
+              AND inflight.payload->>'job_version_id' = jv.id::text)
+       ORDER BY jv.observed_at ASC
+       LIMIT $2`,
+      [ctx.workspaceId, maxPerType, runningGateVersion, includeTestFixtures],
+      (row) => ({
+        id: requiredSeedValue(row, "job_version_id"),
+        payload: {
+          canonical_job_id: requiredSeedValue(row, "canonical_job_id"),
+          job_version_id: requiredSeedValue(row, "job_version_id"),
+          // Stamp-only refresh: the handler (gate 11.6, #275) records the new gate version without clearing
+          // lane, match, decision or ranking state. Never force_policy_recalculation here.
+          version_refresh: true,
+          gate_rule_version: runningGateVersion,
+        },
+      }),
+      gateVersionSeedTypes,
+      includeTestFixtures,
+      seedScope,
+      maxPerType,
     );
 
     await selectAndEnqueue(
@@ -1113,9 +1679,67 @@ export async function seedRecoverablePipelineTasks(
       }),
       enabledTypes,
       includeTestFixtures,
-      deadlineAt,
     seedScope,
     maxPerType,
+    );
+
+    // A job whose ACTIVE requirement set has a requirement with no embedding input, or an input with no
+    // published embedding in the configured primary space, gets its embeddings published (one task per set,
+    // idempotent). Without this, a re-extraction (new requirement set) leaves the new texts without vectors.
+    const embeddingConfiguration = getEmbeddingSpaceRegistryConfiguration();
+    await selectAndEnqueue(
+      client as any,
+      ctx,
+      summary,
+      "PUBLISH_EMBEDDING",
+      `SELECT c.id AS canonical_job_id, jv.id AS job_version_id, jv.active_requirement_set_id AS requirement_set_id
+       FROM canonical_jobs c
+       JOIN job_versions jv ON jv.workspace_id = c.workspace_id AND jv.id = c.latest_job_version_id
+       WHERE c.workspace_id = $1
+         AND c.archived_at IS NULL
+         AND ($6::boolean OR c.is_test_fixture IS NOT TRUE)
+         AND jv.active_requirement_set_id IS NOT NULL
+         AND COALESCE(c.processing_state, c.processing_status) NOT IN ('RAW_STAGED', 'HARD_REJECTED', 'MANUALLY_REMOVED')
+         -- One attempt per requirement set: a task for this set in ANY state (completed or failed included)
+         -- ends the candidacy, so attempted jobs cannot sit ahead of fresh ones under the cap.
+         AND NOT EXISTS (
+           SELECT 1 FROM pipeline_tasks attempted
+            WHERE attempted.workspace_id = c.workspace_id AND attempted.task_type = 'PUBLISH_EMBEDDING'
+              AND attempted.task_key LIKE 'PUBLISH_EMBEDDING:' || jv.id::text || ':%:embed-' || jv.active_requirement_set_id::text)
+         AND EXISTS (
+           SELECT 1 FROM job_requirements r
+            WHERE r.workspace_id = c.workspace_id AND r.requirement_set_id = jv.active_requirement_set_id
+              -- The embedding builder embeds only VALIDATED requirements; others can never be published.
+              AND r.status = 'VALIDATED'
+              AND NOT EXISTS (
+                SELECT 1 FROM embedding_inputs ei
+                 WHERE ei.workspace_id = r.workspace_id AND ei.source_type = 'JOB_REQUIREMENT' AND ei.source_id = r.id AND ei.is_current
+                   AND EXISTS (
+                     SELECT 1 FROM v_published_semantic_embeddings se
+                       JOIN embedding_spaces sp ON sp.workspace_id = se.workspace_id AND sp.id = se.embedding_space_id
+                      WHERE se.workspace_id = ei.workspace_id AND se.embedding_input_id = ei.id
+                        AND sp.active = TRUE AND sp.is_fallback_space = FALSE AND LOWER(sp.provider) = LOWER($3)
+                        AND sp.model = $4 AND sp.dimensions = $5)))
+         AND NOT EXISTS (
+           SELECT 1 FROM pipeline_tasks inflight
+            WHERE inflight.workspace_id = c.workspace_id AND inflight.task_type = 'PUBLISH_EMBEDDING'
+              AND inflight.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'BLOCKED_DEPENDENCY')
+              AND inflight.payload->>'job_version_id' = jv.id::text)
+       ORDER BY jv.observed_at ASC
+       LIMIT $2`,
+      [ctx.workspaceId, maxPerType, embeddingConfiguration.primary.provider, embeddingConfiguration.primary.model, embeddingConfiguration.primary.dimensions, includeTestFixtures],
+      (row) => ({
+        id: requiredSeedValue(row, "job_version_id"),
+        payload: {
+          canonical_job_id: requiredSeedValue(row, "canonical_job_id"),
+          job_version_id: requiredSeedValue(row, "job_version_id"),
+          embedding_requirement_set_id: requiredSeedValue(row, "requirement_set_id"),
+        },
+      }),
+      enabledTypes,
+      includeTestFixtures,
+      seedScope,
+      maxPerType,
     );
 
     await selectAndEnqueue(
@@ -1173,10 +1797,13 @@ export async function seedRecoverablePipelineTasks(
       }),
       enabledTypes,
       includeTestFixtures,
-      deadlineAt,
     seedScope,
     maxPerType,
     );
+
+    await seedLiftedNextSteps(client as any, ctx, summary, {
+      canonicalJobIds: null, maxPerType, enabledTypes, includeTestFixtures, seedScope,
+    });
 
     await selectAndEnqueue(
       client as any,
@@ -1246,7 +1873,6 @@ export async function seedRecoverablePipelineTasks(
       }),
       enabledTypes,
       includeTestFixtures,
-      deadlineAt,
     seedScope,
     maxPerType,
     );
@@ -1315,7 +1941,6 @@ export async function seedRecoverablePipelineTasks(
       }),
       enabledTypes,
       includeTestFixtures,
-      deadlineAt,
     seedScope,
     maxPerType,
     );
@@ -1357,7 +1982,6 @@ export async function seedRecoverablePipelineTasks(
         }),
         enabledTypes,
         includeTestFixtures,
-        deadlineAt,
         seedScope,
         maxPerType,
       );
@@ -1417,7 +2041,6 @@ export async function seedRecoverablePipelineTasks(
       }),
       enabledTypes,
       includeTestFixtures,
-      deadlineAt,
       seedScope,
       maxPerType,
     );
@@ -1440,6 +2063,7 @@ export async function seedRecoverablePipelineTasks(
       `SELECT c.id AS canonical_job_id,
               COALESCE(c.latest_job_version_id, jv.id) AS job_version_id,
               active_profile.id AS profile_version_id,
+              ${strandedAfterMatchRunSql("c", "target_jv")} AS superseded_match_run_id,
               TRUE AS reprocess_existing_state
        FROM canonical_jobs c
        CROSS JOIN LATERAL (
@@ -1519,14 +2143,20 @@ export async function seedRecoverablePipelineTasks(
           job_version_id: requiredSeedValue(row, "job_version_id"),
           profile_version_id: row.profile_version_id,
           ...(row.reprocess_existing_state === true ? { reprocess_existing_state: true } : {}),
+          // A stranded job's re-match is named after the run it replaces, so the completed first match cannot suppress it.
+          ...(typeof row.superseded_match_run_id === "string" ? { superseded_match_run_id: row.superseded_match_run_id } : {}),
         },
       }),
       enabledTypes,
       includeTestFixtures,
-      deadlineAt,
     seedScope,
     maxPerType,
     );
+
+    // Before the seed: a blocked decision counts as outstanding and holds later work for its job version back.
+    if (!enabledTypes || enabledTypes.has("DECIDE_RECOMMENDATION")) {
+      summary.reopenedBlockedDecisions = await reopenBlockedDecisionTasks(client as any, ctx, { includeTestFixtures, jobVersionIds: seedScope.jobVersionIds });
+    }
 
     await selectAndEnqueue(
       client as any,
@@ -1560,6 +2190,17 @@ export async function seedRecoverablePipelineTasks(
          LIMIT 1
        ) jv ON TRUE
        WHERE c.workspace_id = $1
+         -- Only what the decider will process (it skips an incomplete posting and one without source content): a skipped job
+         -- would keep the oldest updated_at and fill the cap on every pass.
+         AND c.description_quality_status = 'COMPLETE'
+         -- The states the handler can stamp, shared with the decider zero check (RAW_STAGED and PREQUALIFIED are no-ops there).
+         AND ${deciderSeedableSql("c")}
+         AND EXISTS (
+           SELECT 1 FROM job_versions decidable_version
+            WHERE decidable_version.workspace_id = c.workspace_id
+              AND decidable_version.id = COALESCE(c.latest_job_version_id, jv.id)
+              AND ${sourceContentEvidencePredicate("decidable_version.workspace_id", "decidable_version.id")}
+         )
          AND (
            COALESCE(c.processing_state, c.processing_status) IN (
              'HARD_REJECTED', 'NEEDS_VERIFICATION', 'ROUTING_DEFERRED',
@@ -1623,7 +2264,6 @@ export async function seedRecoverablePipelineTasks(
       }),
       enabledTypes,
       includeTestFixtures,
-      deadlineAt,
     seedScope,
     maxPerType,
     );
@@ -1640,6 +2280,8 @@ export async function seedRecoverablePipelineTasks(
       summary.existing += rechecks.existing;
     }
 
+    // Reported only: no step is skipped when the budget is spent.
+    summary.timeBudgetExceeded = Date.now() >= deadlineAt;
     return summary;
   } finally {
     if (ownsClient && typeof (client as any).release === "function") {
@@ -1795,27 +2437,8 @@ async function jobVersionHasCurrentMatch(
     : "";
   const { rows } = await (clientOrPool as QueryClient).query<{ exists: boolean }>(
     `SELECT EXISTS (
-       SELECT 1
-       FROM canonical_jobs c
-       JOIN job_versions jv
-         ON jv.workspace_id = c.workspace_id
-        AND jv.canonical_job_id = c.id
-        AND jv.id = $2
-       JOIN profile_versions pv
-         ON pv.workspace_id = c.workspace_id
-        AND pv.status = 'ACTIVE'
-       JOIN match_runs mr
-         ON mr.workspace_id = c.workspace_id
-        AND mr.canonical_job_id = c.id
-        AND mr.id = c.latest_match_run_id
-        AND mr.job_version_id = jv.id
-        AND mr.profile_version_id = pv.id
-        AND mr.requirement_set_id = jv.active_requirement_set_id
-        AND mr.job_content_hash = jv.content_hash
-        AND mr.context_fingerprint IS NOT NULL
-        AND mr.status = 'COMPLETED'
-        ${matcherRulesPredicate}
-       WHERE c.workspace_id = $1
+       SELECT 1 FROM canonical_jobs c
+        WHERE c.workspace_id = $1 AND ${currentMatchForVersionSql("c", "$2::uuid", matcherRulesPredicate)}
      ) AS exists`,
     [ctx.workspaceId, jobVersionId]
   );
@@ -1849,7 +2472,9 @@ async function jobVersionHasCompletedRequirementsExtraction(
   clientOrPool: pg.Pool | pg.PoolClient,
   ctx: WorkspaceContext,
   jobVersionId: string,
-  runType: "DETERMINISTIC" | "LLM_QUOTED"
+  runType: "DETERMINISTIC" | "LLM_QUOTED",
+  /** When set, the active requirement set must have been made by this deterministic extractor version. */
+  extractorVersion?: string,
 ): Promise<boolean> {
   const { rows } = await (clientOrPool as QueryClient).query<{ exists: boolean }>(
     `SELECT EXISTS (
@@ -1869,8 +2494,14 @@ async function jobVersionHasCompletedRequirementsExtraction(
          AND jv.id = $2
          AND ps.current_stage = 'REQUIREMENTS_EXTRACTED'
          AND ps.stage_status = 'COMPLETED'
+         AND ($4::text IS NULL OR EXISTS (
+           SELECT 1 FROM requirement_sets active_set
+             JOIN requirement_set_identities active_identity
+               ON active_identity.workspace_id = active_set.workspace_id AND active_identity.id = active_set.requirement_identity_id
+            WHERE active_set.workspace_id = jv.workspace_id AND active_set.id = jv.active_requirement_set_id
+              AND active_identity.deterministic_extractor_version = $4))
        ) AS exists`,
-    [ctx.workspaceId, jobVersionId, runType]
+    [ctx.workspaceId, jobVersionId, runType, extractorVersion ?? null]
   );
   return Boolean(rows[0]?.exists);
 }
@@ -1918,6 +2549,9 @@ function classifyRoutingDependency(laneEvidence: string | null): AutomaticDepend
   return { code: "JOB_EMBEDDING_MISSING", repairTaskType: "PUBLISH_EMBEDDING" };
 }
 
+// NOTE: the space and fact filters here are written independently of the matcher's listSemanticEmbeddingSpaceCandidates, so for a
+// job the matcher blocked this can name EMBEDDING_SPACE_INCOMPATIBLE instead of REQUIREMENT_EMBEDDING_MISSING; both repair with
+// PUBLISH_EMBEDDING. Aligning the two selections is tracked as follow-up work.
 async function classifySemanticMatchDependency(
   clientOrPool: pg.Pool | pg.PoolClient,
   ctx: WorkspaceContext,
@@ -2064,12 +2698,111 @@ async function classifySemanticMatchDependency(
   return { code: "EMBEDDING_SPACE_INCOMPATIBLE", repairTaskType: "PUBLISH_EMBEDDING" };
 }
 
+/**
+ * Requirements the matcher would score (VALIDATED, in the active requirement set) that have no published embedding in the best
+ * single space (a space of this workspace; the guard needs ONE space that holds them all). With no active space every
+ * requirement counts as missing.
+ */
+async function countRequirementsWithoutEmbedding(
+  clientOrPool: pg.Pool | pg.PoolClient,
+  ctx: WorkspaceContext,
+  jobVersionId: string,
+): Promise<{ missing: number; validated: number }> {
+  const { rows } = await (clientOrPool as QueryClient).query<{ validated: number; missing: number | null }>(
+    `WITH requirements AS (
+       SELECT jr.id
+         FROM job_versions jv
+         JOIN job_requirements jr ON jr.workspace_id = jv.workspace_id AND jr.requirement_set_id = jv.active_requirement_set_id
+        WHERE jv.workspace_id = $1 AND jv.id = $2::uuid AND jv.active_requirement_set_id IS NOT NULL AND jr.status = 'VALIDATED'
+     ),
+     spaces AS (SELECT id FROM embedding_spaces WHERE workspace_id = $1 AND active = TRUE),
+     per_space AS (
+       SELECT s.id,
+              (SELECT COUNT(*) FROM requirements r
+                WHERE NOT EXISTS (
+                  SELECT 1 FROM embedding_inputs ei
+                    JOIN v_published_semantic_embeddings se ON se.embedding_input_id = ei.id AND se.embedding_space_id = s.id
+                   WHERE ei.source_type = 'JOB_REQUIREMENT' AND ei.source_id = r.id AND ei.is_current = TRUE)) AS missing
+         FROM spaces s
+     )
+     SELECT (SELECT COUNT(*)::int FROM requirements) AS validated,
+            COALESCE((SELECT MIN(missing)::int FROM per_space), (SELECT COUNT(*)::int FROM requirements)) AS missing`,
+    [ctx.workspaceId, jobVersionId],
+  );
+  return { missing: rows[0]?.missing ?? 0, validated: rows[0]?.validated ?? 0 };
+}
+
+interface EmbeddingRepairPlan {
+  exhausted: boolean;
+  /** Rounds without progress so far, including the one about to be queued. */
+  round: number;
+  /** Total repair tasks queued for this job version: the unique part of each task key. */
+  sequence: number;
+  missing: number;
+}
+
+/**
+ * A repair round that embedded at least one more requirement than the previous block saw is progress and resets the round
+ * counter, so a job with many requirements finishes; MAX_REQUIREMENT_EMBEDDING_REPAIR_ROUNDS rounds in a row without progress
+ * exhaust the repair.
+ */
+async function planRequirementEmbeddingRepair(
+  clientOrPool: pg.Pool | pg.PoolClient,
+  ctx: WorkspaceContext,
+  jobVersionId: string,
+): Promise<EmbeddingRepairPlan> {
+  const { missing, validated } = await countRequirementsWithoutEmbedding(clientOrPool, ctx, jobVersionId);
+  // Absolute bound on the total number of repair tasks, whatever the progress reading says (the missing count is not monotonic).
+  const maxSequence = Math.min(MAX_REQUIREMENT_EMBEDDING_REPAIR_SEQUENCE, Math.ceil(validated / 200) + MAX_REQUIREMENT_EMBEDDING_REPAIR_ROUNDS);
+  const { rows } = await (clientOrPool as QueryClient).query<{ payload: Record<string, unknown> | null }>(
+    `SELECT payload
+       FROM pipeline_tasks
+      WHERE workspace_id = $1 AND task_type = 'PUBLISH_EMBEDDING'
+        AND payload->>'job_version_id' = $2 AND payload ? 'embedding_repair_seq'
+      ORDER BY (payload->>'embedding_repair_seq')::int DESC
+      LIMIT 1`,
+    [ctx.workspaceId, jobVersionId],
+  );
+  const previous = rows[0]?.payload ?? null;
+  if (!previous) return { exhausted: false, round: 1, sequence: 1, missing };
+  const previousMissing = Number(previous.missing_requirements);
+  const previousRound = Number(previous.embedding_repair_round);
+  const previousSequence = Number(previous.embedding_repair_seq);
+  const progressed = Number.isFinite(previousMissing) && missing < previousMissing;
+  const round = progressed ? 1 : previousRound + 1;
+  return {
+    exhausted: round > MAX_REQUIREMENT_EMBEDDING_REPAIR_ROUNDS || previousSequence >= maxSequence,
+    round,
+    sequence: previousSequence + 1,
+    missing,
+  };
+}
+
+export async function moveJobToManualReviewForEmbeddings(
+  clientOrPool: pg.Pool | pg.PoolClient,
+  ctx: WorkspaceContext,
+  jobVersionId: string,
+  rounds: number,
+): Promise<void> {
+  // Only states from which the matcher runs: never a job that is queued for, in, or past AI evaluation, never a hard rejection.
+  const reason = `${EMBEDDING_REPAIR_EXHAUSTED_REASON}: requirement embeddings still missing after ${rounds} repair round(s) without progress (infrastructure failure, not a career outcome)`;
+  await (clientOrPool as QueryClient).query(
+    `UPDATE canonical_jobs
+        SET processing_state = 'NEEDS_MANUAL_REVIEW', processing_status = 'NEEDS_MANUAL_REVIEW', rejection_reason = $3, updated_at = NOW()
+      WHERE workspace_id = $1 AND latest_job_version_id = $2::uuid AND archived_at IS NULL
+        AND COALESCE(processing_state, processing_status) IN ('LANE_ROUTED', 'MATCHED')`,
+    [ctx.workspaceId, jobVersionId, reason],
+  );
+  console.error(`Requirement embeddings still missing for job_version_id=${jobVersionId} after ${rounds} repair round(s): NEEDS_MANUAL_REVIEW (${EMBEDDING_REPAIR_EXHAUSTED_REASON}).`);
+}
+
 async function enqueueDependencyRepair(
   dependency: AutomaticDependency,
   task: ClaimedPipelineTask,
   jobVersionId: string,
   clientOrPool: pg.Pool | pg.PoolClient,
   ctx: WorkspaceContext,
+  extraPayload: Record<string, unknown> = {},
 ): Promise<boolean> {
   const payload = task.payload as Record<string, unknown> | null;
   const repairPayload = {
@@ -2078,6 +2811,7 @@ async function enqueueDependencyRepair(
     repair_dependency: dependency.code,
     repair_generation: SEMANTIC_MATCH_REPAIR_GENERATION,
     repair_attempt: task.attemptNumber,
+    ...extraPayload,
     ...(dependency.repairTaskType === "EXTRACT_DETERMINISTIC_REQUIREMENTS"
       ? { repair_existing_state: true }
       : { reprocess_existing_state: true }),
@@ -2269,6 +3003,8 @@ async function reactivateBlockedDependencyTasks(
   jobVersionId: string,
   clientOrPool: pg.Pool | pg.PoolClient,
   ctx: WorkspaceContext,
+  /** Wake only tasks of this type; by default every task waiting for that repair. */
+  blockedTaskType?: PipelineStageTaskType,
 ): Promise<void> {
   await (clientOrPool as QueryClient).query(
     `UPDATE pipeline_tasks
@@ -2287,9 +3023,61 @@ async function reactivateBlockedDependencyTasks(
      WHERE workspace_id = $1
        AND status = 'BLOCKED_DEPENDENCY'
        AND repair_action = $2
-       AND payload->>'job_version_id' = $3`,
-    [ctx.workspaceId, repairTaskType, jobVersionId],
+       AND payload->>'job_version_id' = $3
+       AND ($4::text IS NULL OR task_type = $4)`,
+    [ctx.workspaceId, repairTaskType, jobVersionId, blockedTaskType ?? null],
   );
+}
+
+/**
+ * Decision tasks that wait for a match, including rows stored with a sentence as their repair_action. Each such row is
+ * given the value the unblock step looks for, and is woken when its handler would no longer block: the job has a current
+ * match, no longer needs one, or has moved to a newer version. A row that still has to wait stays blocked.
+ */
+async function reopenBlockedDecisionTasks(
+  client: QueryClient,
+  ctx: WorkspaceContext,
+  options: {
+    includeTestFixtures: boolean;
+    /** The pass's job-version scope. An observation scope never gets here: the canonical seeds cannot be scoped by one. */
+    jobVersionIds?: readonly string[];
+  },
+): Promise<number> {
+  const waiting = `blocked.workspace_id = $1
+       AND blocked.task_type = 'DECIDE_RECOMMENDATION'
+       AND blocked.status = 'BLOCKED_DEPENDENCY'
+       AND blocked.blocked_on = 'MATCH_PROFILE_EVIDENCE:' || (blocked.payload->>'job_version_id')
+       AND ($2::text[] IS NULL OR blocked.payload->>'job_version_id' = ANY($2::text[]))`;
+  const params = [ctx.workspaceId, options.jobVersionIds ? [...options.jobVersionIds] : null];
+  await client.query(
+    `UPDATE pipeline_tasks blocked
+        SET repair_action = 'MATCH_PROFILE_EVIDENCE', updated_at = NOW()
+      WHERE ${waiting}
+        AND blocked.repair_action IS DISTINCT FROM 'MATCH_PROFILE_EVIDENCE'`,
+    params,
+  );
+  const woken = await client.query<{ id: string }>(
+    `UPDATE pipeline_tasks blocked
+        SET status = 'PENDING', available_at = NOW(), lease_id = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
+            claimed_by = NULL, last_error = NULL, blocked_on = NULL, blocked_reason = NULL, repair_action = NULL,
+            completed_at = NULL, updated_at = NOW()
+       FROM job_versions blocked_version
+       JOIN canonical_jobs c
+         ON c.workspace_id = blocked_version.workspace_id AND c.id = blocked_version.canonical_job_id
+      WHERE ${waiting}
+        AND blocked_version.workspace_id = blocked.workspace_id
+        AND blocked_version.id::text = blocked.payload->>'job_version_id'
+        AND c.archived_at IS NULL
+        ${options.includeTestFixtures ? "" : "AND c.is_test_fixture IS NOT TRUE"}
+        AND (
+          c.latest_job_version_id IS DISTINCT FROM blocked_version.id
+          OR NOT ${decisionRequiresMatchSql("c")}
+          OR ${currentMatchForVersionSql("c", "blocked_version.id")}
+        )
+      RETURNING blocked.id`,
+    params,
+  );
+  return woken.rows.length;
 }
 
 class PipelineTaskRetryAtError extends Error {
@@ -2621,6 +3409,21 @@ async function markTaskTargetProcessingError(
   );
 }
 
+async function latestDecisionCarriesStoredScore(
+  clientOrPool: pg.Pool | pg.PoolClient,
+  ctx: WorkspaceContext,
+  jobVersionId: string,
+): Promise<boolean> {
+  const { rows } = await (clientOrPool as QueryClient).query<{ carried: boolean }>(
+    `SELECT ${carriedScoreDecisionSql("dd")} AS carried
+       FROM canonical_jobs c
+       JOIN deterministic_decisions dd ON dd.workspace_id = c.workspace_id AND dd.id = c.latest_deterministic_decision_id
+      WHERE c.workspace_id = $1 AND c.latest_job_version_id = $2::uuid`,
+    [ctx.workspaceId, jobVersionId],
+  );
+  return rows[0]?.carried === true;
+}
+
 async function maybeEnqueueAfterTask(
   taskType: PipelineStageTaskType,
   task: ClaimedPipelineTask,
@@ -2717,13 +3520,41 @@ async function maybeEnqueueAfterTask(
   }
 
   const state = await lookupJobState(clientOrPool, ctx, jobVersionId);
+  // The re-gate of a restored job re-runs the same job version too. Without its own successor identities the completed
+  // tasks of the first run suppress them, and the restored job would never be re-matched.
+  const restoreReason = taskType === "APPLY_HARD_GATES" && typeof payload.reassessment_reason === "string"
+    && payload.reassessment_reason.startsWith("ARCHIVE_RESTORE:")
+    ? payload.reassessment_reason
+    : null;
+  // A gate task that left a job lifted out of rejection gives its successors the lift's identity, so completed tasks of
+  // an earlier run cannot suppress them and the re-match is queued in the pass that changed the gate outcome.
+  const liftGeneration = taskType === "APPLY_HARD_GATES" && restoreReason === null
+    ? await liftedRepairGeneration(clientOrPool, ctx, jobVersionId)
+    : null;
   const stagePayload = {
     canonical_job_id: state.canonicalJobId ?? payload.canonical_job_id,
     job_version_id: jobVersionId,
-    ...(payload.reprocess_existing_state === true ? { reprocess_existing_state: true } : {}),
+    // A gate-version refresh whose outcome changed re-runs the downstream stages for the SAME job version: its successors need
+    // repair-variant task keys, or the completed tasks of the first run would suppress them and the job would wait forever.
+    ...(payload.reprocess_existing_state === true || restoreReason !== null || (taskType === "APPLY_HARD_GATES" && payload.version_refresh === true)
+      ? { reprocess_existing_state: true }
+      : {}),
+    ...(payload.repair_existing_state === true || restoreReason !== null || (taskType === "APPLY_HARD_GATES" && payload.version_refresh === true)
+      ? { repair_existing_state: true }
+      : {}),
     ...(typeof payload.repair_dependency === "string" ? { repair_dependency: payload.repair_dependency } : {}),
     ...(typeof payload.repair_generation === "string" ? { repair_generation: payload.repair_generation } : {}),
     ...(typeof payload.repair_match_run_id === "string" ? { repair_match_run_id: payload.repair_match_run_id } : {}),
+    // Each gate version gets its own successor identities: a COMPLETED repair-variant task of the same job version (an earlier
+    // repair seed, or an earlier gate-version flip) must not turn this changed-outcome successor into a silent no-op.
+    // repair_generation is whitelisted into the task context and propagates down the chain.
+    ...(taskType === "APPLY_HARD_GATES" && payload.version_refresh === true
+      ? { repair_generation: typeof payload.gate_rule_version === "string" && payload.gate_rule_version.trim() !== "" ? payload.gate_rule_version.trim() : GATE_VERSION }
+      : {}),
+    ...(restoreReason !== null ? { repair_generation: restoreReason } : {}),
+    ...(liftGeneration !== null
+      ? { reprocess_existing_state: true, repair_existing_state: true, repair_generation: liftGeneration }
+      : {}),
   };
 
   if (taskType === "APPLY_HARD_GATES") {
@@ -2749,7 +3580,11 @@ async function maybeEnqueueAfterTask(
 
   if (taskType === "PUBLISH_EMBEDDING") {
     await reactivateBlockedDependencyTasks("PUBLISH_EMBEDDING", jobVersionId, clientOrPool, ctx);
-    await enqueueSuccessor("ROUTE_LANE", jobVersionId, stagePayload);
+    // A gate-version refresh can move the job to HARD_REJECTED/NEEDS_VERIFICATION while an embedding repair is queued;
+    // lane routing has nothing to do for such a job, so no ROUTE_LANE task is created for it.
+    if (!gateOutcomeEndsRouting(state)) {
+      await enqueueSuccessor("ROUTE_LANE", jobVersionId, stagePayload);
+    }
     return insertedSuccessors;
   }
 
@@ -2763,7 +3598,8 @@ async function maybeEnqueueAfterTask(
       // inputs, so the current match and decision stay authoritative. Resume AI enqueue for an
       // eligible job; the payload's routing version gives the task a fresh identity.
       if (
-        state.processingState === "LANE_ROUTED" &&
+        // The re-route leaves a matched job in its state, so these are the states the supersession seed selects.
+        ["LANE_ROUTED", "MATCHED", "DEFERRED_BUDGET"].includes(state.processingState || "") &&
         state.recommendationEligibility === "ELIGIBLE" &&
         isAiEvaluationOutcome(state.recommendationOutcome)
       ) {
@@ -2805,13 +3641,20 @@ async function maybeEnqueueAfterTask(
       return insertedSuccessors;
     }
     await enqueueSuccessor("DECIDE_RECOMMENDATION", jobVersionId, stagePayload);
+    // A decision that blocked for want of this match has another identity than that successor, so it is woken here.
+    // An AI enqueue waiting on the same match stays blocked until a decision completes.
+    await reactivateBlockedDependencyTasks("MATCH_PROFILE_EVIDENCE", jobVersionId, clientOrPool, ctx, "DECIDE_RECOMMENDATION");
     return insertedSuccessors;
   }
 
   if (
     taskType === "DECIDE_RECOMMENDATION" &&
+    // A restored job is still to be re-gated; the decide at the end of that chain queues it for AI.
+    !String(payload.reassessment_reason ?? "").startsWith("ARCHIVE_RESTORE:") &&
     state.recommendationEligibility === "ELIGIBLE" &&
-    isAiEvaluationOutcome(state.recommendationOutcome)
+    isAiEvaluationOutcome(state.recommendationOutcome) &&
+    // An old score never sends a job to AI: a kept result waits for its re-match, whose own decide queues it.
+    !(await latestDecisionCarriesStoredScore(clientOrPool, ctx, jobVersionId))
   ) {
     await enqueueSuccessor("ENQUEUE_EXPLANATION", jobVersionId, stagePayload);
   }
@@ -2834,6 +3677,8 @@ async function executeStageTask(
   budgetRunId: string,
   onSuccessorTaskCreated: () => void,
   onTaskRerouted: () => void,
+  onStampOnly: () => void = () => undefined,
+  onDesignedNoOp: (repairAction: string) => void = () => undefined,
 ): Promise<string | void> {
   if (taskType === "RECHECK_AVAILABILITY") {
     // The read result (verdict, counters, next read) is recorded by the task itself; it has no successor stage.
@@ -2841,6 +3686,7 @@ async function executeStageTask(
     const recheckClient = ownsClient ? await clientOrPool.connect() : (clientOrPool as pg.PoolClient);
     try {
       const outcome = await runAvailabilityRecheck(recheckClient, ctx, task.payload, task.taskId, dependencies.availabilityRecheck);
+      if (outcome.status === "SKIPPED" && outcome.reason === "LINK_NOT_READ") onDesignedNoOp(RECHECK_LINK_NOT_READ);
       if (outcome.status === "SKIPPED") return;
     } finally {
       if (ownsClient) recheckClient.release();
@@ -3085,6 +3931,11 @@ async function executeStageTask(
       // retry/manual-review noise for a job that cannot advance.
       return;
     }
+    // A version-stale active set with a completed run is treated as cached by the extractor unless it is told to reprocess, so a
+    // plain task (a state outside the stale seed's list) would leave the old set in place: force the re-extraction.
+    const staleActiveSet = !reprocess && !(await jobVersionHasCompletedRequirementsExtraction(
+      clientOrPool, ctx, jobVersionId, "DETERMINISTIC", DETERMINISTIC_EXTRACTOR_VERSION,
+    )) && (await jobVersionHasCompletedRequirementsExtraction(clientOrPool, ctx, jobVersionId, "DETERMINISTIC"));
     const summary = await dependencies.runRequirementsExtraction(clientOrPool, {
       context: ctx,
       jobVersionIds: [jobVersionId],
@@ -3092,19 +3943,24 @@ async function executeStageTask(
       quotedMode: "deterministic_only",
       failFastOnQuotedProviderFailure: false,
       ignoreRetryWindow: true,
-      reprocess,
+      reprocess: reprocess || staleActiveSet,
     });
     if (summary.errors > 0) {
       throw new Error(`Deterministic requirement extraction failed for job_version_id=${jobVersionId}.`);
     }
+    // The task is done only when the CURRENT extractor version made the active requirement set: an older-version run that the
+    // extractor left in place is not a result of this task (it would hide a stale extraction behind a completed task).
     const hasCompletedDeterministicRun = await jobVersionHasCompletedRequirementsExtraction(
       clientOrPool,
       ctx,
       jobVersionId,
-      "DETERMINISTIC"
+      "DETERMINISTIC",
+      DETERMINISTIC_EXTRACTOR_VERSION,
     );
     if (!hasCompletedDeterministicRun) {
-      throw new Error(`No completed deterministic requirement extraction found for job_version_id=${jobVersionId}.`);
+      throw new Error(
+        `No completed deterministic requirement extraction by extractor ${DETERMINISTIC_EXTRACTOR_VERSION} found for job_version_id=${jobVersionId}.`,
+      );
     }
     return;
   }
@@ -3112,8 +3968,11 @@ async function executeStageTask(
   if (taskType === "APPLY_HARD_GATES") {
     const payload = (task.payload || {}) as Record<string, unknown>;
     const verificationAnswerRevisionId = optionalStringPayload(task, "verification_answer_revision_id");
+    // A gate-version refresh: re-evaluate, and when the outcome is unchanged only stamp the audit row (see runHardGates).
+    const versionRefresh = payload.version_refresh === true;
     const reprocess = payload.force_policy_recalculation === true ||
       payload.reprocess === true ||
+      versionRefresh ||
       verificationAnswerRevisionId !== undefined;
     const currentState = await lookupJobState(clientOrPool, ctx, jobVersionId);
 
@@ -3148,6 +4007,7 @@ async function executeStageTask(
       jobVersionIds: [jobVersionId],
       limit: 1,
       reprocess,
+      ...(versionRefresh ? { versionRefresh: true } : {}),
       verificationJobVersionId: jobVersionId,
       ...(verificationAnswerRevisionId
         ? { verificationAnswerRevisionId }
@@ -3155,6 +4015,12 @@ async function executeStageTask(
     });
     if (summary.errors > 0) {
       throw new Error(`Hard gate failed for job_version_id=${jobVersionId}.`);
+    }
+    if (versionRefresh && (summary.stamped ?? 0) > 0) {
+      // Stamp-only re-gate: the job keeps its state and its downstream work. Nothing to enqueue and nothing to verify; the
+      // after-complete successor logic is skipped too (it would enqueue PUBLISH_EMBEDDING / DECIDE_RECOMMENDATION from the state).
+      onStampOnly();
+      return;
     }
     const state = await lookupJobState(clientOrPool, ctx, jobVersionId);
     if (!["PREQUALIFIED", "HARD_REJECTED", "NEEDS_VERIFICATION"].includes(state.processingState || "")) {
@@ -3296,9 +4162,11 @@ async function executeStageTask(
         "UNMATCHED",
         "MATCHED",
         "QUEUED_FOR_AI",
+        "DEFERRED_BUDGET",
         "EVALUATING",
         "AI_EVALUATED",
         "EVALUATED",
+        "NEEDS_MANUAL_REVIEW",
       ].includes(processingState ?? "")
     ) {
       if (rerouteSupersededLaneRouting && await findSupersededLaneRouting(clientOrPool, ctx, jobVersionId)) {
@@ -3331,6 +4199,16 @@ async function executeStageTask(
     ) {
       return;
     }
+    if (matchState.processingState === "NEEDS_MANUAL_REVIEW") {
+      const exhausted = await (clientOrPool as QueryClient).query<{ rejection_reason: string | null }>(
+        `SELECT rejection_reason FROM canonical_jobs WHERE workspace_id = $1 AND latest_job_version_id = $2::uuid LIMIT 1`,
+        [ctx.workspaceId, jobVersionId],
+      );
+      if ((exhausted.rows[0]?.rejection_reason ?? "").startsWith(EMBEDDING_REPAIR_EXHAUSTED_REASON)) {
+        // A retry of an exhausted match must not complete silently: fail with the explicit reason until a person re-opens the repair.
+        throw new Error(`${EMBEDDING_REPAIR_EXHAUSTED_REASON}: job_version_id=${jobVersionId} is waiting for manual review of its requirement embeddings.`);
+      }
+    }
     if (
       ![
         "LANE_ROUTED",
@@ -3346,10 +4224,20 @@ async function executeStageTask(
       // ROUTING_DEFERRED and NEEDS_VERIFICATION intentionally have no profile
       // match to perform. Complete stale tasks without converting a holding or
       // verification state into a retry/manual-review failure.
+      onDesignedNoOp(matchNotApplicable(matchState.processingState || "UNKNOWN_STATE"));
       return;
     }
+    const unmatchedSupersededMatchRunId = matchState.processingState === "UNMATCHED"
+      ? optionalStringPayload(task, "superseded_match_run_id")
+      : undefined;
     if (matchState.processingState === "UNMATCHED") {
-      return;
+      // An UNMATCHED job is re-matched only for an explicit re-match of a run the matcher made under an older policy version
+      // (the seed's superseded_match_run_id) while that run is still the job's latest. Any other UNMATCHED job (parked by the
+      // current matcher, or a POLICY_NO_MATCH job the lane router owns) has no match to perform.
+      if (!unmatchedSupersededMatchRunId || !(await isUnmatchedParkedByOtherMatcher(clientOrPool, ctx, jobVersionId, unmatchedSupersededMatchRunId))) {
+        onDesignedNoOp(matchNotApplicable("UNMATCHED"));
+        return;
+      }
     }
     // A MATCHED job is done only when its latest match is current for the active profile. After
     // the active profile changes, a MATCHED job still points at the superseded profile's match and
@@ -3394,8 +4282,43 @@ async function executeStageTask(
     if (summary.errors > 0) {
       throw new Error(`Deterministic matching reported ${summary.errors} error(s).`);
     }
+    if ((summary.blockedOnRequirementEmbeddings ?? []).length > 0) {
+      // The matcher stored no match run: a requirement of this job has no published embedding. Queue the embedding repair and
+      // wait on it; the match runs once the embeddings exist (never on partial embeddings).
+      const dependency = await classifySemanticMatchDependency(clientOrPool, ctx, jobVersionId);
+      // Bounded repair: each round is a new PUBLISH_EMBEDDING task (the round is part of its key). A repair task that
+      // completed and left a requirement unembedded cannot stall the job forever: after the bound the job goes to
+      // NEEDS_MANUAL_REVIEW (an infrastructure failure, never a rejection or a career outcome).
+      const plan = await planRequirementEmbeddingRepair(clientOrPool, ctx, jobVersionId);
+      if (plan.exhausted) {
+        await moveJobToManualReviewForEmbeddings(clientOrPool, ctx, jobVersionId, MAX_REQUIREMENT_EMBEDDING_REPAIR_ROUNDS);
+        throw new Error(
+          `${EMBEDDING_REPAIR_EXHAUSTED_REASON}: job_version_id=${jobVersionId} still has ${plan.missing} requirement(s) without an embedding after ` +
+            `${MAX_REQUIREMENT_EMBEDDING_REPAIR_ROUNDS} repair round(s) without progress; the job is NEEDS_MANUAL_REVIEW.`,
+        );
+      }
+      if (await enqueueDependencyRepair(dependency, task, jobVersionId, clientOrPool, ctx, {
+        embedding_repair_round: plan.round,
+        embedding_repair_seq: plan.sequence,
+        missing_requirements: plan.missing,
+      })) {
+        onSuccessorTaskCreated();
+      }
+      throw new PipelineTaskDependencyBlockedError(
+        `${dependency.code}:${jobVersionId}`,
+        dependency.repairTaskType,
+        `Matching is blocked by ${dependency.code} for job_version_id=${jobVersionId} (embedding repair round ${plan.round} of ${MAX_REQUIREMENT_EMBEDDING_REPAIR_ROUNDS}, ${plan.missing} requirement(s) missing).`,
+      );
+    }
     const state = await lookupJobState(clientOrPool, ctx, jobVersionId);
     if (state.processingState === "UNMATCHED") {
+      if (unmatchedSupersededMatchRunId && await isUnmatchedParkedByOtherMatcher(clientOrPool, ctx, jobVersionId, unmatchedSupersededMatchRunId)) {
+        // The matcher select equals the seed predicate (unmatchedParkedByOtherMatcherSql), so it can skip the job only if it
+        // changed between the seed and the run. The job was UNMATCHED and stays so: a recorded close, never a failure of a
+        // job that carries a valid outcome.
+        onDesignedNoOp(matchNotApplicable("UNMATCHED_NOT_SELECTABLE"));
+        return;
+      }
       return;
     }
     if (state.processingState === "MATCHED") {
@@ -3431,28 +4354,49 @@ async function executeStageTask(
       // own context-specific task identity.
       return;
     }
-    if (["RAW_STAGED", "PREQUALIFIED"].includes(decisionState.processingState || "")) {
+    const decidePayload = (task.payload || {}) as Record<string, unknown>;
+    // A restored job is decided now, whatever stage it is in and with or without a current match. It has its old result
+    // back and the decider keeps it until a re-match, lowered only by a real override.
+    const restored = typeof decidePayload.reassessment_reason === "string" && decidePayload.reassessment_reason.startsWith("ARCHIVE_RESTORE:");
+    if (restored && !(await jobVersionIsDecidable(clientOrPool, ctx, jobVersionId))) {
+      // It keeps the result it had; the stages that complete the content queue the next decision.
+      onDesignedNoOp(decisionNotStampable("AWAITING_CONTENT_NOT_DECIDABLE"));
+      return;
+    }
+    if (!restored && ["RAW_STAGED", "PREQUALIFIED"].includes(decisionState.processingState || "")) {
       // Recommendation decisions are downstream of lane routing. A stale
       // decision task can survive a retry or historical replay while the job
       // is still in the pre-lane funnel; it is not a dependency failure and
       // must not create a permanent blocked/manual-review record.
+      onDesignedNoOp(decisionNotStampable("PRE_ROUTING_STATE"));
       return;
     }
-    if (decisionState.recommendationOutcome && ["HARD_REJECTED", "UNMATCHED"].includes(decisionState.processingState || "")) {
-      // Terminal jobs with recorded recommendation outcomes are complete.
+    if (decisionState.processingState === "MANUALLY_REMOVED") {
+      // The user removed the job while its decision task was pending: nothing to decide, and not a failure.
+      onDesignedNoOp(decisionNotStampable("JOB_REMOVED"));
       return;
     }
-    const matchDependentStates = new Set([
-      "LANE_ROUTED",
-      "MATCHED",
-      "QUEUED_FOR_AI",
-      "EVALUATING",
-      "AI_EVALUATED",
-      "EVALUATED",
-    ]);
+    // Only a decider-version reassessment bypasses the terminal no-op: other enqueuers (a rematch successor, a readiness
+    // refresh) set reprocess_existing_state too and must not re-run the decider on a terminal job that already has a decision.
+    const reassessment = typeof decidePayload.reassessment_reason === "string" && decidePayload.reassessment_reason.startsWith("DECIDER_VERSION:");
+    let terminalWithOutcome = false;
+    if (!restored && decisionState.recommendationOutcome && ["HARD_REJECTED", "UNMATCHED"].includes(decisionState.processingState || "")) {
+      // A terminal job with a recorded outcome needs no decision run, but only when a decision row already exists for this
+      // version (the "completed without result" check expects one) and the task is not a reassessment: a decider-version or
+      // readiness reassessment must stamp a decision under the current decider_version. The decider never changes the job's
+      // processing state, so a HARD_REJECTED job stays HARD_REJECTED.
+      if (!reassessment && await jobVersionHasDecision(clientOrPool, ctx, jobVersionId)) {
+        onDesignedNoOp(decisionNotStampable("TERMINAL_HAS_DECISION"));
+        return;
+      }
+      terminalWithOutcome = true;
+    }
+    // decisionRequiresMatchSql states this rule for the unblock step and the zero check.
+    const matchDependentStates = new Set<string>(MATCH_DEPENDENT_STATES);
     const isRoutingDeferred = decisionState.processingState === "ROUTING_DEFERRED";
     const isUnmatched = decisionState.processingState === "UNMATCHED";
     const requiresCurrentMatch =
+      !restored &&
       !isRoutingDeferred &&
       !isUnmatched &&
       (decisionState.gateDecision === "PASS" || matchDependentStates.has(decisionState.processingState || ""));
@@ -3471,7 +4415,8 @@ async function executeStageTask(
       if (matchTaskInserted) onSuccessorTaskCreated();
       throw new PipelineTaskDependencyBlockedError(
         `MATCH_PROFILE_EVIDENCE:${jobVersionId}`,
-        "Run a current profile match, then resume DECIDE_RECOMMENDATION.",
+        // The task type the unblock step looks for, not a sentence.
+        "MATCH_PROFILE_EVIDENCE",
         `Recommendation decision is blocked until a current match exists for job_version_id=${jobVersionId}.`
       );
     }
@@ -3480,9 +4425,42 @@ async function executeStageTask(
       context: ctx,
       jobVersionIds: [jobVersionId],
       limit: 1,
+      // A terminal job keeps its stored outcome, eligibility and scores: the decision is stamped only if it agrees with them.
+      ...(terminalWithOutcome ? { preserveStoredOutcome: true } : {}),
     });
+    if ((summary.outcomeConflicts ?? 0) > 0) {
+      throw new TerminalOutcomeConflictError(jobVersionId, summary.outcomeConflictDetails ?? []);
+    }
     if (summary.errors > 0) {
       throw new Error(`Recommendation decider reported ${summary.errors} error(s).`);
+    }
+    // Completion guard: the task is a success only when a decision row exists for this version (stamped under the current
+    // decider version for a reassessment), or the decider could not select the job by design, recorded as a repair_action. A
+    // decider run that wrote nothing for a job it should have decided is a failure, never a silent completion.
+    if (!(await jobVersionHasDecision(clientOrPool, ctx, jobVersionId, reassessment ? DECIDER_VERSION : undefined))) {
+      // The job was removed or archived between the claim and the decider run (the decider selects live jobs only).
+      const racedState = await (clientOrPool as QueryClient).query<{ archived: boolean; removed: boolean }>(
+        `SELECT archived_at IS NOT NULL AS archived, COALESCE(processing_state, processing_status) = 'MANUALLY_REMOVED' AS removed
+           FROM canonical_jobs WHERE workspace_id = $1 AND latest_job_version_id = $2::uuid`,
+        [ctx.workspaceId, jobVersionId],
+      );
+      if (racedState.rows[0]?.removed) {
+        onDesignedNoOp(decisionNotStampable("JOB_REMOVED"));
+        return;
+      }
+      if (racedState.rows[0]?.archived) {
+        onDesignedNoOp(decisionNotStampable("JOB_ARCHIVED"));
+        return;
+      }
+      if (!(await jobVersionIsDecidable(clientOrPool, ctx, jobVersionId))) {
+        onDesignedNoOp(decisionNotStampable("AWAITING_CONTENT_NOT_DECIDABLE"));
+        return;
+      }
+      if (isUnmatched && !(await jobVersionHasCurrentMatch(clientOrPool, ctx, jobVersionId, { requireCurrentMatcherRules: false }))) {
+        onDesignedNoOp(decisionNotStampable("NO_CURRENT_MATCH_RUN"));
+        return;
+      }
+      throw new Error(`Recommendation decider wrote no decision for decidable job_version_id=${jobVersionId}.`);
     }
     const state = await lookupJobState(clientOrPool, ctx, jobVersionId);
     if (!state.recommendationOutcome) {
@@ -3494,6 +4472,24 @@ async function executeStageTask(
   if (taskType === "ENQUEUE_EXPLANATION") {
     await requireCurrentLaneRouting(jobVersionId, clientOrPool, ctx);
     await requireCurrentProfileMatchAndDecision(jobVersionId, clientOrPool, ctx);
+    // A task created before its job became a lead completes without queueing: a lead waits for no cut-off approval.
+    if (await isLeadJobVersion(clientOrPool, ctx.workspaceId, jobVersionId)) {
+      onDesignedNoOp(JOB_IS_LEAD_NO_OP_REPAIR_ACTION);
+      return;
+    }
+    // A task whose job is hidden by a passed closing date completes with the reason, so it is reopened after a re-check.
+    if (await isClosingDatePassedJobVersion(clientOrPool, ctx.workspaceId, jobVersionId)) {
+      onDesignedNoOp(CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION);
+      return;
+    }
+    // A task created before the cut-off applied waits, visibly, instead of completing without queueing anything.
+    if (!(await jobVersionMayReceiveAiWork(clientOrPool, ctx.workspaceId, jobVersionId, readAiWorkSettings()))) {
+      throw new PipelineTaskDependencyBlockedError(
+        `AI_SCORE_CUTOFF:${jobVersionId}`,
+        "OWNER_AI_CUTOFF",
+        `job_version_id=${jobVersionId} does not qualify under the approved AI score cut-off and score policy; it waits for the owner's approval or a new decision.`,
+      );
+    }
     await dependencies.runExplanationQueueEnqueuer(clientOrPool, {
       context: ctx,
       jobVersionIds: [jobVersionId],
@@ -3506,6 +4502,22 @@ async function executeStageTask(
 interface PipelineTaskRunMetrics {
   successorTasksCreated: number;
   rerouted: boolean;
+  /** A version-refresh gate stamp: the task completes without any successor enqueue. */
+  stampOnly?: boolean;
+  /** A designed no-op: the task completes without a stage result and records why (src/tasks/designedNoOps.ts). */
+  noOpRepairAction?: string;
+}
+
+/** Job states a deterministic gate decision leaves a job in; lane routing cannot act on them. */
+function gateOutcomeEndsRouting(state: {
+  processingState: string | null;
+  gateDecision: string | null;
+  gateRejectionCodes: string[];
+}): boolean {
+  if (state.processingState === "HARD_REJECTED") return true;
+  // A routable workability verification (unknown work mode, office days, ...) continues through embedding, routing and matching.
+  return state.processingState === "NEEDS_VERIFICATION" &&
+    !isRoutableWorkabilityVerification(state.gateDecision, state.gateRejectionCodes);
 }
 
 async function processClaimedTask(
@@ -3539,6 +4551,21 @@ async function processClaimedTask(
       });
     }
     return;
+  }
+  // A lane-routing or embedding task whose job version a deterministic gate has since moved to HARD_REJECTED or to a non-routable
+  // NEEDS_VERIFICATION has nothing to act on (routing cannot advance it; embedding it only spends provider calls). Routable
+  // workability verification is not covered: it continues through embedding, routing and matching.
+  // That is the gate's decision, not a stage failure: record the task as superseded without retry or dead letter, and leave the
+  // job state and its gate evidence untouched.
+  if (taskType === "ROUTE_LANE" || taskType === "PUBLISH_EMBEDDING") {
+    const gateState = await lookupJobState(clientOrPool, ctx, requireStringPayload(task, "job_version_id"));
+    if (gateOutcomeEndsRouting(gateState)) {
+      await completePipelineTaskAndRun(task, clientOrPool, {
+        context: ctx,
+        repairAction: "SUPERSEDED_BY_GATE_OUTCOME",
+      });
+      return;
+    }
   }
   const isTestFixture = !options.includeTestFixtures && await taskTargetsTestFixture(task, clientOrPool, ctx);
 
@@ -3599,20 +4626,52 @@ async function processClaimedTask(
         return;
       }
     }
-    const retrievedObservationId = await executeStageTask(
-      taskType,
-      task,
-      clientOrPool,
-      ctx,
-      dependencies,
-      options.budgetRunId,
-      () => { metrics.successorTasksCreated += 1; },
-      () => { metrics.rerouted = true; },
-    );
+    if (taskType === "DECIDE_RECOMMENDATION" && (await isAwaitingContentTerminalDecide(task, clientOrPool, ctx))) {
+      // A terminal job whose version the decider cannot select (incomplete description or no source content) is awaiting
+      // content: its stored outcome is information only. Close with an explicit recorded reason, not a blocked dependency and not a
+      // silent no-result; the completed-without-result check and the reopen rule tell it from a lost result by this code.
+      await completePipelineTaskAndRun(task, clientOrPool, {
+        context: ctx,
+        repairAction: decisionNotStampable("AWAITING_CONTENT_NOT_DECIDABLE"),
+      });
+      return;
+    }
+    let retrievedObservationId: Awaited<ReturnType<typeof executeStageTask>>;
+    try {
+      retrievedObservationId = await executeStageTask(
+        taskType,
+        task,
+        clientOrPool,
+        ctx,
+        dependencies,
+        options.budgetRunId,
+        () => { metrics.successorTasksCreated += 1; },
+        () => { metrics.rerouted = true; },
+        () => { metrics.stampOnly = true; },
+        (repairAction) => { metrics.noOpRepairAction = repairAction; },
+      );
+    } catch (error) {
+      if (!(error instanceof TerminalOutcomeConflictError)) throw error;
+      // Close, do not retry or fail: the recompute is deterministic and the job must keep its state (no PROCESSING_ERROR).
+      await completePipelineTaskAndRun(task, clientOrPool, {
+        context: ctx,
+        repairAction: OUTCOME_CONFLICT_REPAIR_ACTION,
+        afterComplete: async (transactionClient) => {
+          await (transactionClient as QueryClient).query(
+            `UPDATE pipeline_tasks SET payload = payload || jsonb_build_object('outcome_conflict', $3::jsonb)
+              WHERE workspace_id = $1 AND id = $2`,
+            // The decider version the conflict was closed under scopes the seed exclusion and the zero check to this version.
+            [ctx.workspaceId, task.taskId, JSON.stringify({ decider_version: DECIDER_VERSION, details: error.details })],
+          );
+        },
+      });
+      return;
+    }
     await completePipelineTaskAndRun(task, clientOrPool, {
       context: ctx,
+      ...(metrics.noOpRepairAction ? { repairAction: metrics.noOpRepairAction } : {}),
       afterComplete: async (transactionClient) => {
-        if (!metrics.rerouted) {
+        if (!metrics.rerouted && !metrics.stampOnly) {
           metrics.successorTasksCreated += await maybeEnqueueAfterTask(
             taskType,
             task,
@@ -3647,6 +4706,9 @@ export async function runPipelineStageTaskWorker(
   const client = ownsClient ? await pool.connect() : pool;
   const ctx = options.context ?? (await resolveWorkspaceContext(client as any));
   const taskTypes = options.taskTypes ?? [...PIPELINE_STAGE_TASK_TYPES];
+  // Held AI tasks are not claimed (nor reconciled): they stay PENDING, untouched, until the owner's go.
+  const aiWork = readAiWorkSettings();
+  const claimTypes = claimableTaskTypes(taskTypes, aiWork);
   const maxTasks = options.maxTasks ?? 100;
   const claimBatchSize = options.claimBatchSize ?? 1;
   const stageQuantum = Math.max(1, Math.floor(options.stageQuantum ?? 1));
@@ -3710,6 +4772,8 @@ export async function runPipelineStageTaskWorker(
 
   try {
     throwIfWorkerCancelled(options.abortSignal);
+    // Waits for a re-match that began between runs (a new profile, for example) start their clock here.
+    await syncRematchWaits(client, ctx.workspaceId);
 
     if (options.seed !== false) {
       summary.seeded = await seedRecoverablePipelineTasks(client as any, {
@@ -3725,7 +4789,8 @@ export async function runPipelineStageTaskWorker(
       });
     }
 
-    if (options.reconcileStalePending !== false) {
+    // An empty type list means "all types" to the reconciler, so it is not called with an emptied one.
+    if (options.reconcileStalePending !== false && !(taskTypes.length > 0 && claimTypes.length === 0)) {
       const reconciliationBudgetRemainingMs = Math.max(
         1,
         Math.min(staleReconciliationTimeBudgetMs, preparationBudgetMs - (Date.now() - startedAt)),
@@ -3737,7 +4802,7 @@ export async function runPipelineStageTaskWorker(
           apply: true,
           limit: options.maxStalePendingReconciliation ?? 100,
           timeBudgetMs: reconciliationBudgetRemainingMs,
-          taskTypes,
+          taskTypes: claimTypes,
           jobVersionIds: options.jobVersionIds,
           observationIds: options.observationIds,
         },
@@ -3781,7 +4846,7 @@ export async function runPipelineStageTaskWorker(
         if (summary.claimed + reservedTotal >= maxTasks || !canStartAnotherTask()) return null;
         if (!round) {
           const plan = planPipelineStageRound(
-            taskTypes,
+            claimTypes,
             stageQuantum,
             claimedByType,
             options.maxTasksByType ?? {},
@@ -3817,7 +4882,7 @@ export async function runPipelineStageTaskWorker(
           return { entry, limit };
         }
         if (currentRound.openClaims > 0) return "WAIT";
-        if (!currentRound.madeProgress || taskTypes.every((taskType) => (claimedByType[taskType] ?? 0) >= stageLimitFor(taskType))) {
+        if (!currentRound.madeProgress || claimTypes.every((taskType) => (claimedByType[taskType] ?? 0) >= stageLimitFor(taskType))) {
           dispatchDone = true;
           return null;
         }
@@ -4033,9 +5098,17 @@ export async function runPipelineStageTaskWorker(
         ? Math.round((stageSummary.executionDurationMs / stageSummary.claimed) / 10) / 100
         : null;
     }
-    const stageLimitsReached = taskTypes.every((taskType) =>
+    const stageLimitsReached = claimTypes.length > 0 && claimTypes.every((taskType) =>
       (claimedByType[taskType] ?? 0) >= Math.max(1, Math.floor(options.maxTasksByType?.[taskType] ?? maxTasks))
     );
+    // A lead's unstarted queue row is not waiting AI work: it is superseded here whether or not the owner's switch
+    // is open, because the enqueuer and the evaluation worker, which also do this, do not run while it is closed.
+    if (taskTypes.includes(AI_WORK_TASK_TYPE)) {
+      const supersededLeadRows = await supersedeLeadEvaluationQueueRows(client, { workspaceId: ctx.workspaceId });
+      if (supersededLeadRows > 0) {
+        console.log(`[pipeline-worker] superseded ${supersededLeadRows} evaluation queue row(s) of leads.`);
+      }
+    }
     summary.durationMs = durationMs;
     summary.providerCalls = summarizeProviderCalls(diffProviderCalls(providerCallsAtStart, snapshotProviderCalls()));
     if (summary.providerCalls.total_calls > 0) {
@@ -4055,7 +5128,15 @@ export async function runPipelineStageTaskWorker(
         : stageLimitsReached
           ? "STAGE_LIMIT_REACHED"
           : "QUEUE_DRAINED";
+    if (taskTypes.includes(AI_WORK_TASK_TYPE)) {
+      summary.aiWork = await describeAiWork(client, ctx.workspaceId, AI_EVALUATION_OUTCOMES, aiWork);
+      if (aiWork.mode === "HELD") {
+        console.warn(`[pipeline-worker] AI work is held (${aiWork.reason}): ${JSON.stringify(summary.aiWork)}`);
+      }
+    }
 
+    // Waits that began or ended during this run.
+    await syncRematchWaits(client, ctx.workspaceId);
     return summary;
   } finally {
     if (ownsClient && typeof (client as any).release === "function") {
@@ -4063,3 +5144,6 @@ export async function runPipelineStageTaskWorker(
     }
   }
 }
+
+/** The production stage dependencies, for tests that replace a single stage. */
+export const defaultPipelineStageWorkerDependencies: PipelineStageWorkerDependencies = defaultDependencies;

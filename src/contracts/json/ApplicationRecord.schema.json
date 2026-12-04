@@ -109,6 +109,10 @@
           ],
           "default": null
         },
+        "closing_date_passed": {
+          "type": "boolean",
+          "default": false
+        },
         "application_status": {
           "type": "string",
           "enum": [

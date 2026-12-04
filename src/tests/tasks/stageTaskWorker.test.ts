@@ -14,6 +14,54 @@ import {
   type PipelineStageWorkerOptions,
 } from "../../tasks/stageTaskWorker.js";
 import { classifyDescriptionQuality } from "../../pipeline/descriptionQuality.js";
+import { openAiWorkForSuite } from "../fixtures/aiWorkSwitch.js";
+
+openAiWorkForSuite();
+
+describe("stage worker while the owner's AI switch is closed", () => {
+  const ctx = {
+    workspaceId: "11111111-1111-4111-8111-111111111111",
+    workspaceKey: "default",
+    userId: "22222222-2222-4222-8222-222222222222",
+    userKey: "local_user",
+    role: "OWNER" as const,
+  };
+  const statements = async (run: (client: any) => Promise<unknown>) => {
+    const calls: Array<[string, unknown[]]> = [];
+    const query = vi.fn(async (sql: string, params: unknown[] = []) => {
+      calls.push([sql, params]);
+      return { rows: [], rowCount: 0 };
+    });
+    vi.stubEnv("AI_EVALUATION_ENABLED", "false");
+    try {
+      await run({ query });
+    } finally {
+      vi.stubEnv("AI_EVALUATION_ENABLED", "true");
+    }
+    return calls;
+  };
+  const reconcileQueries = (calls: Array<[string, unknown[]]>) =>
+    calls.filter(([sql]) => sql.includes("FROM pipeline_tasks AS task") && sql.includes("task.status = 'PENDING'"));
+  const runWorker = (taskTypes: Array<"DECIDE_RECOMMENDATION" | "ENQUEUE_EXPLANATION">) => statements((client) =>
+    runPipelineStageTaskWorkerImpl(client, { context: ctx, seed: false, taskTypes, maxTasks: 1, heartbeatSeconds: 0 }));
+
+  it("reconciles only the types it may claim", async () => {
+    const calls = reconcileQueries(await runWorker(["DECIDE_RECOMMENDATION", "ENQUEUE_EXPLANATION"]));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]![1]).toContainEqual(["DECIDE_RECOMMENDATION"]);
+    expect(JSON.stringify(calls[0]![1])).not.toContain("ENQUEUE_EXPLANATION");
+  });
+
+  it("does not reconcile at all when every requested type is held (an empty list would mean all types)", async () => {
+    expect(reconcileQueries(await runWorker(["ENQUEUE_EXPLANATION"]))).toEqual([]);
+  });
+
+  it("does not run the AI enqueue seed query", async () => {
+    const calls = await statements((client) =>
+      seedRecoverablePipelineTasks(client, { context: ctx, taskTypes: ["ENQUEUE_EXPLANATION"] }));
+    expect(calls.filter(([sql]) => sql.includes("last_deferral.budget_run_id"))).toEqual([]);
+  });
+});
 
 describe("stageTaskWorker", () => {
   it("parses a validated task allowlist for deterministic recovery", () => {
@@ -359,8 +407,8 @@ describe("stageTaskWorker", () => {
     expect(buildPipelineTaskKey("ROUTE_LANE", "version-1", "lane_router_v1", undefined, "repair")).toBe(
       "ROUTE_LANE:version-1:lane_router_v1:repair"
     );
-    expect(buildPipelineTaskKey("DECIDE_RECOMMENDATION", "version-1", "recommendation_decider_v1", undefined, "repair")).toBe(
-      "DECIDE_RECOMMENDATION:version-1:recommendation_decider_v1:repair"
+    expect(buildPipelineTaskKey("DECIDE_RECOMMENDATION", "version-1", "recommendation_decider_v4", undefined, "repair")).toBe(
+      "DECIDE_RECOMMENDATION:version-1:recommendation_decider_v4:repair"
     );
   });
 
@@ -1003,6 +1051,382 @@ describe("stageTaskWorker", () => {
     ).toBe(true);
   });
 
+  it("blocks a job the matcher left without a match run because a requirement has no embedding, and schedules the embedding repair", async () => {
+    const calls: Array<{ sql: string; params?: unknown[] }> = [];
+    let stateReads = 0;
+    const query = vi.fn(async (sql: string, params?: unknown[]) => {
+      calls.push({ sql, params });
+      if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 0 };
+      if (sql.includes("WITH claimable AS")) {
+        return {
+          rows: [{
+            id: "task-semantic-gap",
+            workspace_id: ctx.workspaceId,
+            task_type: "MATCH_PROFILE_EVIDENCE",
+            task_key: "MATCH_PROFILE_EVIDENCE:version-gap:deterministic_matcher_v1:profile:profile-1",
+            payload: { canonical_job_id: "job-gap", job_version_id: "version-gap" },
+            status: "RUNNING",
+            available_at: new Date().toISOString(),
+            lease_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            lease_expires_at: new Date(Date.now() + 300000).toISOString(),
+            heartbeat_at: new Date().toISOString(),
+            claimed_by: "worker:test",
+            attempt_count: 1,
+            max_attempts: 8,
+            last_error: null,
+            dead_letter_reason: null,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+            completed_at: null,
+          }],
+        };
+      }
+      if (sql.includes("INSERT INTO pipeline_task_attempts")) return { rows: [], rowCount: 1 };
+      if (sql.includes("c.is_test_fixture")) return { rows: [{ exists: false }], rowCount: 1 };
+      if (sql.includes("FROM job_versions jv") && sql.includes("JOIN canonical_jobs c")) {
+        stateReads += 1;
+        return {
+          rows: [{
+            canonical_job_id: "job-gap",
+            processing_state: "LANE_ROUTED",
+            primary_lane: "CORE_AI_DATA",
+            lane_evidence: null,
+            routing_disposition: "ROUTED",
+            profile_match_status: null,
+            gate_decision: "PASS",
+            recommendation_eligibility: null,
+            recommendation_outcome: null,
+            latest_job_version_id: "version-gap",
+          }],
+        };
+      }
+      if (sql.includes("FROM job_version_pipeline_state ps") && sql.includes("requirement_extraction_runs rer")) {
+        return { rows: [{ exists: true }], rowCount: 1 };
+      }
+      if (sql.includes("WITH configured_spaces AS")) {
+        return {
+          rows: [{
+            has_active_space: true,
+            requirements_complete: false,
+            profile_facts_complete: true,
+            complete_cohort: false,
+          }],
+        };
+      }
+      if (sql.includes("INSERT INTO pipeline_tasks")) return { rows: [{ id: "task-embedding-repair" }], rowCount: 1 };
+      if (sql.includes("UPDATE pipeline_task_attempts")) return { rows: [], rowCount: 1 };
+      if (sql.includes("UPDATE pipeline_tasks")) return { rows: [{ id: "task-semantic-gap" }], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    });
+    const fakeClient = { query } as any;
+    const deps = dependencies({ runDeterministicMatcher: vi.fn(async () => ({ matchedJobs: 0, skippedJobs: 0, errors: 0, blockedOnRequirementEmbeddings: ["job-gap"] })) });
+
+    const summary = await runPipelineStageTaskWorker(
+      fakeClient,
+      {
+        context: ctx,
+        seed: false,
+        taskTypes: ["MATCH_PROFILE_EVIDENCE"],
+        maxTasks: 1,
+        heartbeatSeconds: 0,
+      },
+      deps,
+    );
+
+    expect(stateReads).toBeGreaterThanOrEqual(1);
+    const profileEmbeddingCheck = calls.find((call) => call.sql.includes("WITH configured_spaces AS"));
+    expect(profileEmbeddingCheck?.sql).toContain("fact.fact_type <> 'CONTACT'");
+    expect(profileEmbeddingCheck?.sql).toContain("fact.confidentiality IN ('PUBLIC', 'PRIVATE_REUSABLE')");
+    expect(summary).toMatchObject({ completed: 0, blocked: 1, failed: 0, deadLettered: 0 });
+    expect(deps.runDeterministicMatcher).toHaveBeenCalledOnce();
+    expect(
+      calls.some((call) =>
+        call.sql.includes("INSERT INTO pipeline_tasks") && call.params?.[1] === "PUBLISH_EMBEDDING" &&
+        JSON.stringify(call.params).includes('"embedding_repair_round":1'),
+      ),
+    ).toBe(true);
+    expect(
+      calls.some((call) =>
+        call.sql.includes("UPDATE pipeline_tasks") &&
+        call.sql.includes("BLOCKED_DEPENDENCY") &&
+        call.params?.[4] === "REQUIREMENT_EMBEDDING_MISSING:version-gap",
+      ),
+    ).toBe(true);
+  });
+
+  it("after three repair rounds a job still missing a requirement embedding goes to NEEDS_MANUAL_REVIEW (infrastructure failure), not another repair", async () => {
+    const calls: Array<{ sql: string; params?: unknown[] }> = [];
+    let stateReads = 0;
+    const query = vi.fn(async (sql: string, params?: unknown[]) => {
+      calls.push({ sql, params });
+      if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 0 };
+      if (sql.includes("WITH claimable AS")) {
+        return {
+          rows: [{
+            id: "task-semantic-gap",
+            workspace_id: ctx.workspaceId,
+            task_type: "MATCH_PROFILE_EVIDENCE",
+            task_key: "MATCH_PROFILE_EVIDENCE:version-gap:deterministic_matcher_v1:profile:profile-1",
+            payload: { canonical_job_id: "job-gap", job_version_id: "version-gap" },
+            status: "RUNNING",
+            available_at: new Date().toISOString(),
+            lease_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            lease_expires_at: new Date(Date.now() + 300000).toISOString(),
+            heartbeat_at: new Date().toISOString(),
+            claimed_by: "worker:test",
+            attempt_count: 1,
+            max_attempts: 8,
+            last_error: null,
+            dead_letter_reason: null,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+            completed_at: null,
+          }],
+        };
+      }
+      if (sql.includes("INSERT INTO pipeline_task_attempts")) return { rows: [], rowCount: 1 };
+      if (sql.includes("c.is_test_fixture")) return { rows: [{ exists: false }], rowCount: 1 };
+      if (sql.includes("FROM job_versions jv") && sql.includes("JOIN canonical_jobs c")) {
+        stateReads += 1;
+        return {
+          rows: [{
+            canonical_job_id: "job-gap",
+            processing_state: "LANE_ROUTED",
+            primary_lane: "CORE_AI_DATA",
+            lane_evidence: null,
+            routing_disposition: "ROUTED",
+            profile_match_status: null,
+            gate_decision: "PASS",
+            recommendation_eligibility: null,
+            recommendation_outcome: null,
+            latest_job_version_id: "version-gap",
+          }],
+        };
+      }
+      if (sql.includes("FROM job_version_pipeline_state ps") && sql.includes("requirement_extraction_runs rer")) {
+        return { rows: [{ exists: true }], rowCount: 1 };
+      }
+      if (sql.includes("WITH configured_spaces AS")) {
+        return {
+          rows: [{
+            has_active_space: true,
+            requirements_complete: false,
+            profile_facts_complete: true,
+            complete_cohort: false,
+          }],
+        };
+      }
+      if (sql.includes("embedding_repair_seq")) return { rows: [{ payload: { embedding_repair_round: 3, embedding_repair_seq: 3, missing_requirements: 1 } }], rowCount: 1 };
+      if (sql.includes("per_space")) return { rows: [{ validated: 1, missing: 1 }], rowCount: 1 };
+      if (sql.includes("INSERT INTO pipeline_tasks")) return { rows: [{ id: "task-embedding-repair" }], rowCount: 1 };
+      if (sql.includes("UPDATE pipeline_task_attempts")) return { rows: [], rowCount: 1 };
+      if (sql.includes("UPDATE pipeline_tasks")) return { rows: [{ id: "task-semantic-gap" }], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    });
+    const fakeClient = { query } as any;
+    const deps = dependencies({ runDeterministicMatcher: vi.fn(async () => ({ matchedJobs: 0, skippedJobs: 0, errors: 0, blockedOnRequirementEmbeddings: ["job-gap"] })) });
+
+    const summary = await runPipelineStageTaskWorker(
+      fakeClient,
+      {
+        context: ctx,
+        seed: false,
+        taskTypes: ["MATCH_PROFILE_EVIDENCE"],
+        maxTasks: 1,
+        heartbeatSeconds: 0,
+      },
+      deps,
+    );
+
+    expect(summary).toMatchObject({ completed: 0, blocked: 0 });
+    expect(calls.some((call) => call.sql.includes("UPDATE canonical_jobs") && call.sql.includes("NEEDS_MANUAL_REVIEW"))).toBe(true);
+    // No further repair task is queued and the job is never rejected.
+    expect(calls.some((call) => call.sql.includes("INSERT INTO pipeline_tasks") && call.params?.[1] === "PUBLISH_EMBEDDING")).toBe(false);
+    expect(calls.some((call) => call.sql.includes("processing_state = 'HARD_REJECTED'") || call.sql.includes("gate_decision = 'HARD_REJECT'"))).toBe(false);
+  });
+
+  it("a flip-flopping missing count cannot loop forever: the absolute repair-task bound sends the job to NEEDS_MANUAL_REVIEW even though each reading looks like progress", async () => {
+    const calls: Array<{ sql: string; params?: unknown[] }> = [];
+    let stateReads = 0;
+    const query = vi.fn(async (sql: string, params?: unknown[]) => {
+      calls.push({ sql, params });
+      if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 0 };
+      if (sql.includes("WITH claimable AS")) {
+        return {
+          rows: [{
+            id: "task-semantic-gap",
+            workspace_id: ctx.workspaceId,
+            task_type: "MATCH_PROFILE_EVIDENCE",
+            task_key: "MATCH_PROFILE_EVIDENCE:version-gap:deterministic_matcher_v1:profile:profile-1",
+            payload: { canonical_job_id: "job-gap", job_version_id: "version-gap" },
+            status: "RUNNING",
+            available_at: new Date().toISOString(),
+            lease_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            lease_expires_at: new Date(Date.now() + 300000).toISOString(),
+            heartbeat_at: new Date().toISOString(),
+            claimed_by: "worker:test",
+            attempt_count: 1,
+            max_attempts: 8,
+            last_error: null,
+            dead_letter_reason: null,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+            completed_at: null,
+          }],
+        };
+      }
+      if (sql.includes("INSERT INTO pipeline_task_attempts")) return { rows: [], rowCount: 1 };
+      if (sql.includes("c.is_test_fixture")) return { rows: [{ exists: false }], rowCount: 1 };
+      if (sql.includes("FROM job_versions jv") && sql.includes("JOIN canonical_jobs c")) {
+        stateReads += 1;
+        return {
+          rows: [{
+            canonical_job_id: "job-gap",
+            processing_state: "LANE_ROUTED",
+            primary_lane: "CORE_AI_DATA",
+            lane_evidence: null,
+            routing_disposition: "ROUTED",
+            profile_match_status: null,
+            gate_decision: "PASS",
+            recommendation_eligibility: null,
+            recommendation_outcome: null,
+            latest_job_version_id: "version-gap",
+          }],
+        };
+      }
+      if (sql.includes("FROM job_version_pipeline_state ps") && sql.includes("requirement_extraction_runs rer")) {
+        return { rows: [{ exists: true }], rowCount: 1 };
+      }
+      if (sql.includes("WITH configured_spaces AS")) {
+        return {
+          rows: [{
+            has_active_space: true,
+            requirements_complete: false,
+            profile_facts_complete: true,
+            complete_cohort: false,
+          }],
+        };
+      }
+      if (sql.includes("embedding_repair_seq")) return { rows: [{ payload: { embedding_repair_round: 1, embedding_repair_seq: 4, missing_requirements: 10 } }], rowCount: 1 };
+      if (sql.includes("per_space")) return { rows: [{ validated: 1, missing: 9 }], rowCount: 1 };
+      if (sql.includes("INSERT INTO pipeline_tasks")) return { rows: [{ id: "task-embedding-repair" }], rowCount: 1 };
+      if (sql.includes("UPDATE pipeline_task_attempts")) return { rows: [], rowCount: 1 };
+      if (sql.includes("UPDATE pipeline_tasks")) return { rows: [{ id: "task-semantic-gap" }], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    });
+    const fakeClient = { query } as any;
+    const deps = dependencies({ runDeterministicMatcher: vi.fn(async () => ({ matchedJobs: 0, skippedJobs: 0, errors: 0, blockedOnRequirementEmbeddings: ["job-gap"] })) });
+
+    const summary = await runPipelineStageTaskWorker(
+      fakeClient,
+      {
+        context: ctx,
+        seed: false,
+        taskTypes: ["MATCH_PROFILE_EVIDENCE"],
+        maxTasks: 1,
+        heartbeatSeconds: 0,
+      },
+      deps,
+    );
+
+    expect(summary).toMatchObject({ completed: 0, blocked: 0 });
+    expect(calls.some((call) => call.sql.includes("UPDATE canonical_jobs") && call.sql.includes("NEEDS_MANUAL_REVIEW"))).toBe(true);
+    // No further repair task is queued and the job is never rejected.
+    expect(calls.some((call) => call.sql.includes("INSERT INTO pipeline_tasks") && call.params?.[1] === "PUBLISH_EMBEDDING")).toBe(false);
+    expect(calls.some((call) => call.sql.includes("processing_state = 'HARD_REJECTED'") || call.sql.includes("gate_decision = 'HARD_REJECT'"))).toBe(false);
+  });
+
+  it("a retried MATCH task for a job already in NEEDS_MANUAL_REVIEW with the exhausted reason fails visibly instead of completing silently", async () => {
+    const calls: Array<{ sql: string; params?: unknown[] }> = [];
+    let stateReads = 0;
+    const query = vi.fn(async (sql: string, params?: unknown[]) => {
+      calls.push({ sql, params });
+      if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [], rowCount: 0 };
+      if (sql.includes("WITH claimable AS")) {
+        return {
+          rows: [{
+            id: "task-semantic-gap",
+            workspace_id: ctx.workspaceId,
+            task_type: "MATCH_PROFILE_EVIDENCE",
+            task_key: "MATCH_PROFILE_EVIDENCE:version-gap:deterministic_matcher_v1:profile:profile-1",
+            payload: { canonical_job_id: "job-gap", job_version_id: "version-gap" },
+            status: "RUNNING",
+            available_at: new Date().toISOString(),
+            lease_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            lease_expires_at: new Date(Date.now() + 300000).toISOString(),
+            heartbeat_at: new Date().toISOString(),
+            claimed_by: "worker:test",
+            attempt_count: 1,
+            max_attempts: 8,
+            last_error: null,
+            dead_letter_reason: null,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+            completed_at: null,
+          }],
+        };
+      }
+      if (sql.includes("INSERT INTO pipeline_task_attempts")) return { rows: [], rowCount: 1 };
+      if (sql.includes("c.is_test_fixture")) return { rows: [{ exists: false }], rowCount: 1 };
+      if (sql.includes("FROM job_versions jv") && sql.includes("JOIN canonical_jobs c")) {
+        stateReads += 1;
+        return {
+          rows: [{
+            canonical_job_id: "job-gap",
+            processing_state: "NEEDS_MANUAL_REVIEW",
+            primary_lane: "CORE_AI_DATA",
+            lane_evidence: null,
+            routing_disposition: "ROUTED",
+            profile_match_status: null,
+            gate_decision: "PASS",
+            recommendation_eligibility: null,
+            recommendation_outcome: null,
+            latest_job_version_id: "version-gap",
+          }],
+        };
+      }
+      if (sql.includes("FROM job_version_pipeline_state ps") && sql.includes("requirement_extraction_runs rer")) {
+        return { rows: [{ exists: true }], rowCount: 1 };
+      }
+      if (sql.includes("WITH configured_spaces AS")) {
+        return {
+          rows: [{
+            has_active_space: true,
+            requirements_complete: false,
+            profile_facts_complete: true,
+            complete_cohort: false,
+          }],
+        };
+      }
+      if (sql.includes("SELECT rejection_reason FROM canonical_jobs")) return { rows: [{ rejection_reason: "REQUIREMENT_EMBEDDING_REPAIR_EXHAUSTED: requirement embeddings still missing" }], rowCount: 1 };
+      if (sql.includes("embedding_repair_seq")) return { rows: [{ payload: { embedding_repair_round: 3, embedding_repair_seq: 3, missing_requirements: 1 } }], rowCount: 1 };
+      if (sql.includes("per_space")) return { rows: [{ validated: 1, missing: 1 }], rowCount: 1 };
+      if (sql.includes("INSERT INTO pipeline_tasks")) return { rows: [{ id: "task-embedding-repair" }], rowCount: 1 };
+      if (sql.includes("UPDATE pipeline_task_attempts")) return { rows: [], rowCount: 1 };
+      if (sql.includes("UPDATE pipeline_tasks")) return { rows: [{ id: "task-semantic-gap" }], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    });
+    const fakeClient = { query } as any;
+    const deps = dependencies({ runDeterministicMatcher: vi.fn(async () => ({ matchedJobs: 0, skippedJobs: 0, errors: 0, blockedOnRequirementEmbeddings: ["job-gap"] })) });
+
+    const summary = await runPipelineStageTaskWorker(
+      fakeClient,
+      {
+        context: ctx,
+        seed: false,
+        taskTypes: ["MATCH_PROFILE_EVIDENCE"],
+        maxTasks: 1,
+        heartbeatSeconds: 0,
+      },
+      deps,
+    );
+
+    expect(summary).toMatchObject({ completed: 0, blocked: 0 });
+    expect(deps.runDeterministicMatcher).not.toHaveBeenCalled();
+    expect(calls.some((call) => call.sql.includes("INSERT INTO pipeline_tasks") && call.params?.[1] === "PUBLISH_EMBEDDING")).toBe(false);
+    expect(calls.some((call) => call.sql.includes("UPDATE canonical_jobs") && call.sql.includes("HARD_REJECT"))).toBe(false);
+  });
+
   it("completes stale pre-lane decision tasks without creating a dependency block", async () => {
     const query = vi.fn(async (sql: string) => {
       if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") {
@@ -1014,7 +1438,7 @@ describe("stageTaskWorker", () => {
             id: "task-stale-decision",
             workspace_id: ctx.workspaceId,
             task_type: "DECIDE_RECOMMENDATION",
-            task_key: "DECIDE_RECOMMENDATION:version-prelane:recommendation_decider_v1",
+            task_key: "DECIDE_RECOMMENDATION:version-prelane:recommendation_decider_v4",
             payload: { canonical_job_id: "job-prelane", job_version_id: "version-prelane" },
             status: "RUNNING",
             available_at: new Date().toISOString(),
@@ -1133,7 +1557,38 @@ describe("stageTaskWorker", () => {
     expect(decisionSeed?.sql).toContain("current_match.context_fingerprint IS NOT NULL");
   });
 
-  it("seeds AI enqueue before upstream seeds can exhaust the seed time budget", async () => {
+  it("refuses a job lead in the batched seed even when the seed query returns it", async () => {
+    const written: string[] = [];
+    const candidate = (name: string) => ({ canonical_job_id: `job-${name}`, job_version_id: `version-${name}`, deferred_budget_run_id: null });
+    const query = vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("to_regclass('v_job_lead_state')")) return { rows: [{ available: true }] };
+      if (sql.includes("FROM v_job_lead_state lead")) return { rows: [{ id: "job-lead" }] };
+      // The query's own lead filter is not applied here: both candidates come back.
+      if (sql.includes("last_deferral.budget_run_id")) return { rows: [candidate("lead"), candidate("employer")] };
+      if (sql.includes("c.recommendation_requirement_score > $3::numeric")) {
+        return { rows: [{ id: "version-lead" }, { id: "version-employer" }] };
+      }
+      if (sql.includes("INSERT INTO pipeline_tasks")) {
+        written.push(String(params?.[1]));
+        return { rows: [{ id: "task-enqueue" }] };
+      }
+      return { rows: [] };
+    });
+
+    const summary = await seedRecoverablePipelineTasks({ query } as any, {
+      context: ctx,
+      taskTypes: ["ENQUEUE_EXPLANATION"],
+      routingDeferredReplayVersion: "test-lane-revision",
+      maxSeedPerType: 5,
+    });
+
+    expect(summary.byType.ENQUEUE_EXPLANATION).toEqual({ inserted: 1, existing: 0 });
+    expect(written).toHaveLength(1);
+    expect(written[0]).toContain("version-employer");
+    expect(written[0]).not.toContain("version-lead");
+  });
+
+  it("seeds AI enqueue first and still reaches every later stage after the seed time budget is spent", async () => {
     const seedTypesQueried: string[] = [];
     let now = 1_700_000_000_000;
     const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -1151,6 +1606,7 @@ describe("stageTaskWorker", () => {
         now += 60_000;
         return { rows: [], rowCount: 0 };
       }
+      if (sql.includes("c.recommendation_requirement_score > $3::numeric")) return { rows: [{ id: "version-review" }], rowCount: 1 };
       if (sql.includes("INSERT INTO pipeline_tasks")) {
         now += 60_000;
         return { rows: [{ id: "task-enqueue" }], rowCount: 1 };
@@ -1167,7 +1623,11 @@ describe("stageTaskWorker", () => {
 
       expect(summary.byType.ENQUEUE_EXPLANATION).toEqual({ inserted: 1, existing: 0 });
       expect(summary.timeBudgetExceeded).toBe(true);
-      expect(seedTypesQueried).toEqual(["ENQUEUE_EXPLANATION"]);
+      expect(seedTypesQueried).toEqual(["ENQUEUE_EXPLANATION", "NORMALIZE_OBSERVATION"]);
+      // The steps after the slow one still ran: extraction, matching, decision and the availability re-check.
+      for (const marker of ["extractor_version_stale", "superseded_match_run_id", "decider_reassessment_required", "v_job_availability_current availability"]) {
+        expect(query.mock.calls.some(([sql]) => String(sql).includes(marker)), marker).toBe(true);
+      }
     } finally {
       clock.mockRestore();
     }
@@ -2015,8 +2475,8 @@ describe("stageTaskWorker", () => {
 
   it("excludes marked release fixtures from operational task seeding", async () => {
     const query = vi.fn(async (sql: string) => {
-      if (sql.includes("FROM canonical_jobs") && sql.includes("is_test_fixture = TRUE")) {
-        return { rows: [{ id: "c0000000-0000-4000-8000-000000000001" }] };
+      if (sql.includes("c.is_test_fixture") && sql.includes("FROM job_versions jv")) {
+        return { rows: [{ job_version_id: "d0000000-0000-4000-8000-000000000001", archived_at: null, is_test_fixture: true }] };
       }
       if (sql.includes("FROM canonical_jobs c") && sql.includes("active_profile.id AS profile_version_id")) {
         return {
@@ -2043,7 +2503,7 @@ describe("stageTaskWorker", () => {
 
     expect(summary.inserted).toBe(0);
     expect(summary.existing).toBe(0);
-    expect(query.mock.calls.some(([sql]) => String(sql).includes("is_test_fixture = TRUE"))).toBe(true);
+    expect(query.mock.calls.some(([sql]) => String(sql).includes("c.is_test_fixture IS NOT TRUE"))).toBe(true);
   });
 
   it("completes queued release fixtures without executing or seeding pipeline work", async () => {
@@ -2572,6 +3032,7 @@ describe("stageTaskWorker", () => {
       if (sql.includes("UPDATE pipeline_tasks")) {
         return { rows: [{ id: "task-explanation" }], rowCount: 1 };
       }
+      if (sql.includes("c.recommendation_requirement_score > $3::numeric")) return { rows: [{ id: "version-review" }], rowCount: 1 };
       return { rows: [], rowCount: 1 };
     });
     const fakeClient = { query } as any;
@@ -2641,6 +3102,7 @@ describe("stageTaskWorker", () => {
       if (sql.includes("SELECT EXISTS")) return { rows: [{ exists: false }], rowCount: 1 };
       if (sql.includes("INSERT INTO pipeline_task_attempts")) return { rows: [], rowCount: 1 };
       if (sql.includes("UPDATE pipeline_tasks")) return { rows: [{ id: "task-slow" }], rowCount: 1 };
+      if (sql.includes("c.recommendation_requirement_score > $3::numeric")) return { rows: [{ id: "version-review" }], rowCount: 1 };
       return { rows: [], rowCount: 0 };
     });
 
@@ -2678,4 +3140,11 @@ describe("stageTaskWorker", () => {
       vi.useRealTimers();
     }
   });
+});
+
+describe("scoped seed query (KNOWN GAP, follow-up owner W9, 2026-11-30)", () => {
+  // scopeSeedQuery wraps the seed without an outer ORDER BY, so under a cap the scoped path's choice is
+  // best-effort. Unscoped production runs keep the seed's real ORDER BY. Planned design: each seed returns an
+  // explicit ordering column and the wrapper orders by that column, with no SQL parsing.
+  it.todo("scoped seeds do not guarantee the cap ordering");
 });

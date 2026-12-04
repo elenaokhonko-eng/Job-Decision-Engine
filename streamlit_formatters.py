@@ -192,3 +192,70 @@ def safe_http_url(value: object) -> str | None:
     if parts.username is not None or parts.password is not None:
         return None
     return url
+
+
+def awaiting_rematch_label(waiting: bool, waiting_since: object = None) -> str:
+    """Mark for a job that keeps its stored score and outcome while it waits for a re-match.
+
+    Args:
+        waiting: The job is in ``v_job_awaiting_rematch``.
+        waiting_since: When it began to wait, or None when that is not recorded yet.
+
+    Returns:
+        The mark, or an empty string for a job that is not waiting.
+
+    Example:
+        >>> awaiting_rematch_label(False)
+        ''
+    """
+    if not waiting:
+        return ""
+    if waiting_since is None:
+        return "Awaiting re-match (stored score and outcome)"
+    day = (
+        waiting_since.date().isoformat()
+        if hasattr(waiting_since, "date")
+        else str(waiting_since)[:10]
+    )
+    return f"Awaiting re-match since {day} (stored score and outcome)"
+
+
+CLOSING_DATE_MARK = "Closing date passed"
+
+
+def closing_date_passed_label(passed: bool) -> str:
+    """Mark for a job whose closing date has passed with no re-check confirming it open since.
+
+    Args:
+        passed: ``availability_closing_date_passed`` is true for the job.
+
+    Returns:
+        The mark, or an empty string.
+
+    Example:
+        >>> closing_date_passed_label(False)
+        ''
+    """
+    if not passed:
+        return ""
+    return f"{CLOSING_DATE_MARK}, not re-checked as open since (stored outcome)"
+
+
+def count_past_closing_date(value: object, passed: int) -> object:
+    """A count that also says how many of the counted jobs have a passed closing date.
+
+    Args:
+        value: The count as shown (a number or "Unavailable").
+        passed: How many of those jobs have a passed closing date.
+
+    Returns:
+        ``value`` unchanged when none has or the count itself is unavailable,
+        otherwise a text naming both numbers.
+
+    Example:
+        >>> count_past_closing_date(7, 2)
+        '7 (2 past closing date)'
+    """
+    if not passed or str(value).lower() == "unavailable":
+        return value
+    return f"{value} ({passed} past closing date)"

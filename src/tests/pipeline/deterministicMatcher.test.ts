@@ -254,20 +254,13 @@ describe('Pipeline Stage: Deterministic Matcher', () => {
     const summary = await runDeterministicMatcher(undefined, { context });
 
     expect(summary.matchedJobs).toBe(0);
-    expect(summary.skippedJobs).toBe(1);
     expect(summary.errors).toBe(0);
-
-    const canonicalUpdate = (mPool.query as any).mock.calls.find(
-      (call: any[]) =>
-        typeof call[0] === 'string' &&
-        call[0].includes('UPDATE canonical_jobs') &&
-        call[0].includes("processing_state = CASE")
-    );
-    expect(canonicalUpdate).toBeDefined();
-    expect(canonicalUpdate?.[1][5]).toBe('UNKNOWN');
-    expect(canonicalUpdate?.[1][7]).toBe(true);
-    expect(canonicalUpdate?.[0]).toContain("THEN 'LANE_ROUTED'");
-    expect(canonicalUpdate?.[0]).not.toContain("processing_state = 'MATCHED'");
+    // A requirement without an embedding blocks the job: no match run is stored and nothing is published for it.
+    expect(summary.blockedOnRequirementEmbeddings).toEqual(['33333333-3333-4333-8333-333333333333']);
+    const calls = (mPool.query as any).mock.calls.map((call: any[]) => String(call[0]));
+    expect(calls).toContain('ROLLBACK');
+    expect(calls.some((sql: string) => sql.includes('UPDATE canonical_jobs') && sql.includes('processing_state = CASE'))).toBe(false);
+    expect(calls.some((sql: string) => sql.includes("status = 'COMPLETED'") && sql.includes('UPDATE match_runs'))).toBe(false);
   });
 
   it('allows an explicitly requeued stale match to run from MATCHED state', async () => {
@@ -434,10 +427,10 @@ describe('Pipeline Stage: Deterministic Matcher', () => {
     );
     expect(matchRunUpdate?.[0]).toContain("WHEN $7::boolean THEN 'FAILED'");
     expect(matchRunUpdate?.[0]).toContain("EMBEDDING_DEPENDENCY_INCOMPLETE");
-    expect(canonicalUpdate?.[0]).toContain("recommendation_outcome = CASE");
-    expect(canonicalUpdate?.[0]).toContain("WHEN $8::boolean THEN NULL");
-    expect(canonicalUpdate?.[0]).toContain("recommendation_decided_at = CASE WHEN $8::boolean THEN NULL ELSE recommendation_decided_at END");
-    expect(canonicalUpdate?.[0]).toContain("latest_deterministic_decision_id = CASE WHEN $8::boolean THEN NULL ELSE latest_deterministic_decision_id END");
+    // A re-run never clears a result: an incomplete run keeps the stored scores, outcome and decision.
+    expect(canonicalUpdate?.[0]).toContain("THEN deterministic_match_score ELSE");
+    expect(canonicalUpdate?.[0]).not.toContain("WHEN $8::boolean THEN NULL");
+    expect(canonicalUpdate?.[0]).not.toContain("recommendation_requirement_score");
   });
 
   it('records a completed match with an UNKNOWN, unscored fit when deterministic extraction completed with no requirements', async () => {

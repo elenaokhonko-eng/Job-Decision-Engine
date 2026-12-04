@@ -256,6 +256,26 @@
           ],
           "default": null
         },
+        "awaiting_rematch": {
+          "type": "boolean",
+          "default": false
+        },
+        "awaiting_rematch_since": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "closing_date_passed": {
+          "type": "boolean",
+          "default": false
+        },
         "nd_friendly_score": {
           "anyOf": [
             {

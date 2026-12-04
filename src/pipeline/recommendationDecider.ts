@@ -26,10 +26,18 @@ import { buildEvidenceRevisionHash } from "../ingestion/jobSourceEvidence.js";
 import { resolveEffectiveWorkabilityPolicy } from "./effectiveWorkabilityPolicy.js";
 import { findOnsiteException } from "./onsiteExceptions.js";
 import { buildPipelineTaskContextFingerprint } from "./artifactContext.js";
+import { liftedAwaitingRematchSql, restoredAwaitingRematchSql } from "./profileMatchCurrency.js";
 import { publicErrorSummary } from "../security/publicErrorSummary.js";
-import { APPROXIMATE_DATE_UNIT_MS, isRepostFreshnessBasis, parseFreshnessBasis } from "../contracts/postingFacts.js";
+import { isRepostFreshnessBasis, parseFreshnessBasis } from "../contracts/postingFacts.js";
 import { MIN_CONFIRMED_REQUIREMENTS } from "../requirements/requirementKinds.js";
 import { DECIDER_VERSION } from "./deciderVersion.js";
+import {
+  AWAITING_REMATCH_NOTE,
+  STORED_SCORE_CARRIED_NOTE,
+  keepStoredOutcome,
+  syncRematchWaits,
+  type KeptResult,
+} from "../modules/decision/index.js";
 import { applyRoleShapePenalty, assessRoleShape, roleShapeFingerprint, ROLE_SHAPE_POLICY_VERSION } from "./roleShape.js";
 import { assessCareerTrack, capOutcome, CAREER_TRACK_POLICY_VERSION, parseTrackExperience, type TrackRequirement } from "./careerTrack.js";
 import {
@@ -73,10 +81,27 @@ export function applyThinPostingCap<T extends string>(outcome: T, confidence: { 
   return confidence.level === "LOW" && outcome === "PRIORITY" ? "REVIEW" : outcome;
 }
 
+export interface OutcomeConflictDetail {
+  canonical_job_id: string;
+  job_version_id: string;
+  stored_outcome: string | null;
+  recomputed_outcome: string;
+  stored_eligibility: string | null;
+  recomputed_eligibility: string;
+  eligibility_rule_id: string | null;
+  outcome_rule_id: string | null;
+  /** Rule and note codes of the recomputation (posting quotes left out). */
+  recomputed_notes: string[];
+}
+
 export interface RecommendationDeciderSummary {
   updated: number;
   decisionsInserted: number;
   errors: number;
+  /** Jobs in `preserveStoredOutcome` mode whose recomputed outcome or eligibility differs from the stored one (nothing written for them). */
+  outcomeConflicts?: number;
+  /** One entry per conflict: the stored and the recomputed outcome and eligibility (ids and codes only). */
+  outcomeConflictDetails?: OutcomeConflictDetail[];
   policySnapshotId: string;
   policySnapshotHash: string;
 }
@@ -327,8 +352,18 @@ export async function runRecommendationDecider(
     jobVersionIds?: string[];
     canonicalJobIds?: string[];
     limit?: number;
+    /**
+     * Reassessment of a terminal (HARD_REJECTED / UNMATCHED) job that already carries an outcome: the decision row is
+     * stamped only when the recomputed outcome and eligibility equal the stored ones (otherwise nothing is written and
+     * the job counts as an outcome conflict), and the job row keeps every recommendation column; only
+     * latest_deterministic_decision_id moves to the stamped decision.
+     */
+    preserveStoredOutcome?: boolean;
   }
 ): Promise<RecommendationDeciderSummary> {
+  const preserveStoredOutcome = options?.preserveStoredOutcome === true;
+  let outcomeConflicts = 0;
+  const outcomeConflictDetails: OutcomeConflictDetail[] = [];
   console.log("Starting Deterministic Recommendation Decider...");
   const pool = clientOrPool || defaultPool;
 
@@ -368,6 +403,7 @@ export async function runRecommendationDecider(
       canonical_latest_job_version_id: string | null;
       processing_state: string | null;
       gate_decision: string | null;
+      rejection_reason: string | null;
       deterministic_match_score: any;
       deterministic_match_coverage: any;
       workplace_type: string | null;
@@ -396,6 +432,7 @@ export async function runRecommendationDecider(
       source_published_at: Date | string | null;
       source_updated_at: Date | string | null;
       source_expires_at: Date | string | null;
+      availability_open_read_at: Date | string | null;
       reposted_at: Date | string | null;
       freshness_basis: string | null;
       availability_status: "OPEN" | "CLOSED" | "UNKNOWN" | null;
@@ -411,7 +448,13 @@ export async function runRecommendationDecider(
       recommendation_requirement_score: any;
       recommendation_coverage_score: any;
       recommendation_evidence_completeness: any;
+      recommendation_score_policy: string | null;
+      recommendation_degree_asked_for: string | null;
+      recommendation_role_signals: unknown;
+      recommendation_evidence_confidence: string | null;
       recommendation_decided_at: Date | null;
+      restored_awaiting_rematch: boolean;
+      lifted_awaiting_rematch: boolean;
       latest_deterministic_decision_id: string | null;
       company_name: string;
       normalized_title: string;
@@ -425,6 +468,7 @@ export async function runRecommendationDecider(
         c.latest_job_version_id AS canonical_latest_job_version_id,
         COALESCE(c.processing_state, c.processing_status) AS processing_state,
         c.gate_decision,
+        c.rejection_reason,
         c.deterministic_match_score,
         c.deterministic_match_coverage,
         c.workplace_type,
@@ -453,6 +497,9 @@ export async function runRecommendationDecider(
         lv.source_published_at,
         lv.source_updated_at,
         lv.source_expires_at,
+        (SELECT MAX(open_read.occurred_at) FROM job_availability_recheck_events open_read
+          WHERE open_read.workspace_id = c.workspace_id AND open_read.canonical_job_id = c.id
+            AND open_read.job_version_id = lv.id AND open_read.decision = 'MARK_OPEN') AS availability_open_read_at,
         lv.reposted_at,
         lv.freshness_basis,
         lv.availability_status,
@@ -466,7 +513,13 @@ export async function runRecommendationDecider(
         c.recommendation_requirement_score,
         c.recommendation_coverage_score,
         c.recommendation_evidence_completeness,
+        c.recommendation_score_policy,
+        c.recommendation_degree_asked_for,
+        c.recommendation_role_signals,
+        c.recommendation_evidence_confidence,
         c.recommendation_decided_at,
+        ${restoredAwaitingRematchSql("c")} AS restored_awaiting_rematch,
+        ${liftedAwaitingRematchSql("c")} AS lifted_awaiting_rematch,
         c.latest_deterministic_decision_id,
         c.company_name,
         c.normalized_title,
@@ -601,7 +654,15 @@ export async function runRecommendationDecider(
           normalizeGateDecision(job.gate_decision) ??
           inferGateDecisionFromProcessingState(job.processing_state);
 
+        // A restored job gets its old result back, and a job a re-gate lifted out of rejection keeps what it holds: until a
+        // match completes after that, it waits for a re-match, even where an earlier match still looks current.
+        const holdsResult = job.recommendation_outcome !== null || job.recommendation_eligibility !== null
+          || job.recommendation_requirement_score !== null;
+        const restoredWaiting = job.restored_awaiting_rematch === true && holdsResult;
+        const liftedWaiting = job.lifted_awaiting_rematch === true && holdsResult;
+        const heldForRematch = restoredWaiting || liftedWaiting;
         const currentMatch =
+          !heldForRematch &&
           job.canonical_latest_job_version_id !== null &&
           job.canonical_latest_job_version_id === job.job_version_id &&
           job.match_status === "COMPLETED" &&
@@ -617,8 +678,9 @@ export async function runRecommendationDecider(
         const requiresCurrentMatch = normalizedGateDecision === "PASS";
         const matchIsUsable = !requiresCurrentMatch || currentMatch;
 
-        const requirementScorePct = matchIsUsable ? asNumber(job.deterministic_match_score) : null;
-        const coverageScorePct = matchIsUsable ? asNumber(job.deterministic_match_coverage) : null;
+        // An old score never makes a new decision: only a current match gives one, whatever the gate says.
+        const requirementScorePct = currentMatch ? asNumber(job.deterministic_match_score) : null;
+        const coverageScorePct = currentMatch ? asNumber(job.deterministic_match_coverage) : null;
 
         const rawRequirementScore =
           requirementScorePct == null ? null : Number((requirementScorePct / 100).toFixed(3));
@@ -635,6 +697,24 @@ export async function runRecommendationDecider(
         const requirementScore = applyRoleShapePenalty(rawRequirementScore, shape);
         const coverageScore =
           coverageScorePct == null ? null : Number((coverageScorePct / 100).toFixed(3));
+        // A re-run never clears a result: where this recompute has no score or coverage, the stored one is carried
+        // forward. A job without a current match also keeps its stored outcome (it waits for a re-match); a current
+        // match that compared nothing is a real result, so its outcome is decided normally.
+        const storedScore = asNumber(job.recommendation_requirement_score);
+        const storedCoverage = asNumber(job.recommendation_coverage_score);
+        const carriesScore = (requirementScore === null && storedScore !== null)
+          || (coverageScore === null && storedCoverage !== null);
+        // A restored or lifted job keeps its outcome also when it never had a score (a skipped or ineligible job).
+        const keptFrom: KeptResult | null = !currentMatch && (storedScore !== null || storedCoverage !== null || heldForRematch)
+          && (job.recommendation_eligibility !== null || heldForRematch) && job.recommendation_outcome !== null
+          ? {
+              eligibility: (job.recommendation_eligibility
+                ?? (job.recommendation_outcome === "SKIP" ? "INELIGIBLE" : "VERIFY")) as KeptResult["eligibility"],
+              outcome: job.recommendation_outcome as KeptResult["outcome"],
+            }
+          : null;
+        const resultScore = requirementScore ?? storedScore;
+        const resultCoverage = coverageScore ?? storedCoverage;
         const evidenceCompleteness = computeEvidenceCompleteness(
           confirmedWorkplaceType(job.workplace_type, confirmedFacts),
           job.workability_facts
@@ -781,39 +861,51 @@ export async function runRecommendationDecider(
         const availabilityExpiresAt = sourceEvidence
           ? sourceEvidence.availability.expires_at
           : asIso(job.availability_recheck_at);
-        const { current: availabilityCurrent, postingExpired } = assessAvailability({
+        const closingDate = asIso(job.source_expires_at);
+        const { current: availabilityCurrent, closingDatePassed } = assessAvailability({
           status: availabilityStatus,
           verifiedAt: availabilityVerifiedAt,
           expiresAt: availabilityExpiresAt,
-          sourceExpiresAt: asIso(job.source_expires_at),
+          sourceExpiresAt: closingDate,
+          openReadAt: asIso(job.availability_open_read_at),
         }, now);
+        const closingDateIsPast = closingDate !== null && new Date(closingDate).getTime() <= now.getTime();
+        // A readiness result must not outlive a closing date that is still ahead.
+        const availabilityCheckExpiresAt = closingDate !== null && !closingDateIsPast
+          && (availabilityExpiresAt === null || new Date(closingDate).getTime() < new Date(availabilityExpiresAt).getTime())
+          ? closingDate
+          : availabilityExpiresAt;
         const availabilityVerificationRevision = availabilityVerifiedAt
           ? sha256Json({
               status: availabilityStatus,
               verified_at: availabilityVerifiedAt,
               expires_at: availabilityExpiresAt,
               verification_method: sourceEvidence?.availability.verification_method ?? null,
+              // Added only once the date is past, so a date passing (or being superseded) is a new decision context.
+              ...(closingDateIsPast ? { closing_date_passed: closingDatePassed } : {}),
             })
           : null;
         readinessChecks.push(readinessCheck(
           "AVAILABILITY",
-          postingExpired || availabilityStatus === "CLOSED" ? "BLOCKED" : availabilityCurrent ? "MET" : "NEEDS_VERIFICATION",
-          postingExpired
-            ? "The authoritative source expiry date has passed."
-            : availabilityStatus === "CLOSED"
-              ? "The source currently marks this posting closed."
+          availabilityStatus === "CLOSED" ? "BLOCKED" : availabilityCurrent ? "MET" : "NEEDS_VERIFICATION",
+          availabilityStatus === "CLOSED"
+            ? "The source currently marks this posting closed."
+            : closingDatePassed
+              ? "The source closing date has passed; the posting has not been re-checked since."
               : availabilityCurrent
                 ? "Employer/source availability evidence is current."
                 : "Open status is missing or its verification TTL has expired.",
           readinessAssessedAt,
           {
-            reasonCode: postingExpired || availabilityStatus === "CLOSED" ? "JOB_NOT_OPEN" : availabilityCurrent ? null : "AVAILABILITY_NOT_VERIFIED",
+            reasonCode: availabilityStatus === "CLOSED" ? "JOB_NOT_OPEN"
+              : closingDatePassed ? "CLOSING_DATE_PASSED"
+                : availabilityCurrent ? null : "AVAILABILITY_NOT_VERIFIED",
             evidenceKeys: [
               ...(sourceEvidence?.availability.evidence.map((item) => item.evidence_key) ?? []),
               ...(availabilityVerificationRevision ? [`availability_verification_revision:${availabilityVerificationRevision}`] : []),
             ],
             policyReference: `availability_verification_v1:${availabilityVerifiedAt ?? "unknown"}:${availabilityExpiresAt ?? "unknown"}`,
-            expiresAt: availabilityExpiresAt,
+            expiresAt: availabilityCheckExpiresAt,
           },
         ));
 
@@ -835,30 +927,20 @@ export async function runRecommendationDecider(
           is_repost: isRepostFreshnessBasis(job.freshness_basis),
           approximate_unit: evidenceApproximateUnit,
         }, freshnessPolicy);
-        const freshnessStatus = !freshnessPolicy?.max_posting_age_days
-          ? "NEEDS_VERIFICATION"
-          : freshness.status === "STALE"
-            ? freshness.is_hard_reject ? "BLOCKED" : "NEEDS_VERIFICATION"
-            : freshness.status === "UNKNOWN" ? "NEEDS_VERIFICATION" : "MET";
-        // An approximate (relative-text) date expires from its oldest possible value.
-        const approximateUnit = evidenceApproximateUnit ?? parseFreshnessBasis(job.freshness_basis).approximateUnit;
-        const freshnessReference = asIso(job.reposted_at ?? job.source_published_at);
-        const freshnessExpiry = freshnessReference && asIso(job.source_published_at ?? job.reposted_at)
-          && freshnessPolicy?.max_posting_age_days
-          ? new Date(new Date(freshnessReference).getTime()
-            - (approximateUnit ? APPROXIMATE_DATE_UNIT_MS[approximateUnit] - 1 : 0)
-            + freshnessPolicy.max_posting_age_days * 24 * 60 * 60 * 1000).toISOString()
-          : null;
+        // Posting age is information (owner decision 2026-11-27): this check never blocks, holds or expires
+        // readiness. Whether the job is still open is the AVAILABILITY check above and the lifecycle rules.
+        const withinAgePreference = Boolean(freshnessPolicy?.max_posting_age_days)
+          && (freshness.status === "FRESH" || freshness.status === "AGING");
         readinessChecks.push(readinessCheck(
           "FRESHNESS",
-          freshnessStatus,
-          freshnessStatus === "MET" ? freshness.evidence : freshnessPolicy?.max_posting_age_days
+          withinAgePreference ? "MET" : "NOT_APPLICABLE",
+          withinAgePreference || freshnessPolicy?.max_posting_age_days
             ? freshness.evidence : "No active, versioned maximum-posting-age policy is available.",
           readinessAssessedAt,
           {
-            reasonCode: freshnessStatus === "BLOCKED" ? freshness.rejection_code ?? "POSTING_STALE" : freshnessStatus === "MET" ? null : "FRESHNESS_UNVERIFIED",
+            importance: "PREFERRED",
+            policyReference: "posting_age_information_v1",
             evidenceKeys: freshnessPolicy?.max_posting_age_days ? [`posting_age_days:${freshness.job_age_days ?? "unknown"}`] : [],
-            expiresAt: freshnessExpiry,
           },
         ));
 
@@ -1087,6 +1169,58 @@ export async function runRecommendationDecider(
           adjustedNotes.push("application_readiness_blocked");
         }
 
+        let decisionNotes = adjustedNotes;
+        if (keptFrom) {
+          // The policy result above rests on a missing score, so it is dropped: the stored result stands, lowered only
+          // by facts that do not depend on the score.
+          const kept = keepStoredOutcome(keptFrom, {
+            gateDecision: normalizedGateDecision,
+            noMatchingLane: job.routing_disposition === "POLICY_NO_MATCH",
+            careerTrackCap: careerTrack.outcome_cap,
+            pay: compensationAssessment?.status === "BELOW_FLOOR"
+              ? compensationAssessment.is_hard_reject ? "BELOW_FLOOR_REJECT"
+                : compensationAssessment.prevents_apply_now ? "BELOW_FLOOR_HOLD" : null
+              : compensationAssessment?.prevents_apply_now ? "UNVERIFIED" : null,
+            readinessBlocked: readiness.status === "BLOCKED",
+          });
+          adjustedEligibility = kept.eligibility;
+          adjustedOutcome = kept.outcome;
+          decisionNotes = [
+            AWAITING_REMATCH_NOTE,
+            "current_match_required_but_missing_or_stale",
+            `kept_outcome:${keptFrom.outcome}`,
+            ...(restoredWaiting ? ["restored_from_archive"] : []),
+            ...(liftedWaiting ? ["lifted_from_rejection"] : []),
+            `career_track:${careerTrack.track}:${careerTrack.level}${careerTrack.fit ? `:${careerTrack.fit}` : ""}`,
+            ...kept.overrides.map((override) => `kept_outcome_override:${override}`),
+          ];
+        }
+        if (carriesScore) decisionNotes.push(STORED_SCORE_CARRIED_NOTE);
+
+        // An earlier decider blocked a passed date: a terminal job may still hold that INELIGIBLE Skip. A date never
+        // changes a stored outcome in either direction here, so its eligibility is kept instead of reported as a conflict.
+        if (preserveStoredOutcome && closingDateIsPast && adjustedOutcome === "SKIP" && job.recommendation_outcome === "SKIP"
+          && job.recommendation_eligibility === "INELIGIBLE" && adjustedEligibility !== "INELIGIBLE") {
+          adjustedEligibility = "INELIGIBLE";
+          decisionNotes.push("kept_stored_eligibility:closing_date_passed");
+        }
+
+        if (preserveStoredOutcome
+          && (job.recommendation_outcome !== adjustedOutcome || job.recommendation_eligibility !== adjustedEligibility)) {
+          outcomeConflicts += 1;
+          outcomeConflictDetails.push({
+            canonical_job_id: job.canonical_job_id,
+            job_version_id: job.job_version_id,
+            stored_outcome: job.recommendation_outcome,
+            recomputed_outcome: adjustedOutcome,
+            stored_eligibility: job.recommendation_eligibility,
+            recomputed_eligibility: adjustedEligibility,
+            eligibility_rule_id: evaluation.eligibilityRuleId ?? null,
+            outcome_rule_id: evaluation.outcomeRuleId ?? null,
+            recomputed_notes: decisionNotes.filter((note) => !note.startsWith("degree_asked_for")),
+          });
+          throw new Error("OUTCOME_CONFLICT_ON_TERMINAL_JOB: the recomputed outcome differs from the stored one; nothing was written.");
+        }
         const decisionJson = RecommendationDecisionSchema.parse({
           canonical_job_id: job.canonical_job_id,
           job_version_id: job.job_version_id,
@@ -1100,16 +1234,16 @@ export async function runRecommendationDecider(
           outputs: {
             eligibility: adjustedEligibility,
             outcome: adjustedOutcome,
-            recommendation_requirement_score: requirementScore,
-            recommendation_coverage_score: coverageScore,
+            recommendation_requirement_score: resultScore,
+            recommendation_coverage_score: resultCoverage,
             recommendation_evidence_completeness: evidenceCompleteness,
           },
           trace: {
             policy_version: snapshot.decisionPolicy.policy.policy_version,
             policy_hash: snapshot.decisionPolicy.policyHash,
             policy_snapshot_id: snapshot.snapshotId,
-            eligibility_rule_id: evaluation.eligibilityRuleId,
-            outcome_rule_id: evaluation.outcomeRuleId,
+            eligibility_rule_id: keptFrom ? null : evaluation.eligibilityRuleId,
+            outcome_rule_id: keptFrom ? null : evaluation.outcomeRuleId,
             evidence_revision_hash: evidenceRevisionHash,
             readiness_fingerprint: readiness.readiness_fingerprint,
             availability_evidence_hash: availabilityEvidenceHash,
@@ -1123,7 +1257,7 @@ export async function runRecommendationDecider(
               total_penalty: shape.total_penalty,
               signals: shape.signals,
             },
-            notes: adjustedNotes,
+            notes: decisionNotes,
           },
         });
 
@@ -1155,6 +1289,10 @@ export async function runRecommendationDecider(
             workability_policy_hash: workabilityPolicyResolution.policyHash,
             career_track_policy_version: CAREER_TRACK_POLICY_VERSION,
             career_track_assessment_hash: sha256Json(careerTrack),
+            // A carried result is part of the context: the same inputs with another stored result are another decision.
+            ...(carriesScore || keptFrom
+              ? { carried_result_hash: sha256Json({ eligibility: adjustedEligibility, outcome: adjustedOutcome, score: resultScore, coverage: resultCoverage }) }
+              : {}),
             // decider_version in the context separates a decision made after migration 121 from an unstamped row with
             // the same inputs (decisions are immutable, so an old row cannot be stamped in place).
             decider_version: DECIDER_VERSION,
@@ -1163,6 +1301,12 @@ export async function runRecommendationDecider(
             evidence_confidence_min_requirements: MIN_CONFIRMED_REQUIREMENTS,
             role_downrank_assessment_hash: roleShapeFingerprint(shape),
             ...(confirmedFactsHash ? { confirmed_job_facts_hash: confirmedFactsHash } : {}),
+            // A gate outcome other than a plain PASS is part of the decision context: a re-gate that flips PASS and NEEDS_VERIFICATION
+            // (or changes the codes) on an identical match run must write a new decision row and a new DECIDE task key, or the old
+            // decision would be returned by the conflict clause. PASS adds nothing, so existing fingerprints do not move.
+            ...(normalizedGateDecision && normalizedGateDecision !== "PASS"
+              ? { gate_outcome_hash: sha256Json({ decision: normalizedGateDecision, reason: job.rejection_reason ?? null }) }
+              : {}),
           },
         });
 
@@ -1240,7 +1384,16 @@ export async function runRecommendationDecider(
           decisionsInserted += 1;
         }
 
-        const updateRes = await client.query<{ id: string }>(
+        const updateRes = preserveStoredOutcome
+          ? await client.query<{ id: string }>(
+            `UPDATE canonical_jobs c
+                SET latest_deterministic_decision_id = $3
+              WHERE c.workspace_id = $1 AND c.id = $2 AND c.archived_at IS NULL
+                AND c.latest_deterministic_decision_id IS DISTINCT FROM $3
+              RETURNING c.id`,
+            [ctx.workspaceId, job.canonical_job_id, decisionId],
+          )
+          : await client.query<{ id: string }>(
           `
           UPDATE canonical_jobs c
           SET recommendation_eligibility = $2,
@@ -1278,16 +1431,18 @@ export async function runRecommendationDecider(
             ctx.workspaceId,
             adjustedEligibility,
             adjustedOutcome,
-            requirementScore,
-            coverageScore,
+            resultScore,
+            resultCoverage,
             evidenceCompleteness,
             decisionId,
             job.canonical_job_id,
             job.job_version_id,
-            requirementScore === null ? null : `${job.match_policy_version ?? "unknown_match_policy"}|${shape.policy_version}`,
-            shape.signals.find((signal) => signal.code === "DEGREE_GAP_FLAGGED")?.quote ?? null,
-            JSON.stringify(shape.signals),
-            confidence.level,
+            carriesScore ? job.recommendation_score_policy
+              : requirementScore === null ? null : `${job.match_policy_version ?? "unknown_match_policy"}|${shape.policy_version}`,
+            carriesScore ? job.recommendation_degree_asked_for
+              : shape.signals.find((signal) => signal.code === "DEGREE_GAP_FLAGGED")?.quote ?? null,
+            JSON.stringify(carriesScore ? job.recommendation_role_signals ?? [] : shape.signals),
+            carriesScore ? job.recommendation_evidence_confidence : confidence.level,
           ]
         );
 
@@ -1303,11 +1458,16 @@ export async function runRecommendationDecider(
       }
     }
 
+    // A job this run found waiting starts its clock now; one that no longer waits loses it.
+    await syncRematchWaits(client, ctx.workspaceId, jobs.map((job) => job.canonical_job_id));
+
     console.log(`Recommendation Decider complete. Updated: ${updated}`);
     return {
       updated,
       decisionsInserted,
       errors,
+      outcomeConflicts,
+      outcomeConflictDetails,
       policySnapshotId: snapshot.snapshotId,
       policySnapshotHash: snapshot.snapshotHash,
     };

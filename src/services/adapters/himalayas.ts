@@ -1,9 +1,10 @@
 import crypto from "crypto";
 import { ScrapedJob } from "./greenhouse.js";
+import { fetchRefusingLinkedIn } from "../../platform/security/index.js";
 
 export async function fetchHimalayasJobs(): Promise<ScrapedJob[]> {
   const url = `https://himalayas.app/jobs/api?limit=100`; // Adjust parameters as needed
-  const response = await fetch(url);
+  const response = await fetchRefusingLinkedIn(url);
   if (!response.ok) {
     console.error(`Failed to fetch Himalayas jobs: ${response.status}`);
     return [];

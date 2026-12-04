@@ -26,7 +26,7 @@ describe("Gmail Alert Lifecycle & Terminal Reconciliation", () => {
 
       const client = new GmailApiClient(
         { clientId: "cid", clientSecret: "csec", refreshToken: "refr" },
-        { fetchImpl: mockFetch as any }
+        { fetchImpl: mockFetch as any, env: { GMAIL_CLEANUP_ENABLED: "true" } }
       );
 
       await client.trashMessage("msg-123");
@@ -49,7 +49,7 @@ describe("Gmail Alert Lifecycle & Terminal Reconciliation", () => {
 
       const client = new GmailApiClient(
         { clientId: "cid", clientSecret: "csec", refreshToken: "refr" },
-        { fetchImpl: mockFetch as any }
+        { fetchImpl: mockFetch as any, env: { GMAIL_CLEANUP_ENABLED: "true" } }
       );
 
       await client.markRead("msg-456");
@@ -82,7 +82,7 @@ describe("Gmail Alert Lifecycle & Terminal Reconciliation", () => {
 
       const client = new GmailApiClient(
         { clientId: "cid", clientSecret: "csec", refreshToken: "refr" },
-        { fetchImpl: mockFetch as any }
+        { fetchImpl: mockFetch as any, env: { GMAIL_CLEANUP_ENABLED: "true" } }
       );
 
       // Raw staging MUST pass markAsRead: false so message remains unread in Gmail
@@ -151,6 +151,7 @@ describe("Gmail Alert Lifecycle & Terminal Reconciliation", () => {
         pool: mockPool,
         gmailClient: mockGmailClient,
         dryRun: false,
+        env: { GMAIL_CLEANUP_ENABLED: "true" },
       });
 
       expect(result.eligibleTerminalAlerts).toBe(1);
@@ -257,6 +258,7 @@ describe("Gmail Alert Lifecycle & Terminal Reconciliation", () => {
         pool: mockPool,
         gmailClient: mockGmailClient,
         dryRun: false,
+        env: { GMAIL_CLEANUP_ENABLED: "true" },
       });
 
       expect(result.eligibleTerminalAlerts).toBe(1);
@@ -301,6 +303,7 @@ describe("Gmail Alert Lifecycle & Terminal Reconciliation", () => {
         pool: mockPool,
         gmailClient: mockGmailClient,
         dryRun: false,
+        env: { GMAIL_CLEANUP_ENABLED: "true" },
       });
 
       expect(result.eligibleTerminalAlerts).toBe(1);
@@ -350,6 +353,7 @@ describe("Gmail Alert Lifecycle & Terminal Reconciliation", () => {
         pool: mockPool,
         gmailClient: mockGmailClient,
         dryRun: false,
+        env: { GMAIL_CLEANUP_ENABLED: "true" },
       });
 
       expect(result.legacyProcessedInspected).toBe(1);
@@ -404,6 +408,7 @@ describe("Gmail Alert Lifecycle & Terminal Reconciliation", () => {
         pool: mockPool,
         gmailClient: mockGmailClient,
         dryRun: false,
+        env: { GMAIL_CLEANUP_ENABLED: "true" },
       });
 
       expect(result.legacyProcessedInspected).toBe(1);

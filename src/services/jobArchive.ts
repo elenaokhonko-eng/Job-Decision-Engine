@@ -38,6 +38,7 @@ import { enqueuePipelineTask } from "../tasks/pipelineTasks.js";
 import { pipelineTaskStageVersion } from "../tasks/pipelineTaskCurrentness.js";
 import { createTaskIntentV2 } from "../tasks/taskIntent.js";
 import type { WorkspaceContext } from "../workspace/context.js";
+import { LINKEDIN_LINK_SQL_PATTERN } from "../platform/security/index.js";
 
 const ARCHIVE_REASON = "JOB_OLDER_THAN_THREE_CALENDAR_MONTHS";
 const DEFAULT_PAGE_SIZE = 250;
@@ -89,6 +90,7 @@ interface CandidateRow extends pg.QueryResultRow {
   title: string;
   company: string;
   versions: unknown;
+  has_saved_source_observation: boolean;
   has_active_application: boolean;
   has_active_document_run: boolean;
   has_active_document_task: boolean;
@@ -224,8 +226,11 @@ function parseVersions(value: unknown): JobArchiveVersionEvidence[] {
   return rows;
 }
 
+const OWNER_SAVED_SOURCE_SQL_LIST = OWNER_SAVED_SOURCE_NAMES.map((name) => `'${name}'`).join(", ");
+
 /**
- * Archive protections shared by both rules: active application, active document run or task,
+ * Archive protections shared by every automatic rule: a job the owner saved (LINKEDIN_SAVED or
+ * MCF_SAVED observation), active application, active document run or task,
  * running pipeline/evaluation lease, manual review, and an active archive hold. `$1` is the run
  * start time; `canonical` is the canonical_jobs alias.
  */
@@ -302,7 +307,17 @@ export function protectionColumnsSql(capabilities: ArchiveSchemaCapabilities): s
           AND evaluation.canonical_job_id = canonical.id
           AND evaluation.status = 'NEEDS_MANUAL_REVIEW'
       ) AS has_manual_review,
-      ${holdExists} AS has_active_archive_hold`;
+      ${holdExists} AS has_active_archive_hold,
+      EXISTS (
+        SELECT 1
+        FROM job_versions saved_version
+        JOIN raw_job_observations saved_observation
+          ON saved_observation.workspace_id = saved_version.workspace_id
+         AND saved_observation.job_version_id = saved_version.id
+        WHERE saved_version.workspace_id = canonical.workspace_id
+          AND saved_version.canonical_job_id = canonical.id
+          AND UPPER(saved_observation.source_name) IN (${OWNER_SAVED_SOURCE_SQL_LIST})
+      ) AS has_saved_source_observation`;
 }
 
 function candidateSelectSql(capabilities: ArchiveSchemaCapabilities, whereClause: string): string {
@@ -404,10 +419,11 @@ export type ArchiveProtectionFlags = Pick<CandidateRow,
   | "has_running_pipeline_lease"
   | "has_running_evaluation_lease"
   | "has_manual_review"
-  | "has_active_archive_hold">;
+  | "has_active_archive_hold"
+  | "has_saved_source_observation">;
 
 export function isProtected(row: ArchiveProtectionFlags): boolean {
-  return row.has_active_application || row.has_active_document_run ||
+  return row.has_saved_source_observation || row.has_active_application || row.has_active_document_run ||
     row.has_active_document_task || row.has_running_pipeline_lease ||
     row.has_running_evaluation_lease || row.has_manual_review || row.has_active_archive_hold;
 }
@@ -462,8 +478,6 @@ async function readCandidateForUpdate(
   return result.rows[0] ?? null;
 }
 
-const OWNER_SAVED_SOURCE_SQL_LIST = OWNER_SAVED_SOURCE_NAMES.map((name) => `'${name}'`).join(", ");
-
 /**
  * Candidate scan for the HARD_REJECTED_PERMANENT rule. `$1` is the run start time. The latest
  * gate_decisions row supplies the reference time and stored reason codes; a saved-source
@@ -482,16 +496,6 @@ function hardRejectedCandidateSelectSql(capabilities: ArchiveSchemaCapabilities,
       latest_gate.decision AS latest_gate_decision,
       latest_gate.created_at AS latest_gate_decided_at,
       latest_gate.rejection_codes AS latest_gate_rejection_codes,
-      EXISTS (
-        SELECT 1
-        FROM job_versions saved_version
-        JOIN raw_job_observations saved_observation
-          ON saved_observation.workspace_id = saved_version.workspace_id
-         AND saved_observation.job_version_id = saved_version.id
-        WHERE saved_version.workspace_id = canonical.workspace_id
-          AND saved_version.canonical_job_id = canonical.id
-          AND saved_observation.source_name IN (${OWNER_SAVED_SOURCE_SQL_LIST})
-      ) AS has_saved_source_observation,
       ${protectionColumnsSql(capabilities)}
     FROM canonical_jobs canonical
     LEFT JOIN LATERAL (
@@ -732,6 +736,14 @@ export async function archiveJobsAsPostingNotConfirmable(
   const archived: string[] = [];
   for (const id of input.canonicalJobIds) {
     uuidSchema.parse(id);
+    // Last line of defence for every caller (snippet expiry, availability re-check, link repair): a job the
+    // owner saved is never archived automatically, whatever the caller selected.
+    const saved = await client.query(
+      `SELECT ${protectionColumnsSql(capabilities)} FROM canonical_jobs canonical
+        WHERE canonical.workspace_id = $2::uuid AND canonical.id = $3::uuid`,
+      [now, input.workspaceId, id],
+    );
+    if (saved.rows[0]?.has_saved_source_observation === true) continue;
     const done = await applyArchiveTransition(client, capabilities, {
       workspaceId: input.workspaceId,
       canonicalJobId: id,
@@ -789,21 +801,11 @@ export async function readAutomaticArchiveProtection(
       [input.workspaceId, input.canonicalJobId],
     );
   }
-  const { rows } = await client.query<ArchiveProtectionFlags & { has_saved_source_observation: boolean }>(
-    `SELECT ${protectionColumnsSql(capabilities)},
-            EXISTS (
-              SELECT 1
-              FROM job_versions saved_version
-              JOIN raw_job_observations saved_observation
-                ON saved_observation.workspace_id = saved_version.workspace_id
-               AND saved_observation.job_version_id = saved_version.id
-              WHERE saved_version.workspace_id = canonical.workspace_id
-                AND saved_version.canonical_job_id = canonical.id
-                AND UPPER(saved_observation.source_name) = ANY($4::text[])
-            ) AS has_saved_source_observation
+  const { rows } = await client.query<ArchiveProtectionFlags>(
+    `SELECT ${protectionColumnsSql(capabilities)}
        FROM canonical_jobs canonical
       WHERE canonical.workspace_id = $2::uuid AND canonical.id = $3::uuid`,
-    [input.now, input.workspaceId, input.canonicalJobId, [...OWNER_SAVED_SOURCE_NAMES]],
+    [input.now, input.workspaceId, input.canonicalJobId],
   );
   const row = rows[0];
   if (!row) return { protected: false, reasons: [] };
@@ -868,6 +870,30 @@ export async function restoreAvailabilityArchivedJob(
   });
 }
 
+/**
+ * A LinkedIn job: a link of the job or of any observation of it is on LinkedIn, or its posting fetch stopped
+ * before LinkedIn. LinkedIn is never requested, so such a posting is never archived for being unread.
+ * `$n` of the pattern parameter must hold LINKEDIN_LINK_SQL_PATTERN. The query names canonical_jobs `canonical`.
+ */
+export function linkedInJobSql(patternParameter: string): string {
+  return `(
+    COALESCE(canonical.canonical_url, '') ~* ${patternParameter}
+    OR EXISTS (
+      SELECT 1 FROM job_versions li_version
+        JOIN raw_job_observations li_observation
+          ON li_observation.workspace_id = li_version.workspace_id AND li_observation.job_version_id = li_version.id
+        LEFT JOIN pipeline_tasks li_fetch
+          ON li_fetch.workspace_id = li_observation.workspace_id
+         AND li_fetch.task_type = 'FETCH_JOB_CONTENT'
+         AND li_fetch.payload->>'observation_id' = li_observation.id::text
+       WHERE li_version.workspace_id = canonical.workspace_id AND li_version.canonical_job_id = canonical.id
+         AND (COALESCE(li_observation.source_url, '') ~* ${patternParameter}
+           OR COALESCE(li_observation.canonical_apply_url, '') ~* ${patternParameter}
+           OR strpos(COALESCE(li_fetch.blocked_reason, '') || ' ' || COALESCE(li_fetch.last_error, ''), 'LINKEDIN_NOT_REQUESTED') > 0)
+    )
+  )`;
+}
+
 export interface SnippetOnlyArchiveCandidate {
   canonicalJobId: string;
   gateDecision: string | null;
@@ -876,13 +902,15 @@ export interface SnippetOnlyArchiveCandidate {
   lastSeenAt: Date | null;
   /** A protection (active application, document run, lease, manual review, hold) keeps the job out of the archive. */
   protected: boolean;
+  /** A LinkedIn job (linkedInJobSql): never archived for being unread. */
+  linkedIn: boolean;
 }
 
 /**
  * Live jobs known only from an alert-email snippet: every observation is GMAIL_ALERT, the description never
  * reached the completeness rule, no page fetch (FETCH_JOB_CONTENT) was ever queued for any of its observations,
  * and nothing was seen for `minAgeDays`. Saved-export jobs and manually removed jobs are never candidates.
- * Read only. Protected jobs are returned flagged so the caller can count them and skip them.
+ * Read only. Protected jobs and LinkedIn jobs are returned flagged so the caller can count them and skip them.
  */
 export async function findSnippetOnlyArchiveCandidates(
   client: pg.PoolClient,
@@ -898,6 +926,7 @@ export async function findSnippetOnlyArchiveCandidates(
       recommendation_outcome: string | null;
       snippet_chars: number;
       last_seen_at: Date | null;
+      linked_in: boolean;
     }
   >(
     `SELECT canonical.id::text AS canonical_job_id,
@@ -905,6 +934,7 @@ export async function findSnippetOnlyArchiveCandidates(
             canonical.recommendation_outcome,
             LENGTH(COALESCE(version.description_text, ''))::int AS snippet_chars,
             seen.last_seen_at,
+            ${linkedInJobSql("$4")} AS linked_in,
             ${protectionColumnsSql(capabilities)}
        FROM canonical_jobs canonical
        LEFT JOIN job_versions version ON version.id = canonical.latest_job_version_id
@@ -936,7 +966,7 @@ export async function findSnippetOnlyArchiveCandidates(
            WHERE v.canonical_job_id = canonical.id
         )
       ORDER BY canonical.id`,
-    [new Date(), input.workspaceId, input.minAgeDays],
+    [new Date(), input.workspaceId, input.minAgeDays, LINKEDIN_LINK_SQL_PATTERN],
   );
   return result.rows.map((row) => ({
     canonicalJobId: row.canonical_job_id,
@@ -945,7 +975,49 @@ export async function findSnippetOnlyArchiveCandidates(
     snippetChars: row.snippet_chars,
     lastSeenAt: row.last_seen_at,
     protected: isProtected(row),
+    linkedIn: row.linked_in,
   }));
+}
+
+/**
+ * The one choice of which snippet-only candidates the script archives, for its dry run and its apply: a protected
+ * job and a LinkedIn job are left alone. A LinkedIn job is counted as LinkedIn only.
+ */
+export function splitSnippetOnlyCandidates(candidates: readonly SnippetOnlyArchiveCandidate[]): {
+  eligible: SnippetOnlyArchiveCandidate[];
+  protectedJobs: SnippetOnlyArchiveCandidate[];
+  linkedInJobs: SnippetOnlyArchiveCandidate[];
+} {
+  return {
+    eligible: candidates.filter((candidate) => !candidate.linkedIn && !candidate.protected),
+    protectedJobs: candidates.filter((candidate) => !candidate.linkedIn && candidate.protected),
+    linkedInJobs: candidates.filter((candidate) => candidate.linkedIn),
+  };
+}
+
+/**
+ * The write of the snippet-only rule. Call it inside a transaction: it reads the candidates again there and
+ * archives only those still eligible.
+ */
+export async function archiveEligibleSnippetOnlyJobs(
+  client: pg.PoolClient,
+  input: { workspaceId: string; minAgeDays: number; actor: string; restorePoint: string },
+): Promise<{ selected: number; archivedJobIds: string[] }> {
+  const { eligible } = splitSnippetOnlyCandidates(
+    await findSnippetOnlyArchiveCandidates(client, { workspaceId: input.workspaceId, minAgeDays: input.minAgeDays }),
+  );
+  const archivedJobIds = await archiveJobsAsPostingNotConfirmable(client, {
+    workspaceId: input.workspaceId,
+    canonicalJobIds: eligible.map((candidate) => candidate.canonicalJobId),
+    actor: input.actor,
+    details: {
+      rule: "snippet-only-never-fetched",
+      min_age_days: input.minAgeDays,
+      restore_point: input.restorePoint,
+      reason: "Alert snippet only; the posting was never fetched and its state is unknown (not closed).",
+    },
+  });
+  return { selected: eligible.length, archivedJobIds };
 }
 
 async function archiveOne(
@@ -1593,7 +1665,9 @@ async function insertArchiveRestoreEvent(
        workspace_id, canonical_job_id, action, actor, reason, reference_at, details
      ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb) RETURNING id::text`,
     [input.workspaceId, input.canonicalJobId, input.action, input.actor,
-      input.reason, input.referenceAt, JSON.stringify(input.details)],
+      input.reason, input.referenceAt,
+      // Every restore written here queues a re-match; the flag tells the decider and the waiting view to wait for it.
+      JSON.stringify({ ...input.details, rematch_required: true })],
   );
   const eventId = result.rows[0]?.id;
   if (!eventId) throw new Error("Archive restore event was not persisted.");
@@ -1657,6 +1731,65 @@ async function enqueueRestoreReassessment(
   return result.taskId;
 }
 
+/**
+ * Takes a restored job back among the live jobs. A restore never clears or replaces a result: the job gets the outcome,
+ * eligibility and scores it had, and keeps them until a re-match (the decider lowers them only for a real override).
+ * Only the pointer to the decision from before the archive is dropped, so nothing treats that decision as current
+ * (an application list, a handoff, document generation) before the restore's own decision exists.
+ */
+async function clearArchiveFields(client: pg.PoolClient, workspaceId: string, canonicalJobId: string): Promise<void> {
+  await client.query(
+    `UPDATE canonical_jobs
+     SET archived_at = NULL,
+         archive_reason = NULL,
+         archive_age_basis = NULL,
+         archive_reference_at = NULL,
+         archive_run_id = NULL,
+         latest_deterministic_decision_id = NULL,
+         updated_at = NOW()
+     WHERE workspace_id = $1 AND id = $2`,
+    [workspaceId, canonicalJobId],
+  );
+}
+
+/** Queues the decision of a restored job, so the next worker pass decides it without waiting for the other stages. */
+async function enqueueRestoreDecision(
+  client: pg.PoolClient,
+  input: { workspaceId: string; canonicalJobId: string; jobVersionId: string; eventId: string; context: WorkspaceContext },
+): Promise<void> {
+  const taskType = "DECIDE_RECOMMENDATION";
+  const stageVersion = pipelineTaskStageVersion(taskType);
+  if (stageVersion === null) throw new Error("No registered pipeline stage version for the restored-job decision.");
+  const payload = {
+    canonical_job_id: input.canonicalJobId,
+    job_version_id: input.jobVersionId,
+    reprocess_existing_state: true,
+    reassessment_reason: `ARCHIVE_RESTORE:${input.eventId}`,
+  };
+  const intent = createTaskIntentV2({
+    workspaceId: input.workspaceId,
+    taskType,
+    stageVersion,
+    producer: "job_archive_restore",
+    requestId: input.eventId,
+    mode: "FORCE_RECOMPUTE",
+    triggerRevisionId: input.eventId,
+    payload,
+  });
+  const result = await enqueuePipelineTask({
+    taskType,
+    taskKey: `${taskType}:${input.jobVersionId}:ARCHIVE_RESTORE:${input.eventId}`,
+    payload,
+    intent,
+    producer: "job_archive_restore",
+    stageVersion,
+    requestId: input.eventId,
+    mode: "FORCE_RECOMPUTE",
+    triggerRevisionId: input.eventId,
+  }, client, { context: input.context });
+  if (!result.taskId) throw new Error("The restored-job decision was not queued.");
+}
+
 export async function restoreArchivedJob(
   client: pg.PoolClient,
   input: RestoreArchivedJobInput,
@@ -1693,27 +1826,17 @@ export async function restoreArchivedJob(
       ...(input.details ?? {}),
     },
   });
-  await client.query(
-    `UPDATE canonical_jobs
-     SET archived_at = NULL,
-         archive_reason = NULL,
-         archive_age_basis = NULL,
-         archive_reference_at = NULL,
-         archive_run_id = NULL,
-         latest_deterministic_decision_id = NULL,
-         recommendation_outcome = NULL,
-         updated_at = NOW()
-     WHERE workspace_id = $1 AND id = $2`,
-    [input.workspaceId, input.canonicalJobId],
-  );
+  await clearArchiveFields(client, input.workspaceId, input.canonicalJobId);
   const hold = await addRestoreAssessmentHold(client, input.workspaceId, input.canonicalJobId, input.actor, eventId);
-  const reassessmentTaskId = await enqueueRestoreReassessment(client, {
+  const restored = {
     workspaceId: input.workspaceId,
     canonicalJobId: input.canonicalJobId,
     jobVersionId: job.latest_job_version_id,
     eventId,
     context: input.context,
-  });
+  };
+  const reassessmentTaskId = await enqueueRestoreReassessment(client, restored);
+  await enqueueRestoreDecision(client, restored);
   return {
     restored: true,
     eventId,
@@ -1772,6 +1895,7 @@ export async function reactivateGenuineRepost(
     repostedAt: Date;
     repostEvidenceHash: string;
     evidenceType: "GENUINE_REPOST_DATE" | "NEW_POSTING_IDENTITY";
+    context: WorkspaceContext;
   },
 ): Promise<string | null> {
   const state = await client.query<{
@@ -1779,8 +1903,9 @@ export async function reactivateGenuineRepost(
     archive_reference_at: Date | null;
     archive_age_basis: string | null;
     archive_reason: string | null;
+    latest_job_version_id: string | null;
   }>(
-    `SELECT archived_at, archive_reference_at, archive_age_basis, archive_reason
+    `SELECT archived_at, archive_reference_at, archive_age_basis, archive_reason, latest_job_version_id::text
      FROM canonical_jobs WHERE workspace_id = $1 AND id = $2 FOR UPDATE`,
     [input.workspaceId, input.canonicalJobId],
   );
@@ -1807,20 +1932,20 @@ export async function reactivateGenuineRepost(
       repost_evidence_hash: input.repostEvidenceHash,
     },
   });
-  await client.query(
-    `UPDATE canonical_jobs
-     SET archived_at = NULL,
-         archive_reason = NULL,
-         archive_age_basis = NULL,
-         archive_reference_at = NULL,
-         archive_run_id = NULL,
-         latest_deterministic_decision_id = NULL,
-         recommendation_outcome = NULL,
-         updated_at = NOW()
-     WHERE workspace_id = $1 AND id = $2`,
-    [input.workspaceId, input.canonicalJobId],
-  );
+  await clearArchiveFields(client, input.workspaceId, input.canonicalJobId);
   await addRestoreAssessmentHold(client, input.workspaceId, input.canonicalJobId, input.actor, eventId);
+  if (row.latest_job_version_id !== null) {
+    const restored = {
+      workspaceId: input.workspaceId,
+      canonicalJobId: input.canonicalJobId,
+      jobVersionId: row.latest_job_version_id,
+      eventId,
+      context: input.context,
+    };
+    // The same forced re-gate as every other restore: without it a repost of unchanged content is never re-matched.
+    await enqueueRestoreReassessment(client, restored);
+    await enqueueRestoreDecision(client, restored);
+  }
   return eventId;
 }
 

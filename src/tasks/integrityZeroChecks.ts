@@ -3,15 +3,29 @@
  * short sample of ids (never titles or employers); any count above zero is an error. Read only.
  * Wired into scripts/reconcile_pipeline.ts and scripts/check_integrity.ts, so the scripts hold no SQL.
  */
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+import { findReturnedLeadsNotQueued } from "../ingestion/nonterminalRecovery.js";
 import type pg from "pg";
 
-import { AVAILABILITY_RECHECK_ARCHIVE_RULE } from "../services/jobArchive.js";
 import { OWNER_SAVED_SOURCE_NAMES } from "../services/jobArchiveHardRejectedPolicy.js";
+import { GATE_VERSION } from "../contracts/version.js";
+import { leadReadModelAvailable } from "../modules/catalog/index.js";
+import { listClosingDatePassedJobIds } from "../modules/catalog/index.js";
+import { DECIDER_VERSION, deciderVersionRefreshSql } from "../pipeline/deciderVersion.js";
+import { sourceContentEvidencePredicate } from "../pipeline/descriptionQuality.js";
+import { AWAITING_REMATCH_LIMIT_DAYS } from "../modules/decision/index.js";
 import { LANE_ROUTER_RULE_VERSION } from "../pipeline/laneRouter.js";
 import { DETERMINISTIC_EXTRACTOR_VERSION } from "../requirements/deterministicExtractors.js";
 import { routableWorkabilityVerificationSql } from "../pipeline/verificationRouting.js";
-import { ROUTABLE_VERIFICATION_SQL, supersededProfileMatchSql } from "./stageTaskWorker.js";
-import { embeddingSpacePreflight } from "../embeddings/staleSpaces.js";
+import { OUTCOME_CONFLICT_REPAIR_ACTION, deciderReachableSql, deciderSeedableSql } from "./seedQueryScope.js";
+import {
+  ROUTABLE_VERIFICATION_SQL,
+  currentMatchForVersionSql,
+  decisionRequiresMatchSql,
+  supersededProfileMatchSql,
+} from "./stageTaskWorker.js";
 import { findTasksCompletedWithoutResult } from "./completedWithoutResult.js";
 
 type Queryable = Pick<pg.PoolClient, "query">;
@@ -21,6 +35,10 @@ export interface ZeroCheckResult {
   readonly total: number;
   readonly sample: readonly string[];
   readonly detail?: Record<string, number>;
+  /** Cases the check leaves out on purpose, by name, so they are still seen. */
+  readonly reportedNotCounted?: Record<string, number>;
+  /** Set when the check could not run. Its total of 0 is then not a pass. */
+  readonly notEvaluated?: string;
 }
 
 const SAMPLE = 10;
@@ -81,6 +99,49 @@ export async function listedJobsNotCurrentlyOpen(
   return result("listed_job_not_currently_open", ids, detail);
 }
 
+/** The lists the owner reads. Each query is taken from the app's own source, so the check sees what the app shows. */
+export const CLOSING_DATE_STREAMLIT_LISTS: readonly string[] = [
+  "TOP_TEN_READY_QUERY", "APPLY_NOW_JOBS_QUERY", "VERIFY_THEN_APPLY_JOBS_QUERY", "REVIEW_JOBS_QUERY", "TRACK_JOBS_QUERY",
+];
+
+/**
+ * A job hidden by a passed closing date (availability_closing_date_passed) that is still in one of the app's lists, or
+ * got an AI queue row at or after that date. A row queued before the date is allowed: it waits and is not claimed.
+ */
+export async function closingDateJobsInListOrQueue(
+  db: Queryable,
+  workspaceId: string,
+  appSource: string = readFileSync(path.resolve(process.cwd(), "streamlit_app.py"), "utf8"),
+): Promise<ZeroCheckResult> {
+  const hidden = new Set(await listClosingDatePassedJobIds(db as never, workspaceId));
+  const ids: string[] = [];
+  const detail: Record<string, number> = {};
+  for (const name of CLOSING_DATE_STREAMLIT_LISTS) {
+    const query = new RegExp(`\\b${name}\\s*=\\s*"""([\\s\\S]*?)"""`).exec(appSource)?.[1];
+    if (!query || query.split("%s").length !== 2) throw new Error(`The list query ${name} was not found with one parameter.`);
+    const { rows } = await db.query<{ id: string }>(
+      `SELECT DISTINCT listed.canonical_job_id::text AS id FROM (${query.replace("%s", "$1")}) listed ORDER BY 1`,
+      [workspaceId],
+    );
+    const found = rows.filter((row) => hidden.has(row.id));
+    detail[name] = found.length;
+    ids.push(...found.map((row) => `${name}:${row.id}`));
+  }
+  const queued = await db.query<{ id: string }>(
+    `SELECT DISTINCT queue.canonical_job_id::text AS id
+       FROM evaluation_queue queue
+       JOIN v_job_availability_current availability
+         ON availability.workspace_id = queue.workspace_id AND availability.canonical_job_id = queue.canonical_job_id
+      WHERE queue.workspace_id = $1::uuid AND queue.status IN ('PENDING', 'RETRY_WAIT', 'EVALUATING')
+        AND availability.availability_closing_date_passed AND queue.enqueued_at >= availability.source_expires_at
+      ORDER BY 1`,
+    [workspaceId],
+  );
+  detail.evaluation_queue = queued.rows.length;
+  ids.push(...queued.rows.map((row) => `evaluation_queue:${row.id}`));
+  return result("closing_date_job_in_list_or_queue", ids, detail);
+}
+
 /** A task COMPLETED with no result row, including RECHECK_AVAILABILITY. */
 export async function completedTasksWithoutResult(db: Queryable, workspaceId: string): Promise<ZeroCheckResult> {
   const report = await findTasksCompletedWithoutResult(db, workspaceId, { sampleLimit: SAMPLE });
@@ -110,23 +171,18 @@ export async function routableVerificationJobsStranded(db: Queryable, workspaceI
 }
 
 /**
- * A job the owner saved, applied to or held BEFORE the availability re-check archived it as not
- * confirmable. Only archives made by that rule (latest ARCHIVED event details.rule) count, and the
- * protection must predate the archive and have been in force at that moment (a hold counts only if not
- * released and not expired then). A job saved or held after a legitimate archive is not a violation.
+ * A job the owner saved, applied to or held BEFORE any automatic archive rule archived it (age rule, hard-reject
+ * rule, snippet expiry, availability re-check, link repair). Any archive whose reason is not a manual one counts,
+ * and the protection must predate the archive and have been in force at that moment (a hold counts only if not
+ * released and not expired then). A job saved or held after a legitimate archive is not a violation. The detail
+ * counts violations per archive reason (POSTING_NOT_CONFIRMABLE is always present).
  */
 export async function protectedJobsAutoArchived(db: Queryable, workspaceId: string): Promise<ZeroCheckResult> {
-  const { rows } = await db.query<{ id: string }>(
-    `SELECT c.id::text AS id
+  const { rows } = await db.query<{ id: string; archive_reason: string | null }>(
+    `SELECT c.id::text AS id, c.archive_reason
        FROM canonical_jobs c
-       JOIN LATERAL (
-         SELECT event.details->>'rule' AS rule
-           FROM job_archive_events event
-          WHERE event.workspace_id = c.workspace_id AND event.canonical_job_id = c.id AND event.action = 'ARCHIVED'
-          ORDER BY event.event_at DESC, event.id DESC
-          LIMIT 1
-       ) archived_by ON archived_by.rule = $3
-      WHERE c.workspace_id = $1::uuid AND c.archived_at IS NOT NULL AND c.archive_reason = 'POSTING_NOT_CONFIRMABLE'
+      WHERE c.workspace_id = $1::uuid AND c.archived_at IS NOT NULL
+        AND UPPER(COALESCE(c.archive_reason, '')) NOT LIKE 'MANUAL%'
         AND (
           EXISTS (SELECT 1 FROM job_versions v JOIN raw_job_observations o
                     ON o.workspace_id = v.workspace_id AND o.job_version_id = v.id
@@ -141,9 +197,67 @@ export async function protectedJobsAutoArchived(db: Queryable, workspaceId: stri
                         AND h.expires_at > c.archived_at AND (h.released_at IS NULL OR h.released_at > c.archived_at))
         )
       ORDER BY c.id`,
-    [workspaceId, [...OWNER_SAVED_SOURCE_NAMES], AVAILABILITY_RECHECK_ARCHIVE_RULE],
+    [workspaceId, [...OWNER_SAVED_SOURCE_NAMES]],
   );
-  return result("protected_job_auto_archived", rows.map((row) => row.id), { POSTING_NOT_CONFIRMABLE: rows.length });
+  const detail: Record<string, number> = { POSTING_NOT_CONFIRMABLE: 0 };
+  for (const row of rows) detail[row.archive_reason ?? "UNKNOWN"] = (detail[row.archive_reason ?? "UNKNOWN"] ?? 0) + 1;
+  return result("protected_job_auto_archived", rows.map((row) => row.id), detail);
+}
+
+/**
+ * A terminal (HARD_REJECTED / UNMATCHED) job whose decider-version reassessment would have changed its stored outcome: the task
+ * was closed with repair_action OUTCOME_CONFLICT_ON_TERMINAL_JOB, the job was left untouched, and its latest decision is still
+ * stale. It stays red until an operator resolves it (fixes the stored outcome or the rule). Excluded from the decider stage
+ * (deciderSeedableSql), so a conflicted job is counted once, here, and not also as a stale decision.
+ */
+export async function terminalOutcomeConflicts(db: Queryable, workspaceId: string): Promise<ZeroCheckResult> {
+  const { rows } = await db.query<{ id: string }>(
+    `SELECT DISTINCT c.id::text AS id
+       FROM pipeline_tasks t
+       JOIN canonical_jobs c ON c.workspace_id = t.workspace_id AND c.latest_job_version_id::text = t.payload->>'job_version_id'
+      WHERE t.workspace_id = $1::uuid AND t.task_type = 'DECIDE_RECOMMENDATION' AND t.status = 'COMPLETED'
+        AND t.repair_action = '${OUTCOME_CONFLICT_REPAIR_ACTION}'
+        AND t.payload->'outcome_conflict'->>'decider_version' = $2
+        AND c.archived_at IS NULL AND NOT c.is_test_fixture
+        AND COALESCE(c.processing_state, c.processing_status) IN ('HARD_REJECTED', 'UNMATCHED')
+        AND c.recommendation_outcome IS NOT NULL
+        -- Still unresolved: no decision stamped under the current decider version exists for this version (also true when
+        -- the job never had a decision, which the stale-decision arm cannot see).
+        AND NOT EXISTS (
+          SELECT 1 FROM deterministic_decisions d
+           WHERE d.workspace_id = c.workspace_id AND d.job_version_id = c.latest_job_version_id AND d.decider_version = $2)
+      ORDER BY 1`,
+    [workspaceId, DECIDER_VERSION],
+  );
+  return result("terminal_outcome_conflict", rows.map((row) => row.id));
+}
+
+export interface ReportedDecisionCounts {
+  /** Live jobs with an outcome and a stale or unstamped latest decision that no seed reaches, by state. Never an error. */
+  readonly unseeded_stale_decisions: Record<string, number>;
+  /** Live jobs with an outcome but no latest decision at all, by state. The decider-version seed needs a decision to compare. Never an error. */
+  readonly outcome_without_latest_decision: Record<string, number>;
+}
+
+/** Visibility only: states the decider-version seed cannot reach must not stay invisible, and must not fail a reconcile. */
+export async function reportedDecisionCounts(db: Queryable, workspaceId: string): Promise<ReportedDecisionCounts> {
+  const count = async (extra: string): Promise<Record<string, number>> => {
+    const { rows } = await db.query<{ state: string; n: number }>(
+      `SELECT COALESCE(c.processing_state, c.processing_status) AS state, COUNT(*)::int AS n
+         FROM canonical_jobs c
+        WHERE c.workspace_id = $1::uuid AND c.archived_at IS NULL AND NOT c.is_test_fixture
+          AND COALESCE(c.processing_state, c.processing_status) <> 'MANUALLY_REMOVED'
+          AND c.recommendation_outcome IS NOT NULL
+          ${extra}
+        GROUP BY 1 ORDER BY 1`,
+      [workspaceId],
+    );
+    return Object.fromEntries(rows.map((row) => [row.state, row.n]));
+  };
+  return {
+    unseeded_stale_decisions: await count(`AND ${deciderVersionRefreshSql("c")} AND NOT (${deciderReachableSql("c")})`),
+    outcome_without_latest_decision: await count("AND c.latest_deterministic_decision_id IS NULL"),
+  };
 }
 
 /**
@@ -213,6 +327,41 @@ export async function staleStageResults(db: Queryable, workspaceId: string): Pro
       params: [LANE_ROUTER_RULE_VERSION],
     },
   };
+  // Seed-equal, like the stages above. decider: the DECIDE seed's decider-version arm (a live job whose latest decision
+  // has another or no decider_version), limited to what the decider itself processes (complete description with source
+  // content). gate: the gate version seed (latest gate decision older than the running version, no gate task in flight).
+  stages.decider = {
+    sql: `SELECT c.id::text AS id
+            FROM canonical_jobs c
+           WHERE c.workspace_id = $1::uuid AND c.archived_at IS NULL AND NOT c.is_test_fixture
+             AND ${deciderReachableSql("c")}
+             AND ${deciderVersionRefreshSql("c")}`,
+    params: [],
+  };
+  stages.gate = {
+    sql: `SELECT c.id::text AS id
+            FROM canonical_jobs c
+            JOIN job_versions jv ON jv.workspace_id = c.workspace_id AND jv.id = c.latest_job_version_id
+            JOIN LATERAL (
+              SELECT gate.gate_version FROM gate_decisions gate
+               WHERE gate.workspace_id = c.workspace_id AND gate.job_version_id = jv.id
+               ORDER BY gate.created_at DESC, gate.id DESC LIMIT 1
+            ) latest_gate ON TRUE
+           WHERE c.workspace_id = $1::uuid AND c.archived_at IS NULL AND NOT c.is_test_fixture
+             AND COALESCE(c.processing_state, c.processing_status) NOT IN ('RAW_STAGED', 'MANUALLY_REMOVED')
+             AND c.description_quality_status = 'COMPLETE'
+             AND ${sourceContentEvidencePredicate("c.workspace_id", "jv.id")}
+             AND CASE WHEN latest_gate.gate_version ~ '^(gate-)?[0-9]{1,17}([-.][0-9]{1,17})*$'
+                 THEN regexp_split_to_array(regexp_replace(latest_gate.gate_version, '^gate-', ''), '[-.]')::bigint[]
+                      < regexp_split_to_array(regexp_replace($2::text, '^gate-', ''), '[-.]')::bigint[]
+                 ELSE TRUE END
+             AND NOT EXISTS (
+               SELECT 1 FROM pipeline_tasks inflight
+                WHERE inflight.workspace_id = c.workspace_id AND inflight.task_type = 'APPLY_HARD_GATES'
+                  AND inflight.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'BLOCKED_DEPENDENCY')
+                  AND inflight.payload->>'job_version_id' = jv.id::text)`,
+    params: [GATE_VERSION],
+  };
   const ids: string[] = [];
   const detail: Record<string, number> = {};
   for (const [stage, query] of Object.entries(stages)) {
@@ -223,18 +372,51 @@ export async function staleStageResults(db: Queryable, workspaceId: string): Pro
   return result("stage_result_older_than_rule_version", ids, detail);
 }
 
-/** More than one active non-fallback embedding space, or one that is not the configured primary. No non-fallback space (fresh or fallback-only) is not a violation. */
-export async function activeEmbeddingSpaceNotExactlyOne(db: Queryable, workspaceId: string): Promise<ZeroCheckResult> {
-  const preflight = await embeddingSpacePreflight(db, workspaceId);
-  const ids = preflight.violation ? preflight.activeNonFallback.map((row) => row.id) : [];
-  return {
-    ...result("active_embedding_space_not_exactly_one", ids, {
-      active_non_fallback: preflight.activeNonFallback.length,
-      stale: preflight.staleSpaceIds.length,
-      router_equals_matcher: preflight.routerEqualsMatcher ? 1 : 0, // report only, not a failure
-    }),
-    total: preflight.violation ? Math.max(1, preflight.activeNonFallback.length) : 0,
-  };
+/** Every list and queue a job can be ranked, shortlisted or evaluated from. A lead must be in none of them. */
+export const LEAD_FREE_MEMBERSHIPS: Readonly<Record<string, string>> = {
+  shortlist: "SELECT canonical_job_id FROM v_canonical_shortlist_scoped WHERE workspace_id = $1::uuid",
+  apply_now: "SELECT canonical_job_id FROM v_apply_now_jobs_stage3_scoped WHERE workspace_id = $1::uuid",
+  top_10: "SELECT canonical_job_id FROM v_top_ten_ready_jobs_stage3_scoped WHERE workspace_id = $1::uuid",
+  track: "SELECT canonical_job_id FROM v_track_jobs_scoped WHERE workspace_id = $1::uuid",
+  // The REJECTED and REMOVED buckets are the audit list, not a ranking: a rejected lead stays there.
+  status_buckets: `SELECT canonical_job_id FROM v_job_status_buckets_scoped
+                    WHERE workspace_id = $1::uuid AND status_bucket NOT IN ('REJECTED', 'REMOVED')`,
+  evaluation_queue: `SELECT canonical_job_id FROM evaluation_queue
+                      WHERE workspace_id = $1::uuid AND status IN ('PENDING', 'RETRY_WAIT', 'EVALUATING')`,
+};
+
+/**
+ * A job-board or aggregator lead (v_job_lead_state) that is in a list or the AI queue. Without migration 123 there
+ * is no definition to check: the result says it was not evaluated instead of reading as a clean pass.
+ */
+export async function leadsInListsOrQueue(db: Queryable, workspaceId: string): Promise<ZeroCheckResult> {
+  const name = "lead_in_list_or_queue";
+  if (!(await leadReadModelAvailable(db))) {
+    return { ...result(name, [], { not_evaluated_migration_123_missing: 1 }), notEvaluated: "migration 123 is not applied" };
+  }
+  const ids = new Set<string>();
+  const detail: Record<string, number> = {};
+  for (const [label, members] of Object.entries(LEAD_FREE_MEMBERSHIPS)) {
+    const { rows } = await db.query<{ id: string }>(
+      `SELECT lead.canonical_job_id::text AS id
+         FROM v_job_lead_state lead
+        WHERE lead.workspace_id = $1::uuid AND lead.is_lead
+          AND lead.canonical_job_id IN (${members})
+        ORDER BY 1`,
+      [workspaceId],
+    );
+    detail[label] = rows.length;
+    for (const row of rows) ids.add(row.id);
+  }
+  return result(name, [...ids], detail);
+}
+
+/**
+ * A job parked in QUEUED_FOR_AI because it was a lead, which is not one any more and was not queued again. Zero while
+ * it legitimately waits (the owner's switch or cut-off, or the AI budget).
+ */
+export async function returnedLeadsNotQueued(db: Queryable, workspaceId: string): Promise<ZeroCheckResult> {
+  return result("returned_lead_not_queued", await findReturnedLeadsNotQueued(db as never, workspaceId), {});
 }
 
 /**
@@ -242,21 +424,119 @@ export async function activeEmbeddingSpaceNotExactlyOne(db: Queryable, workspace
  * right after a rule-version change until the reopen seeds have drained. The default, "post", is strict
  * and runs every check.
  */
+/** A job that has waited for a re-match longer than the limit, counted from when it began to wait. */
+export async function jobsAwaitingRematchOverLimit(
+  db: Queryable,
+  workspaceId: string,
+  limitDays: number = AWAITING_REMATCH_LIMIT_DAYS,
+): Promise<ZeroCheckResult> {
+  const { rows } = await db.query<{ id: string }>(
+    `SELECT canonical_job_id::text AS id
+       FROM v_job_awaiting_rematch
+      WHERE workspace_id = $1::uuid AND waiting_since < NOW() - make_interval(days => $2::int)
+      ORDER BY canonical_job_id`,
+    [workspaceId, limitDays],
+  );
+  return result("awaiting_rematch_over_limit", rows.map((row) => row.id));
+}
+
+/** The one deliberate wait on a decided job: an AI enqueue holds for the owner's score cut-off approval. */
+const AI_CUTOFF_WAIT_SQL = "task.task_type = 'ENQUEUE_EXPLANATION' AND starts_with(COALESCE(task.blocked_on, ''), 'AI_SCORE_CUTOFF:')";
+
+/**
+ * A task of any type still blocked on a job that already has a current decision. Current means the latest decision is for
+ * the latest job version and, where the job needs a match, was made from its current latest match. A task belongs to a
+ * job by its job, job version or observation. The AI score cut-off wait is reported by name and count, not counted.
+ */
+export async function blockedTasksOnDecidedJobs(db: Queryable, workspaceId: string): Promise<ZeroCheckResult> {
+  const { rows } = await db.query<{ id: string; task_type: string; waits_on: string; cutoff_wait: boolean }>(
+    `WITH blocked AS (
+       SELECT id, workspace_id, task_type, blocked_on, payload
+         FROM pipeline_tasks WHERE workspace_id = $1::uuid AND status = 'BLOCKED_DEPENDENCY'
+     ), owned AS (
+       SELECT b.id, v.canonical_job_id FROM blocked b
+         JOIN job_versions v ON v.workspace_id = b.workspace_id AND v.id::text = b.payload->>'job_version_id'
+       UNION
+       SELECT b.id, j.id FROM blocked b
+         JOIN canonical_jobs j ON j.workspace_id = b.workspace_id AND j.id::text = b.payload->>'canonical_job_id'
+       UNION
+       SELECT b.id, v.canonical_job_id FROM blocked b
+         JOIN raw_job_observations o ON o.workspace_id = b.workspace_id AND o.id::text = b.payload->>'observation_id'
+         JOIN job_versions v ON v.workspace_id = o.workspace_id AND v.id = o.job_version_id
+     )
+     SELECT DISTINCT task.id::text AS id, task.task_type,
+            split_part(COALESCE(task.blocked_on, 'UNKNOWN'), ':', 1) AS waits_on,
+            (${AI_CUTOFF_WAIT_SQL}) AS cutoff_wait
+       FROM owned
+       JOIN blocked task ON task.id = owned.id
+       JOIN canonical_jobs c ON c.workspace_id = task.workspace_id AND c.id = owned.canonical_job_id
+       JOIN deterministic_decisions d
+         ON d.workspace_id = c.workspace_id AND d.id = c.latest_deterministic_decision_id
+        AND d.job_version_id = c.latest_job_version_id
+      WHERE c.archived_at IS NULL AND NOT c.is_test_fixture
+        AND (
+          NOT ${decisionRequiresMatchSql("c")}
+          OR (d.match_run_id = c.latest_match_run_id AND ${currentMatchForVersionSql("c", "c.latest_job_version_id")})
+        )
+      ORDER BY 1`,
+    [workspaceId],
+  );
+  const counted = rows.filter((row) => !row.cutoff_wait);
+  const detail: Record<string, number> = {};
+  for (const row of counted) {
+    const key = `${row.task_type}:${row.waits_on}`;
+    detail[key] = (detail[key] ?? 0) + 1;
+  }
+  return {
+    ...result("blocked_task_on_decided_job", counted.map((row) => row.id), detail),
+    reportedNotCounted: { ai_score_cutoff_wait: rows.length - counted.length },
+  };
+}
+
 export async function runZeroChecks(
   db: Queryable,
   workspaceId: string,
   options: { phase?: "pre" | "post" } = {},
 ): Promise<ZeroCheckResult[]> {
-  const stale = options.phase === "pre" ? [] : [await staleStageResults(db, workspaceId)];
+  // Post phase only, like the stale-stage check: a job-local policy disagreement that processing cannot fix must stay visible and
+  // failing, but must not stop the drain that runs after the pre-drain reconcile.
+  const postOnly = options.phase === "pre" ? [] : [
+    await terminalOutcomeConflicts(db, workspaceId),
+    await staleStageResults(db, workspaceId),
+    await leadsInListsOrQueue(db, workspaceId),
+    await returnedLeadsNotQueued(db, workspaceId),
+    await jobsAwaitingRematchOverLimit(db, workspaceId),
+    // Post phase: the drain's own pass reopens the rows a run before it would report.
+    await blockedTasksOnDecidedJobs(db, workspaceId),
+    await closingDateJobsInListOrQueue(db, workspaceId),
+  ];
   return [
     await rejectedJobsWithRecommendation(db, workspaceId),
     await listedJobsNotCurrentlyOpen(db, workspaceId),
     await completedTasksWithoutResult(db, workspaceId),
     await routableVerificationJobsStranded(db, workspaceId),
     await protectedJobsAutoArchived(db, workspaceId),
-    await activeEmbeddingSpaceNotExactlyOne(db, workspaceId),
-    ...stale,
+    ...postOnly,
   ];
+}
+
+/** The line scripts/check_integrity.ts prints for one check: OK only for a check that ran and found nothing. */
+export function describeZeroCheck(check: ZeroCheckResult): { status: "OK" | "FAILED" | "NOT_EVALUATED"; line: string } {
+  const left = reportedNotCountedLine(check);
+  const note = left ? ` ${left}` : "";
+  if (check.total > 0) {
+    return { status: "FAILED", line: `Found ${check.total} for ${check.name}; first ids: ${check.sample.join(", ")}${note}` };
+  }
+  if (check.notEvaluated) {
+    return { status: "NOT_EVALUATED", line: `NOT EVALUATED: ${check.name} (${check.notEvaluated}).${note}` };
+  }
+  return { status: "OK", line: `OK: ${check.name} is zero.${note}` };
+}
+
+/** What a check left out on purpose and found, or an empty string. */
+export function reportedNotCountedLine(check: Pick<ZeroCheckResult, "name" | "reportedNotCounted">): string {
+  const found = Object.entries(check.reportedNotCounted ?? {}).filter(([, count]) => count > 0);
+  return found.length === 0 ? "" : `Reported, not counted by ${check.name}: ${found.map(([key, count]) => `${key}=${count}`).join(", ")}.`;
 }
 
 export function zeroChecksExitCode(results: readonly Pick<ZeroCheckResult, "total">[]): 0 | 1 {

@@ -21,6 +21,26 @@ export type SchemaVersion = z.infer<typeof SchemaVersionSchema>;
 // "Work Type: Office Working" is full on-site; each gate verification names its own open fact;
 // pre-sales / post-sales / customer-engagement role duties are GATE_HIGH_INTERACTION for any title.
 // 2026-11.5: a pre-sales title ("Presales", "Pre-Sales", "Pre Sales") is GATE_HIGH_INTERACTION.
-export const GATE_VERSION = "gate-2026-11.5" as const;
+// 2026-11.6: no change to any decision rule. A version-change re-gate whose outcome is unchanged only stamps the audit row
+// (runHardGates versionRefresh); flagNeedsVerification records a work-fact contradiction as NEEDS_VERIFICATION (hardGate.ts).
+// 2026-11.7: owner decision 2026-11-25 (decision #213): a bare pre-sales / customer-engagement duty phrase or the keywords
+// "sales engineering" / "presales" / "pre-sales" no longer reject; GATE_HIGH_INTERACTION needs explicit evidence (quota, sales
+// target, commission-based pay, cold outbound duty, pre-sales or FDE title, interaction share over the cap). The phrase is a
+// role-shape downrank (role_shape_v2).
+// 2026-11.8: commission, OTE, quota and cold calling reject only as this role's main variable pay or explicit sales duty (customerFacingDuties.ts);
+// generic option lists, commission opportunities, commission paid to others and other roles' commission no longer reject.
+// 2026-11.9: the pronoun "us", export-control licence boilerplate, fair-chance hiring notices and an employer's own
+// licence ("authorized by ...") no longer state a worker-territory restriction; a title family (DevOps, QA, ...) rejects
+// only as the title's main role, not as a qualifier after a distinct role.
+// 2026-11.10: office-day counts of four or more spelled in words ("four days in the office", "four to five days on-site")
+// are judged by the same office-days rule and thresholds as digits (officeDayWords.ts); a weekly count that follows the office
+// ("in the office four days a week", "work from office 5 days a week"), in digits or words, is judged by them too
+// (officeFirstDays.ts, owner decision 2026-11-26). 11.9 is a separate change (PR #297).
+// 2026-11.11: owner decision 2026-11-27: payments is neutral. A title about payments (payments, merchant acquiring,
+// remittance, card issuing, credit cards, POS terminals, buy now pay later) is no longer GATE_OUT_OF_SCOPE_DOMAIN.
+// "consumer lending" in a title still is.
+// 2026-11.12: owner decision 2026-11-27: a stale posting is not a non-negotiable. The gate never rejects or holds a
+// job for its posting age, whatever the freshness preference says (GATE_STALE_POSTING is no longer emitted).
+export const GATE_VERSION = "gate-2026-11.12" as const;
 export const PROFILE_SCHEMA_VERSION = SCHEMA_VERSION;
 

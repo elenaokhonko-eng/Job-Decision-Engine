@@ -87,7 +87,7 @@ Modules are listed in dependency order. A module may import only the modules abo
 | 4 | `profile` | Hold the owner's facts, evidence, credentials and preferences | `profile_*`, `candidate_profiles`, `evidence_sources`, `workspace_user_preference_*` | `src/profile/` |
 | 5 | `policy` | Apply the fixed rules: hard gates and lane routing | `gate_decisions`, `lane_decisions`, `lane_*`, `workspace_policy_snapshots` | `src/pipeline/hardGate.ts`, `src/services/criteria.ts`, `src/pipeline/laneRouter.ts`, `src/lanes/`, `src/policy/` |
 | 6 | `matching` | Match requirements to profile evidence | `match_runs`, `requirement_evidence_matches`, `embedding_*`, `semantic_embeddings` | `src/pipeline/deterministicMatcher.ts`, `src/embeddings/` |
-| 7 | `decision` | Turn gates, lane and match into an outcome and a rank | `deterministic_decisions`, `job_ranking_snapshots`, `ranking_policies` | `src/pipeline/recommendationDecider.ts`, `src/services/applicationRankingMaterializer.ts` |
+| 7 | `decision` | Turn gates, lane and match into an outcome and a rank | `deterministic_decisions`, `job_ranking_snapshots`, `job_rematch_waits`, `ranking_policies` | `src/pipeline/recommendationDecider.ts`, `src/services/applicationRankingMaterializer.ts` |
 | 8 | `evaluation` | Queue and run the advisory model evaluation | `evaluation_queue`, `ai_evaluations`, `evaluation_attempts`, `evaluation_budget_deferrals` | `src/pipeline/explanationQueueEnqueuer.ts`, `scripts/evaluate_queue.ts`, part of `src/services/agent.ts` |
 | 9 | `documents` | Generate CVs and cover letters from verified evidence | `document_*`, `manual_application_*`, `manual_evidence_pairings` | `src/documents/`, `src/services/renderers/` |
 | 10 | `applications` | Record applications and their status history | `application_records`, `application_events`, `application_document_selections` | `src/api/v2/router.ts`, `src/documents/` |
@@ -116,7 +116,7 @@ A public file exports functions and types. It does not export the repository, a 
 |---|---|---|---|
 | `config` | `src/platform/config/` | One typed loader for settings, model IDs and prices; validates at start | Be bypassed with `process.env` in a module |
 | `observability` | `src/platform/observability/` | Structured logs, run reports, counters | Log posting text, profile data or connection strings |
-| `security` | `src/platform/security/` | Workspace identity, text cleaning, bounded and public-safe errors | Hold job rules |
+| `security` | `src/platform/security/` | Workspace identity, text cleaning, bounded and public-safe errors, the LinkedIn request guard | Hold job rules |
 | `persistence` | `src/platform/persistence/` | The database pool, transactions, and one repository folder per owner | Export a general query function to modules |
 | `llm` | `src/platform/llm/` | The model gateway: typed request in, validated result and usage out; retries, fallback, budgets | Import the database driver, a repository or a module |
 | `prompts` | `src/platform/prompts/` | Prompts with an id, a version and an output schema | Be assembled inline in a module |
@@ -221,6 +221,8 @@ Matching needs a shared vocabulary: a requirement is about a concept, and a prof
 
 A stage is a task in `pipeline_tasks`. The worker is `scripts/process_pipeline_tasks.ts`, which runs `src/tasks/stageTaskWorker.ts`. Task types are defined there as `PIPELINE_STAGE_TASK_TYPES`.
 
+A `ROUTE_LANE` or `PUBLISH_EMBEDDING` task claimed for a job version whose canonical job is `HARD_REJECTED`, or `NEEDS_VERIFICATION` with a non-routable gate result (`isRoutableWorkabilityVerification`), completes with `repair_action = SUPERSEDED_BY_GATE_OUTCOME`. It is a recorded no-op, never a failure or dead letter, and it changes no job state or gate evidence. `PUBLISH_EMBEDDING` queues no `ROUTE_LANE` successor for such a job. A later enqueue of the same task identity reopens a superseded task. Every `enforcePipelineWorkerExitPolicy` failure message starts with `[rule=NAME]`, naming the rule that fired.
+
 | # | Task type | What it does | Code today | Target module |
 |---|---|---|---|---|
 | 1 | `FETCH_JOB_CONTENT` | Fetches the full posting for a discovered link | `src/ingestion/jobContentFetcher.ts` | `sourcing` |
@@ -233,7 +235,7 @@ A stage is a task in `pipeline_tasks`. The worker is `scripts/process_pipeline_t
 | 8 | `MATCH_PROFILE_EVIDENCE` | Matches each requirement to profile evidence | `src/pipeline/deterministicMatcher.ts` | `matching` |
 | 9 | `DECIDE_RECOMMENDATION` | Computes eligibility and the outcome | `src/pipeline/recommendationDecider.ts` | `decision` |
 | 10 | `ENQUEUE_EXPLANATION` | Puts an eligible job on the evaluation queue within the lane budget | `src/pipeline/explanationQueueEnqueuer.ts` | `evaluation` |
-| 11 | `RECHECK_AVAILABILITY` | Re-reads a posting whose 7-day availability window ran out: open or closed, work mode, hiring territory | `src/tasks/availabilityRecheck.ts` | `catalog` |
+| 11 | `RECHECK_AVAILABILITY` | Re-reads a posting whose 7-day availability window ran out, or whose closing date passed with no open re-check since: open or closed, work mode, hiring territory | `src/tasks/availabilityRecheck.ts` | `catalog` |
 
 Order of work:
 
@@ -241,15 +243,117 @@ Order of work:
 - A job that passes the gates continues to 6, 7, 8 and 9. So does a job whose only open items are workability facts that can be checked later, such as an unknown work mode (`src/pipeline/verificationRouting.ts`). It is matched and triaged while the question is open.
 - A hard-rejected job, and any other job that needs verification, goes straight to stage 9, so its decision is recorded.
 - If lane routing finds no lane, the job becomes `UNMATCHED` and stops. If routing could not run for a technical reason, the job becomes `ROUTING_DEFERRED` and goes to stage 9.
-- Stage 10 follows stage 9 only when eligibility is `ELIGIBLE` and the outcome is `PRIORITY` or `REVIEW`.
+- Stage 10 follows stage 9 only when eligibility is `ELIGIBLE` and the outcome is `PRIORITY` or `REVIEW`, and only when the owner's AI switch allows it (below).
+
+### The owner's AI switch
+
+Explanation and evaluation work fails closed. It is queued and run only when all three are set (`src/platform/config/aiWorkConfig.ts`), with no defaults:
+
+| Setting | Value |
+|---|---|
+| `AI_EVALUATION_ENABLED` | exactly `true` |
+| `AI_EVALUATION_SCORE_CUTOFF` | the cut-off the owner approved, a decimal from 0 up to, not including, 1 |
+| `AI_EVALUATION_SCORE_POLICY` | the score scale it was approved on, as stored in `canonical_jobs.recommendation_score_policy` (`<match policy>\|<role-shape policy>`) |
+
+A job qualifies when its stored ranking score (`canonical_jobs.recommendation_requirement_score`) is strictly above the cut-off and its score policy equals the approved one. A job with no score, or scored under another policy, does not qualify. The rule is in `src/modules/evaluation/`.
+
+A value that is set but cannot be read holds the AI work and fails the run: the pipeline worker finishes its other stages and exits non-zero; the evaluation worker, the enqueuer, the scoped pilot and the model comparison stop at once.
+
+| Path | Switch closed | Switch open, job does not qualify |
+|---|---|---|
+| Creating an `ENQUEUE_EXPLANATION` task (successor of stage 9, successor of a lane re-route, recoverable seed) | Not created | Not created |
+| An `ENQUEUE_EXPLANATION` task already waiting | Not claimed and not reconciled; stays `PENDING`, `RETRY_WAIT`, or `RUNNING` with its expired lease, unchanged | `BLOCKED_DEPENDENCY` on `AI_SCORE_CUTOFF:<job version id>` when claimed |
+| `runExplanationQueueEnqueuer` (any caller, including the re-match script) | Reads and writes nothing | No queue row, no deferral, no state change |
+| `scripts/evaluate_queue.ts` | Evaluates no queue item, makes no model call; only supersedes unstarted rows of leads | Makes no model call for the row; the row stays queued |
+| `scripts/compare_evaluation_models.ts --run` | Refuses and exits non-zero | The job is left out of the sample |
+
+Holding is not a rejection: no job state, decision or deferral row changes. The one queue change made while held is for a lead (below), whose unstarted row is not waiting AI work. When the switch opens, waiting tasks are claimed and the recoverable seed creates the missing ones. A blocked task is reopened only when the same task identity is enqueued again; otherwise a new task is created and the blocked row stays, still counted.
+
+The worker summary and the evaluation worker report `aiWork`: the switch, waiting tasks (and how many of them have an expired lease), tasks blocked on the cut-off, unfinished queue rows (and, while open, how many do not qualify) and jobs without an evaluation. While the switch is closed, the pending and retry SLOs of the pipeline worker and of the scoped pilot leave held tasks out; queue health still counts them. The scoped pilot report names the hold in `aiHold`. While the switch is closed, a waiting task also does not run its lane, profile or decision currency repairs; the lane re-route and profile re-match seeds still run.
+
+Task seeds (`seedRecoverablePipelineTasks`, `src/tasks/stageTaskWorker.ts`):
+
+- Every capped seed selects live jobs only. `applyLiveJobScope` (`src/tasks/seedQueryScope.ts`) puts `archived_at IS NULL` and, unless fixtures are included, `is_test_fixture IS NOT TRUE` inside the query, before its `LIMIT`. Only the observation seed (`NORMALIZE_OBSERVATION`) has no canonical job and is exempt. A new seed gets the scope without writing it, and a query with no `WHERE c.workspace_id = $1` anchor throws.
+- A job the enqueue still refuses as archived is counted as `skippedArchived`, never as `existing`.
+- Every seed step runs in every pass. `PIPELINE_TASK_WORKER_SEED_BUDGET_MS` is reported (`timeBudgetExceeded`) and skips no step: each stage's share is guaranteed because a step makes a fixed number of database round trips, whatever the number of candidates (read, target context, stored task identities, one insert, and the reopen updates). The identity reads and the insert are in `src/platform/persistence/orchestration/`. A candidate whose task is already stored under the same identity takes no slot of `PIPELINE_TASK_WORKER_MAX_SEED_PER_TYPE`; when the first read is full and slots stay free, one wider read (8 x the cap, at most 2000 rows) fills them (`seedPastQueuedWork`). Blocked tasks, tasks superseded by a gate outcome, AI enqueue tasks skipped because the job was a lead and unstamped decider reassessments are reopened as before and take a slot; a `DEAD_LETTER` task is never re-queued by a seed. The batched path refuses a job lead for the AI enqueue, as the one-task enqueue does. The cap is per stage and per pass, so re-scoring N jobs takes at least ceil(N / cap) passes.
+- A `DECIDE_RECOMMENDATION` task for a `HARD_REJECTED` or `UNMATCHED` job with a recorded outcome completes without a decider run only when a decision row already exists for that version and the task is not a decider-version reassessment (`DECIDER_VERSION:` reason). A reassessment runs the decider in `preserveStoredOutcome` mode: the decision is stamped only if it agrees with the stored outcome and eligibility, the job's recommendation columns never change, and a disagreement closes the task with `repair_action = OUTCOME_CONFLICT_ON_TERMINAL_JOB` without writing (no retry, no `PROCESSING_ERROR`); the failing post-phase zero check `terminal_outcome_conflict` keeps it visible (cleared by a decider version bump or `reopenOutcomeConflictTasks` after a correction; not run in the pre-drain phase so it never blocks the drain). The DECIDE seed selects only jobs the decider can process (complete description with source content, a state past routing, no closed conflict). A job without complete content waits in the awaiting-content read model and is not decided.
+- The stale-stage zero check (`stage_result_older_than_rule_version`) covers the extractor, matcher, lane router, decider and gate stages. The decider stage equals what the DECIDE seed reaches and the handler can stamp; stale decisions outside it are reported as `reported_counts` by `reconcile_pipeline.ts`, never as errors.
+
+- A re-run never clears a result. A recompute without a score carries the stored one. A job without a current match also keeps its stored outcome, lowered only by facts that do not depend on the score (the rule is `keepStoredOutcome` in `src/modules/decision/`); such a result never goes to AI. A current match that compared nothing is a real result. A re-gate and an incomplete re-match keep the stored scores and decision. A real hard reject by the gate does clear the stored recommendation, score and coverage included; pay below the floor ends at Skip. A re-gate that lifts a job out of rejection (to pass or needs-verification) keeps what the job holds, marks it as waiting until a match completes after that, keeps it from AI, and gets its next step: the gate task queues it in its own pass, `scripts/regate_job_ids.ts` queues it right after its re-gate, and the seeding pass covers any other caller (identity `GATE_LIFT:<latest gate decision id>`). A verification that cannot be routed gets a decision only and stays marked until it is answered. A restore from the archive never clears or replaces a result: every restore queues a forced re-gate and the decision, and until a match completes after it the job keeps its old result, is marked as waiting and is not sent to AI. Only the pointer to the earlier decision is cleared. A restored job's old result may still be lowered by the career-track cap and by failed readiness checks (accepted by the owner). The view `v_job_awaiting_rematch` (migration 124) marks waiting jobs, restored ones included; `job_rematch_waits` records when each began to wait (set once, cleared on leaving). The zero check `awaiting_rematch_over_limit` flags any job that has waited, from that start, longer than `AWAITING_REMATCH_LIMIT_DAYS` (7, `src/modules/decision/domain/keptOutcome.ts`).
+- A stage task completes successfully only when its result exists or it records a designed no-op in `repair_action` (`src/tasks/designedNoOps.ts`): `DECISION_NOT_STAMPABLE:<reason>` for DECIDE (reasons `PRE_ROUTING_STATE`, `TERMINAL_HAS_DECISION`, `AWAITING_CONTENT_NOT_DECIDABLE`, `NO_CURRENT_MATCH_RUN`) and `MATCH_NOT_APPLICABLE:<state>` for MATCH. A DECIDE task for a terminal job whose version the decider cannot select closes with `DECISION_NOT_STAMPABLE:AWAITING_CONTENT_NOT_DECIDABLE` before the content gate. A decider run that wrote no decision for a decidable job fails the task. An EXTRACT task forces a re-extraction of a version-stale active set and completes only when the current `DETERMINISTIC_EXTRACTOR_VERSION` made it. DECIDE also closes as `DECISION_NOT_STAMPABLE:JOB_REMOVED` / `JOB_ARCHIVED` for a removed or archived job, and a re-match the matcher no longer selects closes as `MATCH_NOT_APPLICABLE:UNMATCHED_NOT_SELECTABLE`. `ROUTE_LANE` is unchanged: its post-router returns happen only in a state the router itself produced, and the lane-router stale-stage arm already requires a current-version decision.
+- `enqueuePipelineTask` reopens a `COMPLETED` DECIDE task whose `reassessment_reason` starts `DECIDER_VERSION:` when its version has no decision stamped under the current decider version and `deciderReachableSql` (`src/tasks/seedQueryScope.ts`, shared with the seed handler and the `decider` stale-stage arm) accepts the job; an `OUTCOME_CONFLICT_ON_TERMINAL_JOB` closure under the current decider version stays closed.
+- The profile re-match seed (`supersededProfileMatchSql`, shared with the `matcher` stale-stage arm) also reopens a live `UNMATCHED` job with `routing_disposition = ROUTED` whose latest match run was made under another matcher policy version (a version change reopens every stage). The re-match never changes gate, lane or routing disposition; a job still failing a mandatory qualification under the current matcher stays `UNMATCHED`, and a `POLICY_NO_MATCH` job stays with the lane router.
 
 After the stages:
 
 | Step | Code today | Target module |
 |---|---|---|
-| Advisory evaluation of queued jobs | `scripts/evaluate_queue.ts` | `evaluation` |
+| Advisory evaluation of queued jobs, behind the owner's AI switch | `scripts/evaluate_queue.ts` | `evaluation` |
 | Ranking of Apply Now jobs into Top 10 Ready | `scripts/materialize_application_rankings.ts`, `src/services/applicationRankingMaterializer.ts` | `decision` |
 | Archiving of rejected and aged jobs | `scripts/archive_jobs.ts`, `src/services/jobArchive.ts` | `catalog` |
+
+### Ranking composite (policy version 5.5.0, migration 122)
+
+The overall rank is a weighted average of four deterministic terms, renormalised over the terms that are available. The AI-derived terms are labels and never enter the sort (AGENTS.md invariant 11).
+
+| Term | Weight | Share of the composite |
+|---|---|---|
+| `requirementFit` | 37.5 | 51.7% |
+| `requirementCoverage` | 15 | 20.7% |
+| `evidenceCompleteness` | 10 | 13.8% |
+| `laneConfidence` | 10 | 13.8% |
+
+Worked example: fit 80, coverage 60, evidence 70, lane 100 gives (80 x 37.5 + 60 x 15 + 70 x 10 + 100 x 10) / 72.5 = 77.241. A Low lane confidence (30) instead of High (100) costs 70 x 10 / 72.5 = 9.66 composite points.
+
+- Removed from the composite: autonomy, politics risk, sensory workload risk, culture priority fit, and the always-empty strategic value. Their weights are stored as 0 in `ranking_policies`; the materializer rejects a policy that gives any of them a positive weight.
+- The AI values stay stored on `job_ranking_snapshots` (`autonomy_score`, `politics_risk_score`, `sensory_workload_risk_score`, `focus_protection_score`, `culture_priority_score`, and the quotes in `component_provenance.culture_evidence`). They are exposed read-only as `ai_label_*` columns on the Stage 3 views. Configured culture priorities only change the label `culture_priority_score`; they no longer move any weight.
+- Top 10 no longer requires a current AI evaluation. A job without one is ranked from its deterministic terms, its snapshot has `ai_evaluation_id` NULL, and the Stage 3 views show `ai_notes_pending = TRUE`.
+- Apply Now priority is unchanged: 0.75 x composite + 0.125 x freshness + 0.125 x remote freedom.
+- Transient states, by design: (1) until the first materializer run after migration 122 the Top 10 is empty, because only snapshots of the latest policy version are read; (2) when an evaluation completes, the job keeps its snapshot without an evaluation (`ai_notes_pending = TRUE`) until the next materializer run writes the snapshot that carries it, and never has zero Top 10 rows in between (the views prefer a snapshot with a current evaluation and fall back to the one without).
+- A latest policy that gives an AI term a weight is refused for that workspace: the materializer returns `policyError`, writes nothing, and the script exits non-zero.
+- Version rule: a snapshot is keyed by `ranking_policy_version`, and the read models join the latest policy version, so a new `ranking_policies` row makes the materializer write a new snapshot for every eligible job (no AI call). Until it runs, the Top 10 is empty. The previous version's snapshots stay as history. `src/pipeline/rankingPolicyComparison.ts` compares two policy versions read-only (Top 10 side by side, rated rows marked, lane confidence effect).
+
+### Review lists (a command, not a stage)
+
+`scripts/build_review_lists.ts` builds lists for the owner to rate, so that a proposed ordering can be tested before it changes anything. It reads the database the caller names (`--target=replay` or `--target=production`, no default), in one read-only transaction of a read-only session, and writes nothing to the database: no job state, decision, read model or table changes, and nothing is rejected. It makes no model call and reads no posting site.
+
+- **Target** is named with the migration command's rules (`src/db/migrationTarget.ts`): `replay` reads `REPLAY_DATABASE_URL` and `REPLAY_BRANCH_ID` on the direct endpoint; `production` reads `DATABASE_URL_UNPOOLED` and needs `--confirm-production` and `--confirm-workspace`. `DATABASE_URL` and environment files are never read. `--expect-branch` must be the target's branch and the connected database must report it.
+- **Refused:** a database that reports no branch or another one, another workspace (production), or one that lacks any migration of the checkout that runs the command.
+- **Limits:** while the command runs, the process can connect only to the database's host and port. Inside a git repository it writes only under the top-level `private/` folder.
+- **Without the check** (`--without-check`, required for production because the check command runs against a replay copy only): the sheet and key are written at once, no job id file or draft is written, and the sheet says at the top and on every job that availability was not checked. Stored confirmed closures and passed closing dates are still left out.
+
+| Part | Where |
+|---|---|
+| Role-type and sector classifier, list building, blind sheet, pass rule | `src/modules/decision/domain/` (pure) |
+| Candidate loading | `src/modules/decision/handlers/reviewLists.ts` |
+| Queries | `src/platform/persistence/decision/index.ts` |
+| Read-only session | `src/platform/persistence/index.ts` |
+| Wiring, target checks, files | `src/app/reviewLists.ts` |
+| Connection and output limits | `src/app/reviewListsGuards.ts` |
+
+- **The ranking design is profile data.** Role types, statuses, sectors and employer lists are in `private/profile/ranking_design.json`, checked by a strict schema. The repository holds an invented example, `fixtures/ranking_design.example.json`. A missing or invalid design stops the command, and so does an employer override list that is not marked approved. A design that holds no such list overrides no employer.
+- **Sector** is the employer's industry: the design's lists, the industry tags of `config/companies.yml` that the design maps (never a tag that names a function), or words in the employer's name. A job's lane and its posting text do not decide it. Unknown is neutral.
+- **Hard rejections** and jobs the gates have not decided stay out.
+- **Role type** comes from the title, with the career track as a fallback. An unknown role stays in the pool. A "never" role type or sector is only left out of the lists.
+- **Candidates**: live, not a fixture, gate `PASS` or `NEEDS_VERIFICATION` (an unknown fact never excludes: the sheet names what is not confirmed, from the latest gate decision's codes), the full posting text (`v_job_content_state`, the rule under which no job is decided), with a link, not a lead (`v_job_lead_state`; on a database without migration 123 the same view bodies are read from the migration's text and run as query expressions, creating nothing), not known `CLOSED` and with no passed closing date awaiting a re-check (`v_job_availability_current`), and not rated in an earlier key file under `private/review/`. Records of one posting are collapsed; a posting rated, removed, known closed or with a passed closing date under any record (archived ones included) stays out, and one saved under any record is marked saved. An unknown employer decides nothing.
+- **Output** is only under `private/review/`. A build with the check writes a job id file and a sealed draft; it writes the sheet and key only when the same-day availability check (`scripts/check_availability_now.ts`) has nothing left to read for the listed jobs. A job confirmed closed leaves the lists and the next one takes its place. A closure the check read from page wording alone (`check_by_hand`) is not confirmed: the job stays, as not verified, and is listed for the coordinator in `private/review/for_coordinator/`.
+- **The sheet is blind:** the stored posting text, in one layout, with no link, saved mark, list or rank. Every posting line is indented, so no posting can break out of its block or answer for the rater. Real links (a scheme, `www.`, short-link and form hosts, e-mail addresses, the job's own addresses and ids) and stored lines that are only job-board status wording are removed; no sentence is dropped. A posting that cleaning would leave empty or cut by more than a small share is left off and counted. The key keeps those encoded. `--reveal` shows links and saved marks for answered jobs only, writes only under `private/review/`, and records those answers so that a later change is warned about. `--score` prints nothing but the unanswered rows until every job is rated; then it applies the pass rule, saved jobs counted (the overall list includes them), and reports what the check dropped. 
+
+### Production run (a command, not a stage)
+
+`scripts/production_run.ts` re-scores one explicitly named database once, from the owner's computer, as rehearsed on 29 November 2026. It adds no stage, state or table: its passes are the pipeline worker above, run with fixed settings.
+
+| Part | Where |
+|---|---|
+| Stop rules (pure) | `src/modules/decision/domain/` |
+| Wiring: arguments, checkout checks, preflight, pass loop, worker settings, network guard | `src/app/productionRun/` |
+| Queries | `src/platform/persistence/decision/` |
+
+- **Target.** `--target replay|production`, no default, with the expected branch id and commit. Production also needs the confirmation flags and workspace id of the migration command. The branch of the connection is compared before and after every pass.
+- **Checkout.** No `.env` or `.env.local`, no uncommitted or untracked change, exactly the given commit, checked again before every pass.
+- **Embeddings only.** Stages `EXTRACT_DETERMINISTIC_REQUIREMENTS`, `APPLY_HARD_GATES`, `PUBLISH_EMBEDDING`, `ROUTE_LANE`, `MATCH_PROFILE_EVIDENCE`, `DECIDE_RECOMMENDATION` (`NORMALIZE_OBSERVATION` only with `--include-normalize`). Quoted extraction off, AI held. The worker may send only the embedding request; any other request ends it and stops the run, a posting page asked by the gate's work-mode read included.
+- **Preflight** (read only; `--plan`, the default, does only this): applied migrations equal the checkout's, one active non-fallback embedding space, every profile fact the matcher compares is embedded, and the active preference revisions are those given.
+- **Stop rules**, compared with the state before the first pass (kept in the log folder, so a resumed run compares with the same state): a new dead letter, more `PROCESSING_ERROR` jobs, a saved or rated-yes job newly hard-rejected and not in the owner's private list, a requirement score lost without a hard reject, a zero check leaving zero (`terminal_outcome_conflict` excepted), provider-task failures (3 or more and over 5 percent), a blocked request, a pass without a worker summary, unreadable state or branch, and counts unchanged for 3 passes while tasks are claimed. A `STOP` file in the log folder pauses between passes.
 
 ## 10. Job states, decisions and status
 
@@ -278,6 +382,16 @@ Stored in `canonical_jobs.processing_state` (`processing_status` holds the same 
 
 [`AGENTS.md`](../AGENTS.md) describes the flow with conceptual names. They map to stored values as follows: DISCOVERED is a row in `raw_job_observations`; NORMALIZED is `RAW_STAGED`; GATE_PASSED is `PREQUALIFIED`; EVALUATED is `AI_EVALUATED`.
 
+### Re-routing a matched job
+
+A routing task can finish after the job was matched: a routing replay after a router rule change, a late or repeated task, a re-route after lane content changed. The router then stores its lane decision and lane, and leaves the job state as it is when the job stays in a lane and is `MATCHED`, `QUEUED_FOR_AI`, `DEFERRED_BUDGET`, `EVALUATING`, `AI_EVALUATED`, `EVALUATED`, `NEEDS_MANUAL_REVIEW`, or `UNMATCHED` by the matcher. It keeps the stored reason too. A re-route that finds no lane still sets `UNMATCHED`.
+
+A job that is `LANE_ROUTED` while its latest match run is `COMPLETED` for the current version was put back by such a route. The match seed re-matches it once no match task is outstanding, under the identity of the run it replaces (`rematch-<match run id>`), so a completed earlier match task cannot suppress it.
+
+### Blocked decisions
+
+A `DECIDE_RECOMMENDATION` task that finds no current match it needs queues one and waits as `BLOCKED_DEPENDENCY`, with `repair_action = MATCH_PROFILE_EVIDENCE`. A completed match wakes it (an AI enqueue waiting on the same match still waits for the decision). The seeding pass covers every other case, rows stored earlier with a sentence as `repair_action` included: it wakes the task once the job has a current match, no longer needs one, or has a newer version. The post-drain zero check `blocked_task_on_decided_job` reports a blocked task of any type on a live job that has a current decision. The one exception, the AI score cut-off wait, is reported by name and count and does not fail the check. The pass reopens only decision tasks: another blocked task the check reports (for example one left on a replaced job version while waiting for posting content) waits for its own repair or for an operator.
+
 ### Decision values
 
 | Fact | Values | Owner |
@@ -304,6 +418,20 @@ Whether a posting is currently open is decided in one place: `assessAvailability
 | Re-check gets a clear closure: the page says not found or no longer accepting, or the feed was read successfully and the job is absent twice in a row | Archived the same day as closed |
 | Re-check cannot tell: timeout, server error, paywall, login | Retried up to 3 times over 3 days, then archived as not confirmable |
 
+A manual same-day check of a chosen job list (`scripts/check_availability_now.ts`, replay copies only; plan mode unless `--apply`) reads each posting link once, never a LinkedIn, aggregator or job-board link, and stores availability evidence through the same re-check. It queues nothing, changes no job fact, never archives, and its reads count for neither the retries nor the archive health check. An apply is bound to the confirmed plan. It can take the page reader's verdict back to cannot-tell, never the other way; the automatic re-check does not use that rule.
+
+Posting age decides nothing about whether a job is open (owner decision 2026-11-27). The gate never rejects or holds a job for its age, whatever the freshness preference says, and the `FRESHNESS` readiness check is information only: importance `PREFERRED`, never blocking, holding or expiring readiness. Age still lowers the ranking freshness score, and the age archive rule (three calendar months, `docs/job-archiving.md`) is a lifecycle rule.
+
+A passed closing date is not a closure (owner decision). The job is hidden (`availability_closing_date_passed`: not current, state `UNKNOWN`) and a re-check is queued, whether or not the posting was ever verified. Only a re-check can close it. The decider records the `AVAILABILITY` readiness check as `NEEDS_VERIFICATION` (`CLOSING_DATE_PASSED`), so the date never changes a stored outcome, and a readiness result expires no later than a closing date still ahead. A re-check that confirms the posting open at or after the date supersedes the date (an assumption, not an owner decision); a sighting by ingestion alone does not.
+
+While the date stands the job is also absent from Verify then apply (the list says how many), gets no new AI queue row, and a row queued earlier waits unclaimed; its state and outcome do not change. A re-check never archives it for being unreadable: it is read again every 7 days. The zero check `closing_date_job_in_list_or_queue` runs the app's own list queries and looks at the queue. All, the status buckets and the counts keep showing the job under its stored outcome, marked "closing date passed" (owner decision, 1 December): the dashboard reads `availability_closing_date_passed` from the view and writes nothing, the API adds `closing_date_passed` to shortlist, rejected and application rows, and the desktop app shows the mark. A dashboard count's mark is taken from the rows that count counts; the Verify then apply, Review and Track headers count lists without passed-date jobs and carry no mark. The Archive list and the legacy `/api/jobs` are not marked.
+
+The automatic re-check never requests a link the manual check never requests (`src/ingestion/availabilityCheckLinks.ts`: LinkedIn, MyCareersFuture and other aggregators, job boards), redirects included. Such a job is not queued, counts no failed read, is never archived by the re-check and stays hidden once its window or date has passed. Feed reads go to the employer's board API and are outside the aggregator and job-board part of this rule; the LinkedIn rule below covers them too, and a feed that leads to LinkedIn counts as no read.
+
+**No automated request goes to LinkedIn** (owner decision; the owner's own browser export is not an automated request). `src/platform/security` holds the one host list (LinkedIn, `lnkd.in`, its media CDN) and the guard asked before every request and redirect hop: the posting fetcher (`fetchSafe`, which no caller can switch off), the gate's work-mode page read, the source adapters and the legacy URL check. A posting fetch stopped this way is `BLOCKED: LINKEDIN_NOT_REQUESTED`, which is not a content outcome. A LinkedIn job is never archived for being unread, and "LinkedIn job" has two definitions. For the re-check it is the one link the re-check would read (`v_job_recheck_link`, migration 129: the current version's preferred observation, else the job's link): such a job is neither queued nor counted, while a job with a LinkedIn link elsewhere whose re-check link is an employer page is re-read and can be archived after failed reads of that page. For both snippet archive rules it is wider: any link of the job or of any observation on LinkedIn, or a fetch stopped this way; they skip it and report the number. `cleanup_expired_jobs.ts` and `sync_linkedin_saved.ts` refuse to run. A lapsed job whose re-check link is on LinkedIn stays hidden until the owner's next saved-jobs export, and the app shows how many there are; unsaved LinkedIn jobs and manual links are not in that export. One with a passed closing date stays hidden even after an export (only a re-check supersedes the date, and it is never re-checked); the app counts those separately. SearchAPI (a third party, not covered by the guard on LinkedIn's hosts) stays off: `SEARCHAPI_LINKEDIN_ENABLED=false`.
+
+A confirmed closure is `availability_confirmed_closed` in `v_job_availability_current` (migration 125): the stored status is `CLOSED` and the closure does not rest only on a manual check that read it from page wording and asked for a check by hand. Readers use that column and do not repeat the rule. A passed date, a lapsed window and an unknown status are never confirmed closures.
+
 An expired window is "unknown", never "closed". Saved, applied and held jobs are never archived automatically, and an archived job that reappears is restored. The rule and the list filtering are built; the automatic re-check and archive are in progress.
 
 ### Unknown facts
@@ -318,6 +446,29 @@ A job with an unknown workability fact (work mode, hiring territory, office days
 ### Awaiting content
 
 A live job that is not hard-rejected and whose posting text has not reached the completeness rule (`description_quality_status` is not `COMPLETE`, or the only evidence is a bare Gmail alert) has no gate result, lane or recommendation in any list. It waits as "awaiting content" until its posting is fetched. The view `v_job_content_state` states the rule once; `v_canonical_shortlist_scoped` and everything built on it exclude waiting jobs, and `v_job_awaiting_content_scoped` lists them with the state of their fetch task. Stored decisions are kept, so a job returns to the lists when its content is complete. `scripts/check_integrity.ts` fails when a waiting job still carries a gate decision, lane or recommendation.
+
+### Leads
+
+A job known only from job boards or aggregators is a **lead**. It stays stored with its observations, decisions and history, is never rejected or deleted for being a lead, and is left out of every ranked list, the shortlist, Review, Track, Apply Now, Top 10, the AI queue and the review draw.
+
+The view `v_job_lead_state` (migration 123) is the one definition; no list, script or module keeps its own. `is_lead` is true when all of these hold:
+
+1. Some sighting of the job is on a job-board or aggregator host, or comes from a job-board source. A sighting is the job's link, or the source link, apply link or source name of any observation of any version (and of the observation it was derived from).
+2. No observation is the employer's own posting: an employer source (Greenhouse, Lever, Ashby, Workable, SmartRecruiters, Workday, employer website) whose source link is not on a job board or aggregator.
+3. No observation was provided by the owner: LinkedIn or MyCareersFuture saved export, manual import, pasted description.
+4. No sighting is on a host or source marked `NOT_LEAD`: LinkedIn (owner decision) and, while the owner has not decided, MyCareersFuture.
+
+Every host and source entry is a row of `v_job_lead_rules`; changing the MyCareersFuture row from `NOT_LEAD` to `AGGREGATOR` makes those jobs leads. A job stops being a lead as soon as the employer's or the owner's posting is observed, and returns to the lists with its stored artifacts.
+
+`v_canonical_shortlist_scoped` excludes leads, so every view built on it does. The AI enqueue, the evaluation queue selection and the review draw ask the `catalog` module (`listLeadJobIds`, `isLeadJobVersion`); unstarted queue rows of a lead are marked `SUPERSEDED`. The blind review draw counts the leads it leaves out under their own reason, `LEAD_JOB_BOARD_OR_AGGREGATOR`; its LinkedIn exclusion is a separate rule. Hard gates, lanes, matching, decisions and content fetches run for leads as for any job. The must-be-zero check `lead_in_list_or_queue` fails a post-drain reconcile when a lead is in a list or the AI queue.
+
+The superseding does not wait for the owner's AI switch: the pipeline worker (any run that includes `ENQUEUE_EXPLANATION`) and `scripts/evaluate_queue.ts` do it while the switch is closed too, so a held queue never keeps a lead. The `aiWork` counts leave leads out. A waiting enqueue task of a lead completes without queueing and is never blocked on the cut-off. An application handoff, a document draft preflight, a document currentness check and the scoped pilot's `aiHold` name a lead as `JOB_IS_LEAD`.
+
+A job already queued when it becomes a lead keeps its state, normally `QUEUED_FOR_AI`; no job status is rewritten and its superseded row stays as history. When it stops being a lead, the recoverable seed reads that row and creates a new enqueue task (`lead_superseded_queue_id` in the task context), so the completed earlier task does not hold it back; the switch, cut-off and lane budget apply as for any job. The integrity check for nonterminal jobs without work does not count such a job while it is a lead, while the switch or cut-off admits no AI work for it, or after the AI budget deferred it; otherwise it counts it until the seed has queued it. An enqueue task that finds its job has become a lead completes as `SKIPPED_JOB_IS_LEAD` without queueing, and the same task identity is reopened when it is enqueued again. The post-drain must-be-zero check `returned_lead_not_queued` reports an eligible job with an AI outcome that is no longer a lead and was left unqueued: while the switch admits it, or, whatever the switch says, when its new task has completed without queueing it.
+
+A live job is therefore in exactly one of: a status bucket, awaiting content, or `v_job_leads_scoped` (live, content-complete, not hard-rejected or removed leads). A hard-rejected or removed lead stays in its audit bucket. A lead the owner saved to the application tracker stays there, marked as a lead.
+
+Until migration 123 is applied the code treats no job as a lead, says so in the log, and the check reports that it was not evaluated (`scripts/check_integrity.ts` prints `NOT EVALUATED`, not `OK`).
 
 ### What blocks a job
 
@@ -341,6 +492,8 @@ Lanes are defined in `config/lanes/registry.yml`, one file per lane in `config/l
 ## 12. Identity, versions and sources
 
 Every observation keeps source identity and raw payload evidence. Canonical jobs may have multiple immutable `job_versions`. Gates, queue rows, evaluations, shortlist rows, and documents are pinned to `job_version_id`.
+
+To ask whether two records are the same posting, compare employer and location through `normalizeJobIdentity` (`src/modules/catalog/`): legal suffixes and the ways of writing Singapore do not matter. It changes no stored key and merges no record. The blind review draw uses it; the stored dedupe keys and the lists do not yet.
 
 Public connectors are described by versioned source plugin manifests under `config/source-plugins/`. Each raw observation can link to the active immutable source plugin revision, enabling later compliance and audit reporting. See [`docs/source-adapters.md`](source-adapters.md).
 
@@ -369,7 +522,7 @@ All four stop when the repository variable `WORKFLOW_KILL_SWITCH` is `true`.
 
 ## 14. As built
 
-The code predates the target layout. No file lives under `src/modules/`, `src/platform/`, `src/interfaces/` or `src/app/` yet.
+Most of the code predates the target layout. `src/platform/` holds the `config`, `llm` and `security` (so far the LinkedIn request guard; the rest of that part is still in `src/security/`) parts and the `catalog`, `decision` and `evaluation` repositories; `src/modules/evaluation/` holds the owner's AI switch, the first domain module, and `src/modules/catalog/` holds the lead questions and the employer and location comparison used to recognise one posting under two records. `src/modules/decision/` with its repository holds the rule for the stored result of a job that waits for a re-match, the record of when the wait began, and the review lists (section 9), whose wiring is the first file under `src/app/`. Nothing lives under `src/interfaces/` yet.
 
 | Area today | Holds | Goes to |
 |---|---|---|

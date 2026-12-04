@@ -1,3 +1,4 @@
+import { isLeadJobVersion, JOB_IS_LEAD_MESSAGE, JOB_IS_LEAD_REASON, listClosingDatePassedJobIds } from "../../modules/catalog/index.js";
 import crypto from "crypto";
 import express from "express";
 import pg from "pg";
@@ -164,6 +165,16 @@ async function withTransaction<T>(pool: pg.Pool, fn: (client: pg.PoolClient) => 
 export interface ApiV2RouterDeps {
   pool?: pg.Pool;
   resolveContext?: ResolveContextFn;
+}
+
+/** Says on each row whether the job's closing date has passed with no re-check confirming it open since. */
+async function markClosingDatePassed<Row extends { canonical_job_id?: unknown }>(
+  db: { query(sql: string, params?: unknown[]): Promise<{ rows: any[] }> },
+  workspaceId: string,
+  rows: readonly Row[],
+): Promise<Array<Row & { closing_date_passed: boolean }>> {
+  const passed = new Set(await listClosingDatePassedJobIds(db, workspaceId));
+  return rows.map((row) => ({ ...row, closing_date_passed: passed.has(String(row.canonical_job_id)) }));
 }
 
 export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
@@ -446,6 +457,8 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
             s.recommendation_coverage_score,
             s.recommendation_evidence_completeness,
             s.recommendation_decided_at,
+            (awaiting.canonical_job_id IS NOT NULL) AS awaiting_rematch,
+            awaiting.waiting_since AS awaiting_rematch_since,
             s.nd_friendly_score,
             s.politics_stress_score,
             s.sensory_overload_index,
@@ -485,6 +498,9 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
             ON readiness.workspace_id = s.workspace_id
            AND readiness.canonical_job_id = s.canonical_job_id
            AND readiness.job_version_id::text = s.job_version_id::text
+          LEFT JOIN v_job_awaiting_rematch awaiting
+            ON awaiting.workspace_id = s.workspace_id
+           AND awaiting.canonical_job_id = s.canonical_job_id
           WHERE s.workspace_id = $1
           ${cursorClause}
           ORDER BY s.observed_at DESC, s.canonical_job_id DESC
@@ -492,7 +508,8 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
         `,
         params
       );
-      const validatedRows = rows.map((row) => ShortlistRowV2Schema.parse(row));
+      const validatedRows = (await markClosingDatePassed(pool, ctx.workspaceId, rows))
+        .map((row) => ShortlistRowV2Schema.parse(row));
 
       const last = validatedRows.length > 0 ? validatedRows[validatedRows.length - 1] : null;
       const next_cursor =
@@ -536,7 +553,8 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
         `,
         [ctx.workspaceId, limit]
       );
-      const validatedRows = rows.map((row) => RejectedJobRowSchema.parse(row));
+      const validatedRows = (await markClosingDatePassed(pool, ctx.workspaceId, rows))
+        .map((row) => RejectedJobRowSchema.parse(row));
 
       res.json({ ok: true, jobs: validatedRows });
     })
@@ -908,7 +926,7 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
         [ctx.workspaceId, ctx.userId, status, limit]
       );
 
-      res.json({ ok: true, applications: rows });
+      res.json({ ok: true, applications: await markClosingDatePassed(pool, ctx.workspaceId, rows) });
     })
   );
 
@@ -1004,6 +1022,10 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
             error: "Archived jobs cannot receive new application handoffs. Restore the posting and complete fresh readiness checks first.",
             reason: "JOB_ARCHIVED",
           };
+        }
+        // A lead is left out of the shortlist, so without this it would read as a stale artifact.
+        if (await isLeadJobVersion(client, ctx.workspaceId, job.job_version_id)) {
+          return { handoffBlocked: true, error: JOB_IS_LEAD_MESSAGE, reason: JOB_IS_LEAD_REASON };
         }
         if (![
           "CURRENT_OR_NOT_APPLICABLE",

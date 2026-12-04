@@ -1,13 +1,21 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import crypto from "node:crypto";
+import express from "express";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 
+import { createApiV2Router } from "../../api/v2/router.js";
+
 import { runMigrations } from "../../db/migrate.js";
 import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
+import { CLOSING_DATE_STREAMLIT_LISTS, closingDateJobsInListOrQueue } from "../../tasks/integrityZeroChecks.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
+import { blockedLinkReason, loadJobBoardHosts } from "../../ingestion/availabilityCheckLinks.js";
+import { findRecheckCandidate } from "../../tasks/availabilityRecheck.js";
 
 // Runs the Streamlit Review, Verify-then-apply, Track and Apply Now read-model
 // queries against a migrated schema with seeded jobs. Fixtures are synthetic.
@@ -46,6 +54,8 @@ interface SeedOptions {
   readonly readiness: "READY" | "NEEDS_VERIFICATION";
   /** false leaves the job without a current match run (MATCH_STALE). */
   readonly matched?: boolean;
+  /** Stored adjusted score and raw score written to canonical_jobs (migration 121), for ordering checks. */
+  readonly scores?: { readonly adjusted: number; readonly raw: number };
 }
 
 let pool: pg.Pool | undefined;
@@ -116,6 +126,15 @@ async function seedJob(options: SeedOptions): Promise<{ canonicalJobId: string; 
      WHERE workspace_id = $2 AND id = $3`,
     [jobVersionId, workspaceId, canonicalJobId],
   );
+  if (options.scores) {
+    await database.query(
+      `UPDATE canonical_jobs
+          SET recommendation_requirement_score = $1, deterministic_match_score = $2,
+              recommendation_score_policy = 'fixture-match|role_shape_v1'
+        WHERE workspace_id = $3 AND id = $4`,
+      [options.scores.adjusted, options.scores.raw, workspaceId, canonicalJobId],
+    );
+  }
   if (!matched) return { canonicalJobId, jobVersionId };
 
   const requirementIdentity = await database.query<{ id: string }>(
@@ -236,11 +255,66 @@ async function seedJob(options: SeedOptions): Promise<{ canonicalJobId: string; 
   return { canonicalJobId, jobVersionId };
 }
 
+/**
+ * Gives a seeded, matched job a current AI evaluation and a Stage 3 ranking snapshot with the given overall rank, so
+ * v_apply_now_jobs_stage3_scoped exposes a non-null overall_rank_score for it.
+ */
+async function seedRankingSnapshot(canonicalJobId: string, overallRank: number): Promise<void> {
+  const database = db();
+  const { workspaceId } = workspace();
+  const context = await database.query<{
+    job_version_id: string; match_run_id: string; decision_id: string; content_hash: string; context_fingerprint: string;
+  }>(
+    `SELECT job.latest_job_version_id AS job_version_id, job.latest_match_run_id AS match_run_id,
+            job.latest_deterministic_decision_id AS decision_id, version.content_hash,
+            decision.context_fingerprint
+       FROM canonical_jobs job
+       JOIN job_versions version ON version.id = job.latest_job_version_id
+       JOIN deterministic_decisions decision ON decision.id = job.latest_deterministic_decision_id
+      WHERE job.workspace_id = $1 AND job.id = $2`,
+    [workspaceId, canonicalJobId],
+  );
+  const row = context.rows[0]!;
+  const evaluation = await database.query<{ id: string }>(
+    `INSERT INTO ai_evaluations (
+       workspace_id, canonical_job_id, job_version_id, profile_version_id, match_run_id,
+       deterministic_decision_id, job_content_hash, context_fingerprint, prompt_id, prompt_version
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'job_evaluation', '1') RETURNING id`,
+    [workspaceId, canonicalJobId, row.job_version_id, profileVersionId, row.match_run_id, row.decision_id,
+      row.content_hash, row.context_fingerprint],
+  );
+  await database.query(
+    `INSERT INTO job_ranking_snapshots (
+       workspace_id, canonical_job_id, job_version_id, profile_version_id, match_run_id,
+       deterministic_decision_id, ai_evaluation_id, ranking_policy_version, context_fingerprint,
+       overall_rank_score, ranking_confidence
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7,
+       (SELECT MAX(policy_version) FROM ranking_policies WHERE workspace_id = $1), $8, $9, 90)`,
+    [workspaceId, canonicalJobId, row.job_version_id, profileVersionId, row.match_run_id, row.decision_id,
+      evaluation.rows[0]!.id, row.context_fingerprint, overallRank],
+  );
+}
+
 function rowFor<T extends { canonical_job_id: string }>(rows: readonly T[], canonicalJobId: string): T | undefined {
   return rows.find((row) => row.canonical_job_id === canonicalJobId);
 }
 
 describe.skipIf(skipReal)("Streamlit review and verification read-model queries (PostgreSQL)", () => {
+  // Defined here, run after the seeding of the first test through its own seed: a passed closing date hides.
+  const passedDate = async () => {
+    const database = db();
+    const { workspaceId } = workspace();
+    const job = await seedJob({ title: "closing date fixture", gate: "NEEDS_VERIFICATION", gateCodes: ["GATE_UNKNOWN_WORK_MODE"],
+      eligibility: "VERIFY", outcome: "REVIEW", readiness: "NEEDS_VERIFICATION" });
+    const listed = async (name: string) =>
+      (await database.query<{ canonical_job_id: string }>(streamlitQuery(name), [workspaceId])).rows
+        .some((row) => row.canonical_job_id === job.canonicalJobId);
+    const hiddenCount = async () =>
+      (await database.query<{ awaiting_count: number }>(streamlitQuery("VERIFY_HIDDEN_BY_CLOSING_DATE_COUNT_QUERY"), [workspaceId]))
+        .rows[0]!.awaiting_count;
+    return { database, workspaceId, job, listed, hiddenCount };
+  };
+
   beforeAll(async () => {
     pool = new pg.Pool(pgConnectionConfig(databaseUrl));
     client = await pool.connect();
@@ -469,4 +543,243 @@ describe.skipIf(skipReal)("Streamlit review and verification read-model queries 
     expect(await awaiting()).toBe(awaitingBefore + 3);
     expect(visible.length + (await awaiting())).toBe(await allTrack());
   });
+
+  it("orders Review, Verify, Track and Apply Now by the stored adjusted score, not the raw score, and exposes the evidence columns", async () => {
+    const database = db();
+    const { workspaceId } = workspace();
+    // In each pair the raw order and the adjusted order are opposite: a sort on the raw score fails this test.
+    const pair = async (
+      label: string,
+      base: Omit<SeedOptions, "title" | "scores">,
+    ) => {
+      const highRawPenalised = await seedJob({ ...base, title: `${label} High Raw Penalised`, scores: { adjusted: 0.5, raw: 80 } });
+      const lowRawClean = await seedJob({ ...base, title: `${label} Low Raw Clean`, scores: { adjusted: 0.7, raw: 60 } });
+      return { highRawPenalised: highRawPenalised.canonicalJobId, lowRawClean: lowRawClean.canonicalJobId };
+    };
+    const orderOf = async (queryName: string, ids: readonly string[]) => (
+      await database.query<{ canonical_job_id: string }>(streamlitQuery(queryName), [workspaceId])
+    ).rows.map((row) => row.canonical_job_id).filter((id) => ids.includes(id));
+
+    const review = await pair("Ranking Review", { gate: "PASS", eligibility: "ELIGIBLE", outcome: "REVIEW", readiness: "READY" });
+    const verify = await pair("Ranking Verify", {
+      gate: "NEEDS_VERIFICATION", gateCodes: ["NEEDS_VERIFICATION"], eligibility: "VERIFY", outcome: "REVIEW", readiness: "NEEDS_VERIFICATION",
+    });
+    const track = await pair("Ranking Track", { gate: "PASS", eligibility: "VERIFY", outcome: "TRACK", readiness: "NEEDS_VERIFICATION" });
+
+    expect(await orderOf("REVIEW_JOBS_QUERY", Object.values(review))).toEqual([review.lowRawClean, review.highRawPenalised]);
+    expect(await orderOf("VERIFY_THEN_APPLY_JOBS_QUERY", Object.values(verify))).toEqual([verify.lowRawClean, verify.highRawPenalised]);
+    expect(await orderOf("TRACK_JOBS_QUERY", Object.values(track))).toEqual([track.lowRawClean, track.highRawPenalised]);
+    // Apply Now orders by the stage 3 rank first and the stored adjusted score next; both review-ready jobs tie on rank here.
+    expect(await orderOf("APPLY_NOW_JOBS_QUERY", Object.values(review))).toEqual([review.lowRawClean, review.highRawPenalised]);
+
+    // The evidence columns reach every list from v_job_ranking_scoped.
+    await database.query(
+      `UPDATE canonical_jobs
+          SET recommendation_degree_asked_for = 'A master''s degree is required.',
+              recommendation_role_signals = '[{"code":"DEGREE_GAP_FLAGGED","penalty":0.06,"source":"DESCRIPTION","quote":"A master''s degree is required."}]'::jsonb,
+              recommendation_evidence_confidence = 'LOW'
+        WHERE workspace_id = $1 AND id = $2`,
+      [workspaceId, review.highRawPenalised],
+    );
+    const shortlist = await database.query<Record<string, unknown> & { canonical_job_id: string }>(
+      streamlitQuery("SHORTLIST_READ_MODEL_QUERY"), [workspaceId, 5000],
+    );
+    expect(shortlist.fields.map((field) => field.name)).toEqual(expect.arrayContaining(["ranking_score", "raw_match_score", "degree_asked_for", "role_signals", "evidence_confidence"]));
+    expect(Number(rowFor(shortlist.rows, review.highRawPenalised)?.ranking_score)).toBeCloseTo(0.5, 3);
+    for (const name of ["REVIEW_JOBS_QUERY", "APPLY_NOW_JOBS_QUERY", "VERIFY_THEN_APPLY_JOBS_QUERY", "TRACK_JOBS_QUERY"]) {
+      const result = await database.query<Record<string, unknown> & { canonical_job_id: string }>(streamlitQuery(name), [workspaceId]);
+      const columns = result.fields.map((field) => field.name);
+      for (const column of ["ranking_score", "raw_match_score", "score_policy", "degree_asked_for", "role_signals", "evidence_confidence"]) {
+        expect(columns, `${name} selects ${column}`).toContain(column);
+      }
+      const row = rowFor(result.rows, review.highRawPenalised);
+      if (name === "VERIFY_THEN_APPLY_JOBS_QUERY" || name === "TRACK_JOBS_QUERY") {
+        expect(row, `${name} does not list a REVIEW-ready job`).toBeUndefined();
+        continue;
+      }
+      expect(Number(row?.ranking_score)).toBeCloseTo(0.5, 3);
+      expect(Number(row?.raw_match_score)).toBe(80);
+      expect(row?.degree_asked_for).toBe("A master's degree is required.");
+      expect(row?.evidence_confidence).toBe("LOW");
+      expect(row?.role_signals).toEqual([expect.objectContaining({ code: "DEGREE_GAP_FLAGGED" })]);
+    }
+  });
+
+  it("Apply Now orders by the Stage 3 overall rank first and the stored adjusted score next, with differing ranks", async () => {
+    const database = db();
+    const { workspaceId } = workspace();
+    const seed = async (title: string, scores: { adjusted: number; raw: number }, overallRank: number) => {
+      const job = await seedJob({
+        title, gate: "PASS", eligibility: "ELIGIBLE", outcome: "REVIEW", readiness: "READY", scores,
+      });
+      await seedRankingSnapshot(job.canonicalJobId, overallRank);
+      return job.canonicalJobId;
+    };
+    const applyNowRows = async () => (await database.query<{ canonical_job_id: string; overall_rank_score: string | null }>(
+      streamlitQuery("APPLY_NOW_JOBS_QUERY"), [workspaceId],
+    )).rows;
+
+    // Different overall ranks, and the adjusted order is the opposite of the rank order: the documented order is rank first.
+    const highRankLowAdjusted = await seed("Rank High Adjusted Low", { adjusted: 0.5, raw: 60 }, 90);
+    const lowRankHighAdjusted = await seed("Rank Low Adjusted High", { adjusted: 0.9, raw: 95 }, 60);
+    // The same overall rank: the stored adjusted score decides, against the raw order.
+    const tiedHighRaw = await seed("Tied Rank High Raw", { adjusted: 0.4, raw: 90 }, 75);
+    const tiedLowRaw = await seed("Tied Rank Low Raw", { adjusted: 0.8, raw: 50 }, 75);
+
+    const rows = await applyNowRows();
+    const ids = [highRankLowAdjusted, lowRankHighAdjusted, tiedHighRaw, tiedLowRaw];
+    const mine = rows.filter((row) => ids.includes(row.canonical_job_id));
+    expect(mine.map((row) => Number(row.overall_rank_score))).toEqual([90, 75, 75, 60]); // no hidden tie: ranks really differ
+    expect(mine.map((row) => row.canonical_job_id)).toEqual([highRankLowAdjusted, tiedLowRaw, tiedHighRaw, lowRankHighAdjusted]);
+  });
+
+  it("a passed closing date leaves Verify then apply, is counted there, and the zero check sees a list that shows it", async () => {
+    const { database, workspaceId, job, listed, hiddenCount } = await passedDate();
+    expect(await listed("VERIFY_THEN_APPLY_JOBS_QUERY")).toBe(true);
+    expect(await hiddenCount()).toBe(0);
+
+    await database.query(`UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [job.jobVersionId]);
+    for (const name of CLOSING_DATE_STREAMLIT_LISTS) expect(await listed(name), name).toBe(false);
+    expect(await hiddenCount()).toBe(1);
+    expect((await closingDateJobsInListOrQueue(database, workspaceId)).total).toBe(0);
+
+    // A list without the exclusion is caught.
+    const source = readFileSync(streamlitAppPath, "utf8").replaceAll("AND hidden.availability_closing_date_passed", "AND FALSE");
+    const broken = await closingDateJobsInListOrQueue(database, workspaceId, source);
+    expect(broken.sample).toEqual([`VERIFY_THEN_APPLY_JOBS_QUERY:${job.canonicalJobId}`]);
+  });
+
+  it("All, the status buckets, the counts and the API keep a passed-date job under its stored outcome and mark it", async () => {
+    const database = db();
+    const { workspaceId, userId } = workspace();
+    const job = await seedJob({ title: "marked fixture", gate: "PASS", eligibility: "ELIGIBLE", outcome: "TRACK", readiness: "READY" });
+    const app = express();
+    app.use("/api/v2", createApiV2Router({ pool: database as never, resolveContext: async () => workspace() }));
+    const server = createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v2`;
+    await database.query(
+      `INSERT INTO application_records (workspace_id, user_id, canonical_job_id, job_version_id, status)
+       VALUES ($1, $2, $3, $4, 'APPLIED')`,
+      [workspaceId, userId, job.canonicalJobId, job.jobVersionId],
+    );
+    const apiRow = async (route: string, key: string) =>
+      ((await (await fetch(`${baseUrl}/${route}`)).json()) as any)[key]
+        .find((row: any) => row.canonical_job_id === job.canonicalJobId);
+    const shortlistParams = [workspaceId, 5000];
+    const listed = async () => (await database.query<any>(streamlitQuery("SHORTLIST_READ_MODEL_QUERY"), shortlistParams)).rows
+      .find((row) => row.canonical_job_id === job.canonicalJobId);
+    const bucket = async () => (await database.query<{ status_bucket: string }>(
+      `SELECT status_bucket FROM v_job_status_buckets_scoped WHERE workspace_id = $1 AND canonical_job_id = $2`,
+      [workspaceId, job.canonicalJobId])).rows[0]!.status_bucket;
+    const marked = async () => (await database.query<{ canonical_job_id: string }>(
+      streamlitQuery("CLOSING_DATE_PASSED_QUERY"), [workspaceId])).rows.some((row) => row.canonical_job_id === job.canonicalJobId);
+    // The dashboard's one bucket read: each bucket's count and how many of those jobs are among the passed ids.
+    const bucketRows = async () => {
+      const passed = (await database.query<{ canonical_job_id: string }>(
+        streamlitQuery("CLOSING_DATE_PASSED_QUERY"), [workspaceId])).rows.map((row) => row.canonical_job_id);
+      return (await database.query<{ status_bucket: string; job_count: number; passed_count: number }>(
+        streamlitQuery("STATUS_BUCKET_COUNTS_QUERY"), [passed, workspaceId])).rows;
+    };
+    const bucketCounts = async () => Object.fromEntries((await bucketRows())
+      .filter((row) => row.passed_count > 0).map((row) => [row.status_bucket, row.passed_count]));
+    const totals = async () => Object.fromEntries((await bucketRows()).map((row) => [row.status_bucket, row.job_count]));
+
+    try {
+      const before = { bucket: await bucket(), totals: await totals(), counts: await bucketCounts(), row: await listed() };
+      expect(await marked()).toBe(false);
+      expect(await apiRow("shortlist", "jobs")).toMatchObject({ closing_date_passed: false });
+
+      await database.query(`UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [job.jobVersionId]);
+
+      expect(await marked()).toBe(true);
+      expect((await bucketCounts())[before.bucket]).toBe((before.counts[before.bucket] ?? 0) + 1);
+      // Still listed, same bucket, same totals, same stored outcome.
+      expect(await bucket()).toBe(before.bucket);
+      expect(await totals()).toEqual(before.totals);
+      expect(await listed()).toMatchObject({ recommendation_outcome: "TRACK", recommendation_eligibility: "ELIGIBLE" });
+      expect(await apiRow("shortlist", "jobs")).toMatchObject({ closing_date_passed: true, recommendation_outcome: "TRACK" });
+      expect(await apiRow("applications", "applications")).toMatchObject({ closing_date_passed: true });
+
+      // The rejected list marks it too.
+      await database.query(
+        `UPDATE canonical_jobs SET processing_state = 'HARD_REJECTED', processing_status = 'HARD_REJECTED',
+                gate_decision = 'HARD_REJECT' WHERE id = $1`, [job.canonicalJobId]);
+      expect(await apiRow("rejected", "jobs")).toMatchObject({ closing_date_passed: true });
+      expect((await bucketCounts()).REJECTED).toBeGreaterThanOrEqual(1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  // Last in the file: it adds many jobs, which would slow the list queries of every later test.
+  it("counts the lapsed jobs by the link the re-check would read, and a passed closing date apart", async () => {
+    const database = db();
+    const { workspaceId } = workspace();
+    const counts = async () => (await database.query<{ awaiting_count: number; closing_date_count: number }>(
+      streamlitQuery("LINKEDIN_LAPSED_HIDDEN_COUNT_QUERY"), [workspaceId],
+    )).rows[0]!;
+    const before = await counts();
+
+    const linkedIn = "https://www.linkedin.com/jobs/view/4900000401";
+    const employer = "https://careers.example.test/jobs/4900000401";
+    interface Sighting { readonly url: string | null; readonly applyUrl?: string; readonly source?: string; readonly daysAgo?: number }
+    const seed = async (title: string, canonicalUrl: string, sightings: readonly Sighting[], lapsed = true) => {
+      const job = await seedJob({ title, gate: "PASS", eligibility: "ELIGIBLE", outcome: "REVIEW", readiness: "READY" });
+      await database.query(`UPDATE canonical_jobs SET canonical_url = $2 WHERE id = $1`, [job.canonicalJobId, canonicalUrl]);
+      if (lapsed) await database.query(`UPDATE job_versions SET availability_recheck_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [job.jobVersionId]);
+      // Only the sightings of this case: seedJob stored one of its own.
+      await database.query(`DELETE FROM raw_job_observations WHERE job_version_id = $1`, [job.jobVersionId]);
+      for (const sighting of sightings) {
+        const id = crypto.randomUUID();
+        await database.query(
+          `INSERT INTO raw_job_observations (id, workspace_id, source_name, source_external_id, source_url, canonical_apply_url,
+             retrieved_at, company_name, title, description_raw, raw_payload, raw_payload_hash, processing_status, job_version_id)
+           VALUES ($1, $2, $3, $4, $5, $6, NOW() - make_interval(days => $7::int), 'Review Query Fixture Co', $8,
+             'Synthetic.', '{}'::jsonb, $9, 'PROCESSED', $10)`,
+          [id, workspaceId, sighting.source ?? "MANUAL_IMPORT", `link-${id}`, sighting.url, sighting.applyUrl ?? null,
+            sighting.daysAgo ?? 1, title, `raw-${id}`, job.jobVersionId],
+        );
+      }
+      return job;
+    };
+
+    // The expected answer of each job: whether the link the re-check reads is on LinkedIn.
+    const cases = [
+      // Shape A: the job's link is an employer page, the observation the re-check reads is on LinkedIn.
+      { job: await seed("Shape A Fixture", employer, [{ url: linkedIn }]), linkedIn: true },
+      // Shape B: the job's link is on LinkedIn, the observation the re-check reads is an employer page.
+      { job: await seed("Shape B Fixture", linkedIn, [{ url: employer }]), linkedIn: false },
+      { job: await seed("Alert Card Is Second Fixture", linkedIn, [{ url: linkedIn, source: "GMAIL_ALERT", daysAgo: 0 }, { url: employer, daysAgo: 5 }]), linkedIn: false },
+      { job: await seed("Newest Posting Fixture", employer, [{ url: employer, daysAgo: 5 }, { url: "https://lnkd.in/synthetic", daysAgo: 1 }]), linkedIn: true },
+      { job: await seed("Apply Link Fixture", employer, [{ url: null, applyUrl: linkedIn }]), linkedIn: true },
+      { job: await seed("No Observation Fixture", linkedIn, []), linkedIn: true },
+      { job: await seed("Wrapped Link Fixture", employer, [{ url: "https://www.google.com/url?q=https%3A%2F%2Fsg.linkedin.com%2Fjobs%2Fview%2F1" }]), linkedIn: true },
+      { job: await seed("Look Alike Fixture", employer, [{ url: "https://notlinkedin.com/jobs/1" }]), linkedIn: false },
+      { job: await seed("Look Alike Suffix Fixture", employer, [{ url: "https://linkedin.com.example.test/jobs/1" }]), linkedIn: false },
+    ];
+    const jobBoardHosts = await loadJobBoardHosts();
+    for (const [index, expected] of cases.entries()) {
+      const view = await database.query<{ link: string; linkedin_link: boolean }>(
+        `SELECT link, linkedin_link FROM v_job_recheck_link WHERE workspace_id = $1 AND canonical_job_id = $2`,
+        [workspaceId, expected.job.canonicalJobId],
+      );
+      expect(view.rows[0]!.linkedin_link, `case ${index}`).toBe(expected.linkedIn);
+      expect(blockedLinkReason(view.rows[0]!.link, jobBoardHosts) === "LINKEDIN_LINK", `case ${index}`).toBe(expected.linkedIn);
+      // Parity with what the re-check would read (a job with no observation has no candidate).
+      const candidate = await findRecheckCandidate(database, workspaceId, expected.job.canonicalJobId);
+      if (candidate.skip === null) expect(view.rows[0]!.link, `case ${index}`).toBe(candidate.link);
+      else expect(candidate.skip).toBe("NO_OBSERVATION");
+    }
+    const expectedCount = cases.filter((entry) => entry.linkedIn).length;
+
+    await seed("LinkedIn Open Fixture", linkedIn, [{ url: linkedIn }], false);
+    const closed = await seed("LinkedIn Closed Fixture", linkedIn, [{ url: linkedIn }]);
+    await database.query(`UPDATE job_versions SET availability_status = 'CLOSED' WHERE id = $1`, [closed.jobVersionId]);
+    expect(await counts()).toEqual({ awaiting_count: before.awaiting_count + expectedCount, closing_date_count: before.closing_date_count });
+
+    const dated = await seed("LinkedIn Passed Date Fixture", linkedIn, [{ url: linkedIn }], false);
+    await database.query(`UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [dated.jobVersionId]);
+    expect(await counts()).toEqual({ awaiting_count: before.awaiting_count + expectedCount, closing_date_count: before.closing_date_count + 1 });
+  }, 60_000);
 });

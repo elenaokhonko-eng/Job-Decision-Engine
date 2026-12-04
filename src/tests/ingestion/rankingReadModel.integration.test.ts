@@ -27,24 +27,29 @@ describe("no list orders by the raw match score (static)", () => {
   });
 
   it("the review-sheet script orders and filters by the stored adjusted score", () => {
-    const source = read("scripts/experiments/blind_review_set.ts");
-    expect(source).toContain("ORDER BY cj.recommendation_requirement_score DESC");
+    // The pool query moved from the script into src/reporting/blindReviewPool.ts (the function owns the query).
+    const source = read("src/reporting/blindReviewPool.ts") + read("scripts/experiments/blind_review_set.ts");
+    expect(source).toContain("(cj.recommendation_requirement_score * 100)::float AS score");
+    expect(source).toContain("ORDER BY score DESC");
     expect(source).not.toMatch(/ORDER BY[^`]*deterministic_match_score/);
+    expect(source).not.toMatch(/deterministic_match_score/);
   });
 
-  // KNOWN VIOLATION, owned by the Streamlit owner: streamlit_app.py still orders its lists by the raw score. This
-  // test is expected to fail until they switch to v_job_ranking_scoped.ranking_score (or
-  // recommendation_requirement_score); when they do, `it.fails` makes this test fail, which is the cue to change it to `it`.
-  it.fails("Streamlit lists order by the stored adjusted score, never by the raw score", () => {
-    const orderByClauses = [...read("streamlit_app.py").matchAll(/ORDER BY([^"]*?)(?:\n\s*"""|LIMIT|\n\s*\)|$)/gim)].map((match) => match[1] ?? "");
-    const rawFirst = orderByClauses.filter((clause) => /deterministic_match_score/.test(clause));
-    expect(rawFirst).toEqual([]);
+  it("Streamlit lists order by the stored adjusted score, never by the raw score", () => {
+    const source = read("streamlit_app.py");
+    const orderByClauses = [...source.matchAll(/ORDER BY([^"]*?)(?:\n\s*"""|LIMIT|\n\s*\)|$)/gim)].map((match) => match[1] ?? "");
+    expect(orderByClauses.filter((clause) => /deterministic_match_score|raw_match_score/.test(clause))).toEqual([]);
+    for (const name of ["APPLY_NOW_JOBS_QUERY", "VERIFY_THEN_APPLY_JOBS_QUERY", "REVIEW_JOBS_QUERY", "TRACK_JOBS_QUERY"]) {
+      const query = new RegExp(`${name}\\s*=\\s*"""([\\s\\S]*?)"""`).exec(source)?.[1] ?? "";
+      expect(query, `${name} reads v_job_ranking_scoped`).toContain("v_job_ranking_scoped");
+      expect(query, `${name} orders by ranking_score`).toMatch(/ORDER BY[^"]*ranking_score DESC/i);
+    }
   });
 });
 
 describe("every UPDATE that clears the stored score also clears its evidence (static)", () => {
   const STORED = ["recommendation_score_policy", "recommendation_degree_asked_for", "recommendation_role_signals", "recommendation_evidence_confidence"];
-  it.each(["src/pipeline/hardGate.ts", "src/pipeline/deterministicMatcher.ts"])("%s clears the four evidence columns wherever it clears the adjusted score", (file) => {
+  it.each(["src/pipeline/hardGate.ts"])("%s clears the four evidence columns wherever it clears the adjusted score", (file) => {
     const source = read(file);
     const clears = source.match(/recommendation_requirement_score = CASE WHEN [^\n]*THEN NULL/g) ?? [];
     expect(clears.length).toBeGreaterThan(0);
@@ -53,6 +58,9 @@ describe("every UPDATE that clears the stored score also clears its evidence (st
 ]*THEN (?:NULL|'\[\]'::jsonb)`, 'g')) ?? [];
       expect(columnClears.length, file + " must clear " + column + " in every UPDATE that clears the score").toBe(clears.length);
     }
+  });
+  it("the matcher clears no stored score or evidence column: a re-run never clears a result", () => {
+    expect(read("src/pipeline/deterministicMatcher.ts")).not.toMatch(/recommendation_(requirement_score|score_policy|degree_asked_for|role_signals|evidence_confidence) =/);
   });
 });
 
