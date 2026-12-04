@@ -1,7 +1,13 @@
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { deactivateEmbeddingSpaces } from "../../../platform/persistence/matching/index.js";
+import { deactivateStaleEmbeddingSpaces } from "../../../modules/matching/index.js";
 import { runDeactivationCommand } from "../../../app/embeddingSpaceDeactivation/run.js";
 import { runMigrations } from "../../../db/migrate.js";
 import { KNOWN_PRODUCTION_BRANCH_ID } from "../../../db/migrationTarget.js";
@@ -19,7 +25,7 @@ if (process.env.REQUIRE_POSTGRES_INTEGRATION === "true" && skipReal) {
 
 const schema = `space_deact_${crypto.randomUUID().replaceAll("-", "")}`;
 const REPLAY_BRANCH = "br-replay-copy-123";
-const PRIMARY = { provider: "gemini", model: "gemini-embedding-001", dimensions: 768 };
+const PRIMARY = { provider: "gemini", model: "gemini-embedding-001", dimensions: 768, normalization: "L2", distanceMetric: "COSINE" };
 let admin: pg.Pool | undefined;
 let pool: pg.Pool;
 let workspaceId = "";
@@ -346,4 +352,258 @@ describe.skipIf(skipReal)("stale embedding space deactivation on a named databas
       for (const [key, value] of saved) if (value !== undefined) process.env[key] = value;
     }
   });
+
+  // ---- Round 2: the guards of the UPDATE one by one, the lock, the timeouts, open batches, the environment file ----
+
+  async function otherWorkspace(): Promise<string> {
+    return (await pool.query(`INSERT INTO workspaces (workspace_key, display_name) VALUES ($1, 'Other workspace') RETURNING id::text`, [`other-${crypto.randomUUID()}`])).rows[0].id;
+  }
+  async function inWorkspace<T>(id: string, work: () => Promise<T>): Promise<T> {
+    const saved = workspaceId;
+    workspaceId = id;
+    try { return await work(); } finally { workspaceId = saved; }
+  }
+  async function batch(spaceId: string, status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED"): Promise<string> {
+    return (await pool.query(
+      `INSERT INTO embedding_batches (workspace_id, embedding_space_id, batch_key, run_type, status, item_count, success_count, failure_count, completed_at)
+       VALUES ($1, $2, $3, 'PRIMARY', $4, 1, 0, 0, $5) RETURNING id::text`,
+      [workspaceId, spaceId, `b-${crypto.randomUUID()}`, status, status === "COMPLETED" || status === "FAILED" ? new Date() : null],
+    )).rows[0].id;
+  }
+  const spaceActive = async (id: string) => (await pool.query(`SELECT active FROM embedding_spaces WHERE id = $1`, [id])).rows[0].active as boolean;
+  const clientFor = async () => {
+    const client = new pg.Client({ ...pgConnectionConfig(databaseUrl), options: `-c search_path=${schema},public` });
+    client.on("error", () => undefined);
+    await client.connect();
+    return client;
+  };
+
+  describe("each guard of the UPDATE on its own (a stale list is given that the plan would never produce)", () => {
+    it("a space that gained a vector after the plan was read is not deactivated", async () => {
+      const primary = await primarySpace();
+      const raced = await staleSpace();
+      await vector(primary, true);
+      await vector(raced, false); // the vector arrives after the dry read: the list below still names the space
+      expect(await deactivateEmbeddingSpaces(pool, workspaceId, [raced], primary)).toEqual([]);
+      expect(await spaceActive(raced)).toBe(true);
+    });
+
+    it("a fallback space is not deactivated", async () => {
+      const primary = await primarySpace();
+      const fallback = await space("openai", "text-embedding-3-small", 1536, { fallback: true });
+      await vector(primary, true);
+      expect(await deactivateEmbeddingSpaces(pool, workspaceId, [fallback], primary)).toEqual([]);
+      expect(await spaceActive(fallback)).toBe(true);
+    });
+
+    it("the primary itself is not deactivated even if it is named", async () => {
+      const primary = await primarySpace();
+      const stale = await staleSpace();
+      await vector(primary, true);
+      // A primary that holds a published vector also holds a vector row, so the no-vector guard covers it too: this
+      // guard cannot be told apart from that one by any data (an equivalent mutant, see the PR description).
+      expect(await deactivateEmbeddingSpaces(pool, workspaceId, [primary, stale], primary)).toEqual([stale]);
+      expect(await spaceActive(primary)).toBe(true);
+    });
+
+    it("nothing is deactivated unless the named primary is active, not a fallback and holds a published vector", async () => {
+      const emptyPrimary = await primarySpace(); // no vector
+      const stale = await staleSpace();
+      expect(await deactivateEmbeddingSpaces(pool, workspaceId, [stale], emptyPrimary)).toEqual([]);
+      const unpublishedOnly = await primarySpace();
+      await vector(unpublishedOnly, false);
+      expect(await deactivateEmbeddingSpaces(pool, workspaceId, [stale], unpublishedOnly)).toEqual([]);
+      const fallbackWithVector = await space("openai", "text-embedding-3-small", 1536, { fallback: true });
+      await vector(fallbackWithVector, true);
+      expect(await deactivateEmbeddingSpaces(pool, workspaceId, [stale], fallbackWithVector)).toEqual([]);
+      const inactivePrimary = await primarySpace();
+      await vector(inactivePrimary, true);
+      await pool.query(`UPDATE embedding_spaces SET active = FALSE WHERE id = $1`, [inactivePrimary]);
+      expect(await deactivateEmbeddingSpaces(pool, workspaceId, [stale], inactivePrimary)).toEqual([]);
+      expect(await spaceActive(stale)).toBe(true);
+    });
+
+    it("a space of another workspace is never touched, by the command or by a stale list", async () => {
+      const primary = await primarySpace();
+      const stale = await staleSpace();
+      await vector(primary, true);
+      const other = await otherWorkspace();
+      const foreign = await inWorkspace(other, async () => ({ primary: await primarySpace(), stale: await staleSpace() }));
+      await inWorkspace(other, () => vector(foreign.primary, true));
+      // The list names the other workspace's stale space; the primary is this workspace's.
+      expect(await deactivateEmbeddingSpaces(pool, workspaceId, [foreign.stale], primary)).toEqual([]);
+      expect(await spaceActive(foreign.stale)).toBe(true);
+      // A list that names the other workspace's primary and stale space against that workspace\x27s own primary but with this workspace id.
+      expect(await deactivateEmbeddingSpaces(pool, workspaceId, [foreign.stale], foreign.primary)).toEqual([]);
+      // The command, run for this workspace, changes only this workspace.
+      const result = await run([...productionArgs(), "--apply"], productionEnv(KNOWN_PRODUCTION_BRANCH_ID, APPLY_ENV));
+      expect(result.exitCode).toBe(0);
+      expect(await spaceActive(stale)).toBe(false);
+      expect(await spaceActive(foreign.stale)).toBe(true);
+      expect(await spaceActive(foreign.primary)).toBe(true);
+    });
+
+    it("a space with a PENDING or RUNNING batch is not deactivated and is reported as blocked; COMPLETED and FAILED batches do not block", async () => {
+      const primary = await primarySpace();
+      const pending = await staleSpace("p");
+      const running = await staleSpace("r");
+      const done = await staleSpace("c");
+      const failed = await staleSpace("f");
+      await vector(primary, true);
+      await batch(pending, "PENDING");
+      await batch(running, "RUNNING");
+      await batch(done, "COMPLETED");
+      await batch(failed, "FAILED");
+      expect(await deactivateEmbeddingSpaces(pool, workspaceId, [pending, running], primary)).toEqual([]);
+      const dry = await run(productionArgs(), productionEnv());
+      const rows = Object.fromEntries(jsonOf(dry.lines).before.activeNonFallback.map((row: any) => [row.id, row]));
+      expect(rows[pending]).toMatchObject({ role: "blocked", openBatches: 1 });
+      expect(rows[running]).toMatchObject({ role: "blocked", openBatches: 1 });
+      expect(rows[done].role).toBe("stale");
+      expect(rows[failed].role).toBe("stale");
+      const applied = await run([...productionArgs(), "--apply"], productionEnv(KNOWN_PRODUCTION_BRANCH_ID, APPLY_ENV));
+      expect(jsonOf(applied.lines).deactivatedSpaceIds).toEqual([done, failed].sort());
+      expect(await spaceActive(pending)).toBe(true);
+      expect(await spaceActive(running)).toBe(true);
+    });
+  });
+
+  describe("two sessions", () => {
+    it("apply waits for a session that is writing a vector into the candidate (FOR UPDATE) and then keeps the space", async () => {
+      const primary = await primarySpace();
+      const candidate = await staleSpace();
+      await vector(primary, true);
+      const batchId = await batch(candidate, "COMPLETED");
+      const inputId = (await pool.query(
+        `INSERT INTO embedding_inputs (workspace_id, input_key, source_type, source_id, content_text, content_hash)
+         VALUES ($1, $2, 'JOB_VERSION', $3, 'Synthetic', $4) RETURNING id::text`,
+        [workspaceId, `i-${crypto.randomUUID()}`, crypto.randomUUID(), crypto.randomUUID()],
+      )).rows[0].id;
+      const writer = await clientFor();
+      const applier = await clientFor();
+      try {
+        await writer.query("BEGIN");
+        await writer.query(
+          `INSERT INTO semantic_embeddings (workspace_id, embedding_space_id, embedding_input_id, embedding_batch_id, vector_dimensions, embedding_values, vector_checksum)
+           VALUES ($1, $2, $3, $4, 4, ARRAY[0.1, 0.2, 0.3, 0.4]::DOUBLE PRECISION[], $5)`,
+          [workspaceId, candidate, inputId, batchId, crypto.randomUUID()],
+        );
+        await applier.query("BEGIN");
+        const applying = deactivateStaleEmbeddingSpaces(applier, workspaceId, PRIMARY, { lockTimeoutMs: 20_000, statementTimeoutMs: 60_000 });
+        let waited = false;
+        for (let attempt = 0; attempt < 100 && !waited; attempt++) {
+          waited = ((await pool.query(`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%FOR UPDATE%'`)).rowCount ?? 0) >= 1;
+          if (!waited) await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        expect(waited).toBe(true);
+        await writer.query("COMMIT");
+        const report = await applying;
+        await applier.query("COMMIT");
+        expect(report.deactivatedSpaceIds).toEqual([]);
+        expect(await spaceActive(candidate)).toBe(true);
+        expect((await pool.query(`SELECT COUNT(*)::int AS n FROM semantic_embeddings WHERE embedding_space_id = $1`, [candidate])).rows[0].n).toBe(1);
+      } finally {
+        await writer.query("ROLLBACK").catch(() => undefined);
+        await applier.query("ROLLBACK").catch(() => undefined);
+        await writer.end();
+        await applier.end();
+      }
+    }, 30_000);
+
+    it("apply refuses cleanly and writes nothing when another session holds the lock past the lock timeout", async () => {
+      const primary = await primarySpace();
+      await staleSpace();
+      await vector(primary, true);
+      const before = await snapshot();
+      const holder = await clientFor();
+      const applier = await clientFor();
+      try {
+        await holder.query("BEGIN");
+        await holder.query(`SELECT id FROM embedding_spaces WHERE workspace_id = $1 AND active = TRUE FOR UPDATE`, [workspaceId]);
+        await applier.query("BEGIN");
+        await expect(deactivateStaleEmbeddingSpaces(applier, workspaceId, PRIMARY, { lockTimeoutMs: 300, statementTimeoutMs: 60_000 }))
+          .rejects.toThrow(/^Refusing to apply: .*locked by another session.*nothing was written/);
+        await applier.query("ROLLBACK");
+      } finally {
+        await holder.query("ROLLBACK").catch(() => undefined);
+        await applier.query("ROLLBACK").catch(() => undefined);
+        await holder.end();
+        await applier.end();
+      }
+      expect(await snapshot()).toEqual(before);
+    }, 30_000);
+
+    it("the command sets its timeouts inside the apply transaction only", async () => {
+      const primary = await primarySpace();
+      await staleSpace();
+      await vector(primary, true);
+      const statements = await statementsOf(async () => { await run([...productionArgs(), "--apply"], productionEnv(KNOWN_PRODUCTION_BRANCH_ID, APPLY_ENV)); });
+      const index = statements.findIndex((statement) => /set_config\('lock_timeout'.*TRUE/s.test(statement));
+      expect(index).toBeGreaterThan(statements.indexOf("BEGIN"));
+      expect(index).toBeLessThan(statements.findIndex((statement) => /FOR UPDATE/.test(statement)));
+    });
+  });
+
+  describe("operator-facing output and the environment file", () => {
+    it("the dry run states which configured primary it used and its published vectors", async () => {
+      const primary = await primarySpace();
+      await vector(primary, true);
+      await vector(primary, true);
+      const result = await run(productionArgs(), productionEnv());
+      expect(result.lines.join("\n")).toContain(
+        `configured primary (from this environment): provider=gemini model=gemini-embedding-001 dimensions=768 normalization=L2 metric=COSINE space=${primary} publishedVectors=2`,
+      );
+      expect(jsonOf(result.lines).before.configuredPrimary).toEqual({ ...PRIMARY, spaceId: primary, publishedVectors: 2 });
+      await pool.query(`DELETE FROM semantic_embeddings WHERE workspace_id = $1`, [workspaceId]);
+      const empty = await run(productionArgs(), productionEnv());
+      expect(empty.lines.join("\n")).toMatch(/space=\S+ publishedVectors=0/);
+    });
+
+    it("a space whose normalization or metric differs is not taken for the primary", async () => {
+      const primary = await primarySpace();
+      await vector(primary, true);
+      const other = await staleSpace("other-normalization");
+      await pool.query(`UPDATE embedding_spaces SET distance_metric = 'DOT' WHERE id = $1`, [other]);
+      const dry = await run(productionArgs(), productionEnv());
+      const rows = Object.fromEntries(jsonOf(dry.lines).before.activeNonFallback.map((row: any) => [row.id, row]));
+      expect(rows[primary].role).toBe("primary");
+      expect(rows[other].role).toBe("stale");
+    });
+
+    it("a missing workspace membership gives a clear message without a host or a secret", async () => {
+      const saved = process.env.WORKSPACE_KEY;
+      process.env.WORKSPACE_KEY = "no-such-workspace";
+      try {
+        const result = await run(productionArgs(), productionEnv());
+        expect(result.exitCode).toBe(1);
+        const text = result.lines.join("\n");
+        expect(text).toMatch(/no active membership for the configured WORKSPACE_KEY/);
+        expect(text).not.toMatch(/localhost|127\.0\.0\.1|postgres:|jdec|no-such-workspace/);
+      } finally {
+        if (saved === undefined) delete process.env.WORKSPACE_KEY; else process.env.WORKSPACE_KEY = saved;
+      }
+    });
+
+    it("the script ignores EMBEDDING_SPACE_DEACTIVATE_ALLOWED from .env, and honours it from the real environment", async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jde-space-env-"));
+      try {
+        fs.writeFileSync(path.join(dir, ".env"), "EMBEDDING_SPACE_DEACTIVATE_ALLOWED=true\n");
+        fs.writeFileSync(path.join(dir, ".env.local"), "EMBEDDING_SPACE_DEACTIVATE_ALLOWED=true\n");
+        const script = path.resolve("scripts/deactivate_stale_embedding_spaces.ts");
+        const tsx = path.resolve("node_modules/tsx/dist/cli.mjs");
+        const base: NodeJS.ProcessEnv = { ...process.env };
+        for (const key of ["EMBEDDING_SPACE_DEACTIVATE_ALLOWED", "REPLAY_DATABASE_URL", "REPLAY_BRANCH_ID", "DATABASE_URL", "DATABASE_URL_UNPOOLED"]) delete base[key];
+        const argv = [tsx, script, "--target=replay", "--apply", `--confirm-workspace=${crypto.randomUUID()}`];
+        const fromFile = spawnSync(process.execPath, argv, { cwd: dir, env: base, encoding: "utf8", timeout: 90_000 });
+        expect(fromFile.status).toBe(1);
+        expect(fromFile.stderr).toMatch(/EMBEDDING_SPACE_DEACTIVATE_ALLOWED=true in the environment of this run, not in a file/);
+        const fromEnvironment = spawnSync(process.execPath, argv, { cwd: dir, env: { ...base, EMBEDDING_SPACE_DEACTIVATE_ALLOWED: "true" }, encoding: "utf8", timeout: 90_000 });
+        expect(fromEnvironment.status).toBe(1);
+        expect(fromEnvironment.stderr).toMatch(/REPLAY_DATABASE_URL/);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }, 120_000);
+  });
+
 });

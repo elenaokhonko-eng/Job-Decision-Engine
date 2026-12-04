@@ -2,16 +2,20 @@ import {
   deactivateEmbeddingSpaces,
   lockActiveEmbeddingSpaces,
   selectEmbeddingSpaces,
+  setApplyTimeouts,
   type MatchingQueryable,
 } from "../../../platform/persistence/matching/index.js";
 import {
   planStaleSpaceDeactivation,
+  type ConfiguredPrimaryReport,
   type DeactivationPlan,
+  type PrimarySpecification,
   type SpaceReportRow,
-  type SpaceSpecification,
 } from "../domain/staleSpaces.js";
 
 export interface EmbeddingSpaceReport {
+  /** The configured primary the plan used (from the operator's environment) and its published vectors in the database. */
+  readonly configuredPrimary: ConfiguredPrimaryReport;
   readonly activeNonFallbackCount: number;
   readonly activeNonFallback: readonly SpaceReportRow[];
   readonly refusedReason: string | null;
@@ -27,7 +31,15 @@ export interface DeactivationReport {
   readonly after: EmbeddingSpaceReport | null;
 }
 
+export interface ApplyLimits {
+  readonly lockTimeoutMs: number;
+  readonly statementTimeoutMs: number;
+}
+
+export const DEFAULT_APPLY_LIMITS: ApplyLimits = { lockTimeoutMs: 5_000, statementTimeoutMs: 60_000 };
+
 const report = (plan: DeactivationPlan): EmbeddingSpaceReport => ({
+  configuredPrimary: plan.configuredPrimary,
   activeNonFallbackCount: plan.activeNonFallback.length,
   activeNonFallback: plan.activeNonFallback,
   refusedReason: plan.refusedReason,
@@ -38,7 +50,7 @@ const report = (plan: DeactivationPlan): EmbeddingSpaceReport => ({
 export async function reportStaleEmbeddingSpaces(
   db: MatchingQueryable,
   workspaceId: string,
-  primary: SpaceSpecification,
+  primary: PrimarySpecification,
 ): Promise<DeactivationReport> {
   const plan = planStaleSpaceDeactivation(await selectEmbeddingSpaces(db, workspaceId), primary);
   return { dryRun: true, before: report(plan), deactivatedSpaceIds: [], after: null };
@@ -48,13 +60,25 @@ export async function reportStaleEmbeddingSpaces(
  * Sets active = FALSE on the stale spaces and on nothing else. Call it inside one transaction that the caller commits
  * only when this function returns; it throws, and the caller rolls back, if the plan is refused or the picture afterwards
  * is not exactly "the stale spaces are inactive, everything else is as before". Never deletes a row.
+ * The transaction waits at most `limits.lockTimeoutMs` for the lock and then refuses.
  */
 export async function deactivateStaleEmbeddingSpaces(
   db: MatchingQueryable,
   workspaceId: string,
-  primary: SpaceSpecification,
+  primary: PrimarySpecification,
+  limits: ApplyLimits = DEFAULT_APPLY_LIMITS,
 ): Promise<DeactivationReport> {
-  await lockActiveEmbeddingSpaces(db, workspaceId);
+  try {
+    await setApplyTimeouts(db, limits.lockTimeoutMs, limits.statementTimeoutMs);
+    await lockActiveEmbeddingSpaces(db, workspaceId);
+  } catch (error) {
+    // 55P03 lock_not_available, 57014 query_canceled (statement timeout): a clean refusal, nothing was written.
+    const code = (error as { code?: unknown }).code;
+    if (code === "55P03" || code === "57014") {
+      throw new Error(`Refusing to apply: the embedding spaces are locked by another session (waited ${limits.lockTimeoutMs} ms); nothing was written. Try again when no embedding run is active.`);
+    }
+    throw error;
+  }
   const beforeSpaces = await selectEmbeddingSpaces(db, workspaceId);
   const plan = planStaleSpaceDeactivation(beforeSpaces, primary);
   if (plan.refusedReason || plan.primarySpaceId === null) {

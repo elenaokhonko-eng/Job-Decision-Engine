@@ -5,7 +5,8 @@
  * The target is chosen exactly as the migration command does (src/db/migrationTarget.ts): resolveMigrationTarget picks the
  * variable and the expected branch (REPLAY_BRANCH_ID, or the known production branch), assertExpectedIdentity compares the
  * branch the connection reports before anything else is read, and --confirm-production and --confirm-workspace are the
- * production flags. Dry run by default; --apply also needs EMBEDDING_SPACE_DEACTIVATE_ALLOWED=true and --confirm-workspace.
+ * production flags. Dry run by default; --apply also needs EMBEDDING_SPACE_DEACTIVATE_ALLOWED=true (from the caller's
+ * environment only: the script ignores a value in .env or .env.local) and --confirm-workspace.
  * Prints the target and branch id and a JSON report; never a host or a connection string. A refusal or failure is exit code 1.
  */
 import {
@@ -14,7 +15,7 @@ import {
   deactivateStaleEmbeddingSpaces,
   reportStaleEmbeddingSpaces,
   type DeactivationReport,
-  type SpaceSpecification,
+  type PrimarySpecification,
 } from "../../modules/matching/index.js";
 import {
   assertExpectedIdentity,
@@ -40,7 +41,7 @@ export interface CommandResult {
 export interface CommandDependencies {
   /** Replay only: the repository's replay-target guard. Tests replace it; the default is the real one. */
   readonly approveReplayTarget?: (url: string, identity: ConnectedIdentity, expectedBranchId: string) => void;
-  readonly primary?: () => SpaceSpecification;
+  readonly primary?: () => PrimarySpecification;
 }
 
 export interface Arguments {
@@ -133,7 +134,10 @@ export async function runDeactivationCommand(
     const args = parseArguments(argv);
     assertApplyRequested({ apply: args.apply, allowedSwitch: env.EMBEDDING_SPACE_DEACTIVATE_ALLOWED, confirmedWorkspaceId: args.confirmWorkspace });
     const { url, resolved } = chooseDatabase(args, env);
-    const primary = (dependencies.primary ?? (() => getEmbeddingSpaceRegistryConfiguration().primary))();
+    const primary = (dependencies.primary ?? (() => {
+      const configuration = getEmbeddingSpaceRegistryConfiguration();
+      return { ...configuration.primary, normalization: configuration.normalization, distanceMetric: configuration.distanceMetric };
+    }))();
     const approveReplay = dependencies.approveReplayTarget ?? requireApprovedReplayTarget;
     const connection = pgConnectionConfig(url);
     const approve = (identity: ConnectedIdentity) => {
@@ -150,7 +154,15 @@ export async function runDeactivationCommand(
       lines.push(`target=${resolved.target} branch=${identity.branchId}`);
     };
     const work = async (db: SessionQueryable): Promise<DeactivationReport> => {
-      const workspaceId = (await resolveWorkspaceContext(db as never)).workspaceId;
+      let workspaceId: string;
+      try {
+        workspaceId = (await resolveWorkspaceContext(db as never)).workspaceId;
+      } catch (error) {
+        if (error instanceof Error && /no ACTIVE membership/.test(error.message)) {
+          throw new MigrationTargetError("The connected database has no active membership for the configured WORKSPACE_KEY and WORKSPACE_USER_KEY (default workspace and local_user when unset); stopping before any change.");
+        }
+        throw error;
+      }
       assertWorkspaceConfirmed(args.confirmWorkspace, workspaceId);
       lines.push(`workspace=${workspaceId} mode=${args.apply ? "APPLY" : "DRY RUN"}`);
       return args.apply ? deactivateStaleEmbeddingSpaces(db, workspaceId, primary) : reportStaleEmbeddingSpaces(db, workspaceId, primary);
@@ -158,6 +170,13 @@ export async function runDeactivationCommand(
     const report = args.apply
       ? await withTransactionSession(connection, approve, work, true)
       : await withReadOnlySession(connection, approve, work);
+    const used = report.before.configuredPrimary;
+    // Plain statement of the primary taken from the operator's environment, so a stale environment is seen before an apply.
+    lines.push(
+      `configured primary (from this environment): provider=${used.provider} model=${used.model} dimensions=${used.dimensions} ` +
+      `normalization=${used.normalization} metric=${used.distanceMetric} space=${used.spaceId ?? "none active"} ` +
+      `publishedVectors=${used.publishedVectors ?? "n/a"}`,
+    );
     lines.push(JSON.stringify(report, null, 2));
     return { exitCode: 0, lines };
   } catch (error) {

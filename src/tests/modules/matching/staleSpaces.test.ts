@@ -3,15 +3,16 @@ import { describe, expect, it } from "vitest";
 import {
   assertApplyRequested,
   assertWorkspaceConfirmed,
+  isConfiguredPrimary,
   planStaleSpaceDeactivation,
   type SpaceFacts,
 } from "../../../modules/matching/index.js";
 
-const PRIMARY = { provider: "gemini", model: "gemini-embedding-001", dimensions: 768 };
+const PRIMARY = { provider: "gemini", model: "gemini-embedding-001", dimensions: 768, normalization: "L2", distanceMetric: "COSINE" };
 const WORKSPACE = "11111111-1111-4111-8111-111111111111";
 
 function space(id: string, over: Partial<SpaceFacts> = {}): SpaceFacts {
-  return { id, ...PRIMARY, isFallback: false, active: true, publishedVectors: 0, rawVectors: 0, ...over };
+  return { id, ...PRIMARY, isFallback: false, active: true, publishedVectors: 0, rawVectors: 0, openBatches: 0, ...over };
 }
 
 describe("planStaleSpaceDeactivation", () => {
@@ -54,6 +55,32 @@ describe("planStaleSpaceDeactivation", () => {
     const twice = planStaleSpaceDeactivation([space("p1", { publishedVectors: 1 }), space("p2", { publishedVectors: 1 })], PRIMARY);
     expect(twice.refusedReason).toMatch(/more than one/);
     for (const plan of [planStaleSpaceDeactivation([stale], PRIMARY), twice]) expect(plan.staleSpaceIds).toEqual([]);
+  });
+
+  it("a space with a PENDING or RUNNING batch is blocked, not stale, and says so", () => {
+    const plan = planStaleSpaceDeactivation([space("p", { publishedVectors: 2, rawVectors: 2 }), space("busy", { model: "x", openBatches: 1 })], PRIMARY);
+    expect(plan.staleSpaceIds).toEqual([]);
+    expect(plan.activeNonFallback.find((row) => row.id === "busy")).toMatchObject({ role: "blocked", reason: expect.stringMatching(/PENDING or RUNNING/) });
+  });
+
+  it("the primary must also match normalization and distance metric", () => {
+    const wrongNormalization = space("p1", { normalization: "NONE", publishedVectors: 1, rawVectors: 1 });
+    const wrongMetric = space("p2", { distanceMetric: "DOT", publishedVectors: 1, rawVectors: 1 });
+    expect(isConfiguredPrimary(wrongNormalization, PRIMARY)).toBe(false);
+    expect(isConfiguredPrimary(wrongMetric, PRIMARY)).toBe(false);
+    expect(planStaleSpaceDeactivation([wrongNormalization, wrongMetric], PRIMARY).refusedReason).toMatch(/does not exist or is not active/);
+    const plan = planStaleSpaceDeactivation([space("p", { publishedVectors: 1, rawVectors: 1 }), space("p1", { normalization: "NONE" })], PRIMARY);
+    expect(plan.primarySpaceId).toBe("p");
+    expect(plan.staleSpaceIds).toEqual(["p1"]);
+  });
+
+  it("reports the configured primary it used and the vectors it holds, also when the plan is refused", () => {
+    const ok = planStaleSpaceDeactivation([space("p", { publishedVectors: 7, rawVectors: 7 })], PRIMARY);
+    expect(ok.configuredPrimary).toEqual({ ...PRIMARY, spaceId: "p", publishedVectors: 7 });
+    const empty = planStaleSpaceDeactivation([space("p")], PRIMARY);
+    expect(empty.configuredPrimary).toEqual({ ...PRIMARY, spaceId: "p", publishedVectors: 0 });
+    const missing = planStaleSpaceDeactivation([], PRIMARY);
+    expect(missing.configuredPrimary).toEqual({ ...PRIMARY, spaceId: null, publishedVectors: null });
   });
 
   it("matches the primary on provider (any case), model and dimensions", () => {
