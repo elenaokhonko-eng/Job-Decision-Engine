@@ -64,6 +64,9 @@ export interface RunDependencies {
   readonly afterWorker?: (pass: number) => Promise<void>;
 }
 
+/** What is left of the whole run's page requests (expected x 6, one read plus five hops each) after `made` requests. */
+const pageAllowance = (approval: PageReadApproval, made: number): number => approval.expected * PAGE_REQUESTS_PER_READ - made;
+
 const PASS_TIMEOUT_MS = 25 * 60_000;
 const SUMMARY_MARK = "Pipeline task worker summary:";
 const LOCK_HELD_MARK = "Another pipeline worker is already running";
@@ -374,7 +377,11 @@ async function apply(
         includeNormalize: args.includeNormalize,
         deadLetterReportFile: file("dead_letter_health.json"),
         reconciliationReportFile: file("task_reconciliation.json"),
-        pageReads: pageReadPlan ? { hosts: pageReadPlan.approval.hosts, requestCap: pageReadPlan.approval.expected * PAGE_REQUESTS_PER_READ } : undefined,
+        // The allowance is for the whole run: what earlier passes already asked is taken off. At zero the worker gets no page
+        // host at all, so any further page read is blocked (97) and the run stops.
+        pageReads: pageReadPlan && pageAllowance(pageReadPlan.approval, pageEvents.length) > 0
+          ? { hosts: pageReadPlan.approval.hosts, requestCap: pageAllowance(pageReadPlan.approval, pageEvents.length) }
+          : undefined,
       }),
       dependencies.workerPreloads ?? [],
       dependencies.passTimeoutMs ?? PASS_TIMEOUT_MS,
@@ -394,12 +401,22 @@ async function apply(
 
     const workerReasons = workerStopReasons({ exitCode: worker.exitCode, summaryPrinted: summaryAt >= 0 });
     const failedRead = parsePageReadFailure(workerLog);
+    const allowanceUsedUp = pageReadPlan !== null && pageAllowance(pageReadPlan.approval, pageEvents.length) <= 0;
+    const blockedHost = workerLog.match(/^NETWORK BLOCKED host=(\S+)/m)?.[1];
+    if (allowanceUsedUp && !failedRead && worker.exitCode === 97 && blockedHost) {
+      // The worker had no page host: a page read in a later pass than the approved requests allowed.
+      const blocked = workerReasons.findIndex((reason) => reason.startsWith("a request other than the embedding request"));
+      if (blocked >= 0) workerReasons.splice(blocked, 1);
+      workerReasons.unshift(`STOPPED: page-request allowance used up (${pageEvents.length} of ${pageReadPlan!.approval.expected * PAGE_REQUESTS_PER_READ} requests made; a further request to host ${blockedHost} was blocked)`);
+    }
     if (failedRead) {
       // A page read that failed ended the worker before the reader could store anything: its own stop reason, not the generic block.
       pageFailure = failedRead;
       const blocked = workerReasons.findIndex((reason) => reason.startsWith("a request other than the embedding request"));
       if (blocked >= 0) workerReasons.splice(blocked, 1);
-      workerReasons.unshift(`STOPPED: page read failed (host ${failedRead.host}, ${failedRead.reason})`);
+      workerReasons.unshift(failedRead.reason === "request cap exceeded"
+        ? `STOPPED: page-request allowance used up (host ${failedRead.host}; the approved ${pageReadPlan ? pageReadPlan.approval.expected * PAGE_REQUESTS_PER_READ : 0} requests for the whole run are spent)`
+        : `STOPPED: page read failed (host ${failedRead.host}, ${failedRead.reason})`);
     }
     if (workerLog.includes(LOCK_HELD_MARK)) workerReasons.push("another pipeline worker holds the lock (is a scheduled run active?)");
     try {

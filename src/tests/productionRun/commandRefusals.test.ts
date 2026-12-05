@@ -289,6 +289,8 @@ describe("network guard with approved page hosts, in a process", () => {
     if (url.pathname === "/nolocation") return new Response(null, { status: 302 });
     if (url.pathname === "/badbody") return new Response(new ReadableStream({ pull(c) { c.error(new Error("secret body message")); } }), { status: 200 });
     if (url.pathname === "/hangbody") return new Response(new ReadableStream({ pull() { return new Promise(() => {}); } }), { status: 200 });
+    if (url.pathname === "/huge") return new Response(new ReadableStream({ start(c) { for (let i = 0; i < 3; i += 1) c.enqueue(new Uint8Array(1024 * 1024)); c.close(); } }), { status: 200 });
+    if (url.pathname === "/exactlimit") return new Response(new ReadableStream({ start(c) { for (let i = 0; i < 2; i += 1) c.enqueue(new Uint8Array(1024 * 1024)); c.close(); } }), { status: 200 });
     if (url.pathname === "/loop") return new Response(null, { status: 302, headers: { location: "/loop?again=" + Math.random() } });
     if (url.pathname === "/moved") return new Response(null, { status: 302, headers: { location: url.searchParams.get("to") } });
     return new Response("<html></html>");
@@ -349,6 +351,9 @@ describe("network guard with approved page hosts, in a process", () => {
     ["a redirect to a non-http scheme", "https://pages.example.test/moved?to=" + encodeURIComponent("ftp://pages.example.test/x"), "outcome=redirect 302", "redirect blocked"],
     ["a redirect to a port of a listed host", "https://pages.example.test/moved?to=" + encodeURIComponent("https://pages.example.test:8443/x"), "outcome=redirect 302", "redirect blocked"],
     ["a host that is not listed", "https://other.example.test/x", null, "host not listed"],
+    ["a redirect from https to http on a listed host", "https://pages.example.test/moved?to=" + encodeURIComponent("http://pages.example.test/x"), "outcome=redirect 302", "redirect blocked"],
+    ["a direct http request to a listed host", "http://pages.example.test/x", null, "host not listed"],
+    ["a body above the 2 MiB limit", "https://pages.example.test/huge", "outcome=200", "body too large"],
   ])("stops the run with 97 before the reader sees it: %s", (_label, target, outcome, reason) => {
     const done = attempt(`try { await fetch(${JSON.stringify(target)}); } catch { process.stdout.write("REACHED THE READER'S CATCH"); }
       process.stdout.write("RETURNED TO THE READER");`, approved);
@@ -358,6 +363,12 @@ describe("network guard with approved page hosts, in a process", () => {
     expect(done.stdout).not.toMatch(/RETURNED TO THE READER|REACHED THE READER/);
     // Host and reason only: no path, query or message.
     expect(done.stderr).not.toMatch(/secret|private|boom|missing|badbody|abort/);
+  }, 60_000);
+
+  it("reads a body of exactly the 2 MiB limit", () => {
+    const done = attempt(`const response = await fetch("https://pages.example.test/exactlimit"); process.stdout.write("STATUS " + response.status + " BYTES " + (await response.arrayBuffer()).byteLength);`, approved);
+    expect(done.status, done.stderr).toBe(0);
+    expect(done.stdout).toContain(`STATUS 200 BYTES ${2 * 1024 * 1024}`);
   }, 60_000);
 
   it("stops with 97 when a 2xx body stalls, after the guard's own body timeout", () => {

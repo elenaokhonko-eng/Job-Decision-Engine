@@ -8,7 +8,7 @@
  * "PAGE READ host=<host> n=<i> outcome=<status | redirect <status> | error <class>>" once the request settles (never the path). Redirects stay manual, so each hop comes back here and is checked again.
  * A page read that FAILS ends the process with 97 here, before the response goes back to the reader, so the work-mode
  * reader (which would store a failed read as a cached unknown) never gets to store anything: a fetch that throws, a final
- * non-2xx, a 2xx whose body (a clone is read here) fails or stalls, a 3xx that is not a hop to a listed host (no Location,
+ * non-2xx, a 2xx whose body (a clone is read here, at most 2 MiB) fails, stalls or is too large, a 3xx that is not a hop to a listed host (no Location,
  * not http(s), unlisted, LinkedIn, a sixth hop), a GET to any host not listed, and the request beyond the cap. The line
  * "NETWORK BLOCKED host=<host> page read failed: <reason>" names the class; the run reports it as STOPPED: page read failed.
  * Importing this file installs the guard. It imports only node builtins and its own rules, so nothing loads before it.
@@ -23,6 +23,7 @@ import {
   isAllowedPageRead,
   isAllowedRequest,
   judgePageResponse,
+  PAGE_BODY_MAX_BYTES,
   pageFailureReason,
   PAGE_HOSTS_ENV,
   PAGE_REQUEST_CAP_ENV,
@@ -57,14 +58,28 @@ function pageReadFailed(host: string, reason: string): never {
 
 const PAGE_BODY_TIMEOUT_MS = 20_000;
 
-/** Reads a clone of a 2xx body to the end, so that an error or a stall ends the run instead of reaching the reader. */
+/** Reads a clone of a 2xx body to the end (at most PAGE_BODY_MAX_BYTES), so that an error, a stall or an oversize body ends the run instead of reaching the reader. */
 async function readBodyClone(response: Response): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(Object.assign(new Error("body read timed out"), { name: "TimeoutError" })), PAGE_BODY_TIMEOUT_MS);
   });
+  const reader = response.clone().body?.getReader();
+  if (!reader) return;
+  const drain = async (): Promise<void> => {
+    let bytes = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      bytes += value.byteLength;
+      if (bytes > PAGE_BODY_MAX_BYTES) {
+        void reader.cancel().catch(() => undefined);
+        throw Object.assign(new Error("body too large"), { name: "BodyTooLargeError" });
+      }
+    }
+  };
   try {
-    await Promise.race([response.clone().arrayBuffer(), timeout]);
+    await Promise.race([drain(), timeout]);
   } finally {
     clearTimeout(timer);
   }

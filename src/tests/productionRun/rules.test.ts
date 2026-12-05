@@ -185,7 +185,8 @@ describe("page host rules of the network guard", () => {
 
   it.each([
     ["https://news.example.test/a/b?c=d", "GET", true],
-    ["http://news.example.test/", "get", true],
+    ["http://news.example.test/", "get", false],
+    ["http://news.example.test/", "GET", false],
     ["https://jobs.example.test/", "GET", true],
     ["https://news.example.test:443/", "GET", true],
     ["https://evilnews.example.test/", "GET", false],

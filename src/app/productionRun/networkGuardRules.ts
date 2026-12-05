@@ -72,11 +72,11 @@ export function parsePageRequestCap(value: string): number {
 }
 
 /**
- * A page read the owner approved: GET to http(s) on a host that EXACTLY equals a listed one (no suffix or wildcard
+ * A page read the owner approved: GET over https (so an https to http redirect hop is refused too) on a host that EXACTLY equals a listed one (no suffix or wildcard
  * match), default port, no credentials. A redirect hop is another request and is asked again.
  */
 export function isAllowedPageRead(url: URL, method: string, hosts: ReadonlySet<string>): boolean {
-  return (url.protocol === "https:" || url.protocol === "http:") && hosts.has(url.hostname) && url.port === "" &&
+  return url.protocol === "https:" && hosts.has(url.hostname) && url.port === "" &&
     url.username === "" && url.password === "" && method.toUpperCase() === "GET";
 }
 
@@ -86,6 +86,9 @@ export function pageReadOutcome(result: { readonly status: number } | { readonly
   const name = result.error instanceof Error ? result.error.name : "";
   return `error ${/^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(name) ? name : "Error"}`;
 }
+
+/** The most of a page body the guard reads (2 MiB); more is a failed read, reason "body too large". */
+export const PAGE_BODY_MAX_BYTES = 2 * 1024 * 1024;
 
 /** The reader's own limit of redirect hops (src/platform/security/linkedInRequests.ts); a sixth 3xx makes it throw. */
 export const PAGE_REDIRECT_HOP_LIMIT = 5;
@@ -127,6 +130,7 @@ export function judgePageResponse(
 /** The report's class for a request or a body read that threw: an abort or timeout, or a network or body error. */
 export function pageFailureReason(error: unknown, phase: "request" | "body"): string {
   const name = error instanceof Error ? error.name : "";
+  if (name === "BodyTooLargeError") return "body too large";
   if (name === "AbortError" || name === "TimeoutError") return "timeout";
   return phase === "body" ? "body error" : "network error";
 }

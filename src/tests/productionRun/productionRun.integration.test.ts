@@ -935,6 +935,55 @@ describe.skipIf(skipReal)("production run on a database", () => {
           await retire();
         }, 600_000);
 
+        // The page-request allowance is for the whole run (expected x 6), carried from pass to pass.
+        const chainPages = preload(`
+          const prior = globalThis.fetch;
+          globalThis.fetch = async (input, init) => {
+            const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+            if (url.hostname !== "jobs.example.test") return prior(input, init);
+            const [, total, step] = /^\\/chain\\/(\\d+)\\/(\\d+)$/.exec(url.pathname) ?? [];
+            if (step !== undefined && Number(step) < Number(total)) {
+              return new Response(null, { status: 302, headers: { location: "/chain/" + total + "/" + (Number(step) + 1) } });
+            }
+            return new Response('<html><script type="application/ld+json">{"@type":"JobPosting","jobLocationType":"TELECOMMUTE"}</script></html>',
+              { status: 200, headers: { "content-type": "text/html" } });
+          };`);
+
+        it.each([
+          ["the allowance is spent exactly by pass 1 (a page after five hops)", 5, "used up (6 of 6 requests made; a further request to host jobs.example.test was blocked)", 0],
+          ["pass 1 spends part of it and the later pass runs into what is left (3 of 6 left)", 2, "used up (host jobs.example.test; the approved 6 requests for the whole run are spent)", 3],
+        ])("a later pass cannot spend more than the run's allowance: %s", async (_label, hopsInFirst, reasonText, readsInSecondPass) => {
+          const first = await seedPageJob(`allowance-a-${hopsInFirst}`, `/chain/${hopsInFirst}/0`);
+          let second: StackJob | undefined;
+          const dir = logDir();
+          const result = await run(
+            [...argv(), ...applying(dir, ["--allow-page-hosts=jobs.example.test", "--expect-page-reads=1"])],
+            {
+              workerPreloads: [provider(false), chainPages],
+              // A job that needs a page read appears after pass 1: pass 2 would read it, over the allowance.
+              afterWorker: async (pass) => {
+                if (pass !== 1) return;
+                second = await s().seedRoutableJob(`allowance-b-${hopsInFirst}`, { workplaceType: "", location: "London" });
+                await sql(`UPDATE canonical_jobs SET workplace_type = NULL, canonical_url = 'https://jobs.example.test/chain/5/0',
+                    processing_state = 'RAW_STAGED', processing_status = 'RAW_STAGED', gate_decision = NULL WHERE id = $1`, [second.canonicalJobId]);
+              },
+            },
+          );
+          const log = (n: number) => fs.readFileSync(path.join(dir, `pass_${n}.log`), "utf8");
+          const logs = passLogs(dir).map((name) => fs.readFileSync(path.join(dir, name), "utf8").slice(-1500)).join("\n");
+          expect(result.code, `${result.text}\n${logs}`).toBe(1);
+          const done = report(dir);
+          expect(done.reasons.join("|")).toContain(`STOPPED: page-request allowance ${reasonText}`);
+          // Pass 1 read its page (stored); the later pass made only what was left, or none, and stored nothing for the second job.
+          expect(log(1).match(/^PAGE READ /gm)).toHaveLength(hopsInFirst + 1);
+          expect(log(2).match(/^PAGE READ /gm)?.length ?? 0).toBe(readsInSecondPass);
+          expect(done.page_reads.requests_by_host["jobs.example.test"]).toBe(hopsInFirst + 1 + readsInSecondPass);
+          expect(await sql(`SELECT status FROM work_mode_enrichments WHERE canonical_job_id = $1`, [first.canonicalJobId])).toEqual([{ status: "ENRICHED" }]);
+          expect(await sql(`SELECT 1 FROM work_mode_enrichments WHERE canonical_job_id = $1`, [second!.canonicalJobId])).toEqual([]);
+          expect(await sql(`SELECT 1 FROM gate_decisions WHERE job_version_id = $1`, [second!.jobVersionId])).toEqual([]);
+          await retire();
+        }, 600_000);
+
         it("condition 5: a successful read is stored as normal evidence, with work mode found (ENRICHED) or not found (GENUINELY_UNKNOWN)", async () => {
           for (const [pagePath, status, verdict, workplace] of [["/remote", "ENRICHED", "read ok", "REMOTE"], ["/nothing", "GENUINELY_UNKNOWN", "read ok", "UNKNOWN"]] as const) {
             const job = await seedPageJob(`successful-read-${status.toLowerCase()}`, pagePath);
