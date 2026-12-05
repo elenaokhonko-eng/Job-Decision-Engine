@@ -21,6 +21,10 @@ import {
   selectGatePageReadCandidates,
   selectLeftBehindJobIds,
   selectOpenGateTasks,
+  selectOpenTasksWithFewAttemptsLeft,
+  selectRunningEmbeddingBatches,
+  type LowAttemptTask,
+  type RunningEmbeddingBatch,
   type OpenGateTask,
   selectPageReadOutcomes,
   selectRunningGateTasks,
@@ -32,6 +36,7 @@ import {
 } from "../../platform/persistence/decision/index.js";
 import { normalizeWorkMode } from "../../pipeline/workModeNormalizer.js";
 import { isLinkedInUrl } from "../../platform/security/index.js";
+import { pageLinkIssue } from "./networkGuardRules.js";
 import { OWNER_SAVED_SOURCE_NAMES } from "../../services/jobArchiveHardRejectedPolicy.js";
 import { enrichWorkModeIfNeeded } from "../../services/workModeEnrichment.js";
 import { runZeroChecks, staleStageResults } from "../../tasks/integrityZeroChecks.js";
@@ -164,6 +169,8 @@ export interface GatePageReads {
   due: string[];
   /** The host (lowercase) of each job's link in `all`, for the owner's approval of hosts. Never the path. */
   hostById: Record<string, string>;
+  /** Page-read jobs whose link cannot be approved (http, a port, an IP address, a trailing dot, credentials): id to the reason. */
+  unapprovable: Record<string, string>;
 }
 
 /**
@@ -174,21 +181,24 @@ export async function readGatePageReads(db: DecisionQueryable, context: Workspac
   const all: string[] = [];
   const due: string[] = [];
   const hostById: Record<string, string> = {};
+  const unapprovable: Record<string, string> = {};
   for (const job of await selectGatePageReadCandidates(db, context.workspaceId, GATE_VERSION)) {
     if (normalizeWorkMode(job.workplace_type) !== "UNKNOWN" || !requestablePage(job.canonical_url)) continue;
     const preview = await enrichWorkModeIfNeeded(queryOnly(db), context, job, { readOnly: true });
     if (preview.fetch_skipped !== true) continue;
     all.push(job.canonical_job_id);
     hostById[job.canonical_job_id] = new URL(job.canonical_url.trim()).hostname.toLowerCase();
+    const issue = pageLinkIssue(job.canonical_url);
+    if (issue) unapprovable[job.canonical_job_id] = issue;
     if (job.gate_due) due.push(job.canonical_job_id);
   }
-  return { all, due, hostById };
+  return { all, due, hostById, unapprovable };
 }
 
-/** The hosts of the page-read jobs with the number of jobs on each. */
-export function pageReadHostCounts(reads: Pick<GatePageReads, "all" | "hostById">): Record<string, number> {
+/** The hosts of the approvable page-read jobs with the number of jobs on each. */
+export function pageReadHostCounts(reads: Pick<GatePageReads, "all" | "hostById" | "unapprovable">): Record<string, number> {
   const counts: Record<string, number> = {};
-  for (const id of reads.all) counts[reads.hostById[id]!] = (counts[reads.hostById[id]!] ?? 0) + 1;
+  for (const id of reads.all) if (!(id in reads.unapprovable)) counts[reads.hostById[id]!] = (counts[reads.hostById[id]!] ?? 0) + 1;
   return Object.fromEntries(Object.entries(counts).sort(([a], [b]) => a.localeCompare(b)));
 }
 
@@ -203,3 +213,11 @@ export const readRunningGateTasks = (db: DecisionQueryable, workspaceId: string)
 /** Read only: the open gate task(s) of the page-read jobs, for the plan and for the refusal. */
 export const readOpenGateTasks = (db: DecisionQueryable, workspaceId: string, jobIds: readonly string[]): Promise<OpenGateTask[]> =>
   selectOpenGateTasks(db, workspaceId, jobIds);
+
+/** Read only: open tasks of the run's stages with fewer than `needed` attempts left. */
+export const readLowAttemptTasks = (db: DecisionQueryable, workspaceId: string, taskTypes: readonly string[], needed: number): Promise<LowAttemptTask[]> =>
+  selectOpenTasksWithFewAttemptsLeft(db, workspaceId, taskTypes, needed);
+
+/** Read only: embedding batches still RUNNING (left by a stopped worker), with their PENDING items. */
+export const readRunningEmbeddingBatches = (db: DecisionQueryable, workspaceId: string): Promise<RunningEmbeddingBatch[]> =>
+  selectRunningEmbeddingBatches(db, workspaceId);

@@ -83,17 +83,29 @@ export interface RunningGateTaskRow {
 }
 
 /**
- * Which job the failed read belongs to: the RUNNING APPLY_HARD_GATES task(s) after the worker stopped. One task names
- * the job; more than one are all listed and the report says the attribution is ambiguous instead of guessing.
+ * Which job the failed read belongs to: the RUNNING APPLY_HARD_GATES task(s) after the worker stopped. With the plan's
+ * page-read jobs and the failing host given, only tasks of those jobs whose link is on that host count (the worker runs
+ * several lanes, so other gate tasks are RUNNING too). One task names the job; more than one are all listed and the report
+ * says the attribution is ambiguous instead of guessing.
  */
-export function attributeFailedRead(tasks: readonly RunningGateTaskRow[]) {
+export function attributeFailedRead(
+  running: readonly RunningGateTaskRow[],
+  scope?: { readonly jobIds: readonly string[]; readonly hostById: Readonly<Record<string, string>>; readonly host: string },
+) {
+  const tasks = scope
+    ? running.filter((task) => task.canonical_job_id !== null && scope.jobIds.includes(task.canonical_job_id) && scope.hostById[task.canonical_job_id] === scope.host)
+    : running;
+  const others = running.length - tasks.length;
   const attribution = tasks.length === 1
-    ? "one gate task was RUNNING"
-    : tasks.length === 0 ? "no RUNNING gate task found" : `ambiguous: ${tasks.length} gate tasks were RUNNING`;
+    ? "one gate task of a page-read job on this host was RUNNING"
+    : tasks.length === 0
+      ? `no RUNNING gate task of a page-read job on this host found${others ? ` (${others} other gate task(s) were RUNNING, not listed)` : ""}`
+      : `ambiguous: ${tasks.length} gate tasks of page-read jobs on this host were RUNNING`;
   return {
     attribution,
-    job_ids: tasks.flatMap((task) => (task.canonical_job_id ? [task.canonical_job_id] : [])),
+    job_ids: [...new Set(tasks.flatMap((task) => (task.canonical_job_id ? [task.canonical_job_id] : [])))],
     tasks: tasks.map((task) => ({ task_id: task.task_id, job_id: task.canonical_job_id, attempt: task.attempt_count, max_attempts: task.max_attempts })),
+    other_running_gate_tasks_not_listed: others,
   };
 }
 
@@ -131,3 +143,44 @@ export function gateTaskLines(jobIds: readonly string[], tasks: readonly OpenGat
 /** The tasks that would have too few attempts to survive a stop and one re-claim; empty when the run may start. */
 export const tasksTooLowForAStop = (tasks: readonly OpenGateTaskRow[]): OpenGateTaskRow[] =>
   tasks.filter((task) => attemptsLeft(task) < ATTEMPTS_LEFT_NEEDED_FOR_A_STOP);
+
+export interface LowAttemptTaskRow {
+  readonly task_id: string;
+  readonly task_type: string;
+  readonly canonical_job_id: string | null;
+  readonly status: string;
+  readonly attempt_count: number;
+  readonly max_attempts: number;
+}
+
+/** The count of tasks by stage, for the plan and the refusal. */
+export function lowAttemptCounts(tasks: readonly { readonly task_type: string }[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const task of tasks) counts[task.task_type] = (counts[task.task_type] ?? 0) + 1;
+  return Object.fromEntries(Object.entries(counts).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+const SHOWN_TASKS = 50;
+
+/** The plan's lines for open tasks of the run's stages with fewer than 3 attempts left: how many, by stage, and which. */
+export function lowAttemptTaskLines(tasks: readonly LowAttemptTaskRow[]): string[] {
+  if (!tasks.length) return [`  open tasks of the run's stages with fewer than ${ATTEMPTS_LEFT_NEEDED_FOR_A_STOP} attempts left: none`];
+  return [
+    `  open tasks of the run's stages with fewer than ${ATTEMPTS_LEFT_NEEDED_FOR_A_STOP} attempts left: ${tasks.length} (${Object.entries(lowAttemptCounts(tasks)).map(([type, count]) => `${type}=${count}`).join(", ")}); the run is refused while any exists`,
+    ...tasks.slice(0, SHOWN_TASKS).map((task) =>
+      `    ${task.task_type} task ${task.task_id} job ${task.canonical_job_id ?? "none"} status=${task.status} attempt_count=${task.attempt_count} max_attempts=${task.max_attempts} attempts left=${attemptsLeft(task)}`),
+    ...(tasks.length > SHOWN_TASKS ? [`    ... and ${tasks.length - SHOWN_TASKS} more`] : []),
+  ];
+}
+
+/** The page-read jobs whose link cannot be approved, by reason, for the plan and the refusal. Ids and reasons only. */
+export function unapprovableLines(unapprovable: Readonly<Record<string, string>>): string[] {
+  const ids = Object.keys(unapprovable);
+  if (!ids.length) return [];
+  const byReason: Record<string, number> = {};
+  for (const reason of Object.values(unapprovable)) byReason[reason] = (byReason[reason] ?? 0) + 1;
+  return [
+    `  not approvable: ${ids.length} job(s) whose link the guard can never allow (${Object.entries(byReason).map(([reason, count]) => `${reason}=${count}`).join(", ")}); --apply with page hosts is refused while any exists`,
+    ...ids.slice(0, SHOWN_TASKS).map((id) => `    job ${id}: ${unapprovable[id]}`),
+  ];
+}

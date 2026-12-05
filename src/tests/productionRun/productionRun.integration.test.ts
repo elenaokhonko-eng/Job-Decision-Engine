@@ -794,7 +794,9 @@ describe.skipIf(skipReal)("production run on a database", () => {
         (await sql(`SELECT * FROM pipeline_tasks WHERE task_type = 'APPLY_HARD_GATES' AND payload->>'job_version_id' = $1`, [job.jobVersionId]));
       const jobRows = async (job: StackJob) => ({
         job: await sql(`SELECT * FROM canonical_jobs WHERE id = $1`, [job.canonicalJobId]),
-        version: await sql(`SELECT * FROM job_versions WHERE id = $1`, [job.jobVersionId]),
+        // active_requirement_set_id is left out: the extract stage of the same run commits the job's requirement set before the
+        // gate, so it legitimately changes between the two reads (the stop does not touch it).
+        version: (await sql(`SELECT * FROM job_versions WHERE id = $1`, [job.jobVersionId])).map(({ active_requirement_set_id: _unused, ...rest }) => rest),
         enrichments: await sql(`SELECT * FROM work_mode_enrichments WHERE canonical_job_id = $1`, [job.canonicalJobId]),
         gates: await sql(`SELECT * FROM gate_decisions WHERE job_version_id = $1`, [job.jobVersionId]),
       });
@@ -825,10 +827,10 @@ describe.skipIf(skipReal)("production run on a database", () => {
           expect(done.reasons.join("|")).toContain(`STOPPED: page read failed (host jobs.example.test, ${reason})`);
           expect(done.reasons.join("|")).not.toContain("a request other than the embedding request was blocked");
           expect(done.page_read_failure).toMatchObject({
-            host: "jobs.example.test", reason, attribution: "one gate task was RUNNING", job_ids: [job.canonicalJobId],
+            host: "jobs.example.test", reason, attribution: "one gate task of a page-read job on this host was RUNNING", job_ids: [job.canonicalJobId],
             tasks: [{ job_id: job.canonicalJobId, attempt: 1 }],
           });
-          expect(result.text).toContain(`PAGE READ FAILED: host jobs.example.test, reason: ${reason}; one gate task was RUNNING; job ids: ${job.canonicalJobId}`);
+          expect(result.text).toContain(`PAGE READ FAILED: host jobs.example.test, reason: ${reason}; one gate task of a page-read job on this host was RUNNING; job ids: ${job.canonicalJobId}`);
           expect(done.page_reads.jobs[0]).toMatchObject({ id: job.canonicalJobId, verdict: "not read", enrichment_status: null });
 
           // Condition 1: nothing from the read was stored.
@@ -916,8 +918,8 @@ describe.skipIf(skipReal)("production run on a database", () => {
           const refusedDir = logDir();
           const refused = await run(args(refusedDir), { workerPreloads: [provider(false), pagesByPath] });
           expect(refused.code).toBe(2);
-          expect(refused.text).toContain(`REFUSED: 1 open gate task(s) of the page-read jobs have fewer than 3 attempts left`);
-          expect(refused.text).toContain(`${task.id} (job ${job.canonicalJobId}, 2 left)`);
+          expect(refused.text).toContain(`REFUSED: 1 open task(s) of the run's stages have fewer than 3 attempts left (APPLY_HARD_GATES=1;`);
+          expect(refused.text).toContain(`${task.id} (APPLY_HARD_GATES, 2 left)`);
           expect(passLogs(refusedDir)).toEqual([]);
           expect(refused.text).not.toContain("jobs.example.test/");
           // 3 left: it starts (the task's lease is still held, so nothing is claimed and no request is made).
@@ -983,6 +985,107 @@ describe.skipIf(skipReal)("production run on a database", () => {
           expect(await sql(`SELECT 1 FROM gate_decisions WHERE job_version_id = $1`, [second!.jobVersionId])).toEqual([]);
           await retire();
         }, 600_000);
+
+        // Copies a task row (a task the test needs in a given state; the run itself never writes pipeline_tasks).
+        const cloneTask = async (taskId: string, over: { jobVersionId?: string; taskType?: string; status: string; attempts?: [number, number] }) => {
+          await sql(`DROP TABLE IF EXISTS pg_temp.clone_task`);
+          await sql(`CREATE TEMP TABLE clone_task AS SELECT * FROM pipeline_tasks WHERE id = $1`, [taskId]);
+          await sql(`UPDATE clone_task SET id = gen_random_uuid(), task_key = task_key || ':clone-' || gen_random_uuid()::text, status = $1::text,
+              task_type = COALESCE($2::text, task_type), payload = CASE WHEN $3::text IS NULL THEN payload ELSE jsonb_set(payload, '{job_version_id}', to_jsonb($3::text)) END,
+              attempt_count = COALESCE($4::int, attempt_count), max_attempts = COALESCE($5::int, max_attempts),
+              lease_id = CASE WHEN $1::text = 'RUNNING' THEN lease_id ELSE NULL END,
+              lease_expires_at = CASE WHEN $1::text = 'RUNNING' THEN NOW() + INTERVAL '1 hour' ELSE NULL END,
+              claimed_by = CASE WHEN $1::text = 'RUNNING' THEN claimed_by ELSE NULL END,
+              available_at = NOW() + INTERVAL '1 day'`,
+            [over.status, over.taskType ?? null, over.jobVersionId ?? null, over.attempts?.[0] ?? null, over.attempts?.[1] ?? null]);
+          await sql(`INSERT INTO pipeline_tasks SELECT * FROM clone_task`);
+          return (await sql(`SELECT id FROM clone_task`))[0].id as string;
+        };
+        const approvedArgs = (dir: string) => [...argv(), ...applying(dir, ["--allow-page-hosts=jobs.example.test", "--expect-page-reads=1"])];
+
+        it("M1: the failure report lists only the RUNNING gate tasks of page-read jobs on the failing host; several of them are ambiguous", async () => {
+          const job = await seedPageJob("m1-attribution", "/http500");
+          expect((await run(approvedArgs(logDir()), { workerPreloads: [provider(false), pagesByPath] })).code).toBe(1);
+          const [first] = await gateTask(job);
+          const other = await s().seedRoutableJob("m1-other-job", { workplaceType: "REMOTE", location: "London" });
+          // A RUNNING gate task of a job that is not a page-read job is also there at the stop: not listed, but counted.
+          await cloneTask(first.id, { jobVersionId: other.jobVersionId, status: "RUNNING" });
+          await sql(`UPDATE pipeline_tasks SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1`, [first.id]);
+          const dir = logDir();
+          const second = await run(approvedArgs(dir), { workerPreloads: [provider(false), pagesByPath] });
+          expect(second.code, second.text).toBe(1);
+          const failure = report(dir).page_read_failure;
+          expect(failure).toMatchObject({
+            attribution: "one gate task of a page-read job on this host was RUNNING", job_ids: [job.canonicalJobId],
+            other_running_gate_tasks_not_listed: 1, tasks: [{ task_id: first.id, job_id: job.canonicalJobId, attempt: 2 }],
+          });
+          expect(failure.tasks).toHaveLength(1);
+          // Two RUNNING gate tasks for the page-read job itself: all listed, attribution ambiguous.
+          await cloneTask(first.id, { status: "RUNNING" });
+          await sql(`UPDATE pipeline_tasks SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1`, [first.id]);
+          const dir2 = logDir();
+          expect((await run(approvedArgs(dir2), { workerPreloads: [provider(false), pagesByPath] })).code).toBe(1);
+          const ambiguous = report(dir2).page_read_failure;
+          expect(ambiguous.attribution).toBe("ambiguous: 2 gate tasks of page-read jobs on this host were RUNNING");
+          expect(ambiguous.tasks.map((task: { job_id: string }) => task.job_id)).toEqual([job.canonicalJobId, job.canonicalJobId]);
+          expect(ambiguous.job_ids).toEqual([job.canonicalJobId]);
+          await retire();
+        }, 600_000);
+
+        it("M2: any open task of the run's stages with fewer than 3 attempts left is listed in the plan and refuses the run; 3 left starts it", async () => {
+          const job = await seedPageJob("m2-other-stage", "/http500");
+          expect((await run(approvedArgs(logDir()), { workerPreloads: [provider(false), pagesByPath] })).code).toBe(1);
+          const [gate] = await gateTask(job);
+          // A model-backed stage task (3 attempts in all) already retried once: a stop would leave it with none to spare.
+          const routeId = await cloneTask(gate.id, { taskType: "ROUTE_LANE", status: "RETRY_WAIT", attempts: [1, 3] });
+          const plan = await run(argv());
+          expect(plan.text).toContain("open tasks of the run's stages with fewer than 3 attempts left: 1 (ROUTE_LANE=1); the run is refused while any exists");
+          expect(plan.text).toContain(`ROUTE_LANE task ${routeId} job ${job.canonicalJobId} status=RETRY_WAIT attempt_count=1 max_attempts=3 attempts left=2`);
+          const refusedDir = logDir();
+          const refused = await run(approvedArgs(refusedDir), { workerPreloads: [provider(false), pagesByPath] });
+          expect(refused.code).toBe(2);
+          expect(refused.text).toContain("REFUSED: 1 open task(s) of the run's stages have fewer than 3 attempts left (ROUTE_LANE=1;");
+          expect(refused.text).toContain(`${routeId} (ROUTE_LANE, 2 left)`);
+          expect(passLogs(refusedDir)).toEqual([]);
+          // A task of another type that is not one of the run's stages does not count.
+          await sql(`UPDATE pipeline_tasks SET task_type = 'FETCH_JOB_CONTENT' WHERE id = $1`, [routeId]);
+          expect((await run(argv())).text).toContain("fewer than 3 attempts left: none");
+          // 3 left: the run starts.
+          await sql(`UPDATE pipeline_tasks SET task_type = 'ROUTE_LANE', attempt_count = 0 WHERE id = $1`, [routeId]);
+          const okDir = logDir();
+          const started = await run(approvedArgs(okDir), { workerPreloads: [provider(false), pagesByPath] });
+          expect(started.text).not.toContain("REFUSED");
+          expect(passLogs(okDir)).not.toEqual([]);
+          // Without the arguments nothing is listed and nothing is refused.
+          await sql(`UPDATE pipeline_tasks SET attempt_count = 2 WHERE id = $1`, [routeId]);
+          const plainDir = logDir();
+          const plain = await run([...argv(), ...applying(plainDir)], { workerPreloads: [provider(false), pagesByPath] });
+          expect(plain.text).not.toMatch(/attempts left|not approvable|REFUSED/);
+          await sql(`UPDATE pipeline_tasks SET status = 'COMPLETED' WHERE id = $1`, [routeId]);
+          await retire();
+        }, 600_000);
+
+        it.each([
+          ["a port", "https://jobs.example.test:8443/synthetic-port", "port"],
+          ["http", "http://jobs.example.test/synthetic-http", "http (not https)"],
+          ["an IP address", "https://203.0.113.9/synthetic-ip", "IP address"],
+          ["a trailing dot", "https://jobs.example.test./synthetic-dot", "trailing dot"],
+        ])("L1: a page-read job whose link has %s is listed as not approvable, and --apply with page hosts is refused", async (_label, link, issue) => {
+          await retire();
+          const job = await s().seedRoutableJob(`l1-${issue.replace(/\W/g, "")}`, { workplaceType: "", location: "London" });
+          await sql(`UPDATE canonical_jobs SET workplace_type = NULL, canonical_url = $2, processing_state = 'RAW_STAGED', processing_status = 'RAW_STAGED', gate_decision = NULL WHERE id = $1`, [job.canonicalJobId, link]);
+          const plan = await run(argv());
+          expect(plan.text).toContain("jobs whose gate run would ask for a posting page=1");
+          expect(plan.text).toContain(`not approvable: 1 job(s) whose link the guard can never allow (${issue}=1)`);
+          expect(plan.text).toContain(`job ${job.canonicalJobId}: ${issue}`);
+          const dir = logDir();
+          const refused = await run(approvedArgs(dir), { workerPreloads: [provider(false), pagesByPath] });
+          expect(refused.code).toBe(2);
+          expect(refused.text).toContain(`REFUSED: 1 page-read job(s) have a link that --allow-page-hosts cannot approve (${job.canonicalJobId}: ${issue})`);
+          expect(passLogs(dir)).toEqual([]);
+          expect(refused.text).not.toMatch(/synthetic-/);
+          await sql(`UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED' WHERE id = $1`, [job.canonicalJobId]);
+        }, 300_000);
 
         it("condition 5: a successful read is stored as normal evidence, with work mode found (ENRICHED) or not found (GENUINELY_UNKNOWN)", async () => {
           for (const [pagePath, status, verdict, workplace] of [["/remote", "ENRICHED", "read ok", "REMOTE"], ["/nothing", "GENUINELY_UNKNOWN", "read ok", "UNKNOWN"]] as const) {

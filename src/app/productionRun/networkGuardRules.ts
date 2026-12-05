@@ -134,3 +134,27 @@ export function pageFailureReason(error: unknown, phase: "request" | "body"): st
   if (name === "AbortError" || name === "TimeoutError") return "timeout";
   return phase === "body" ? "body error" : "network error";
 }
+
+/**
+ * Why a stored link cannot be approved with --allow-page-hosts, or null when it can. The guard allows https on a plain DNS
+ * name at the default port only, so a job whose link is anything else can never be read in a run with approved hosts.
+ */
+export function pageLinkIssue(link: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(link.trim());
+  } catch {
+    return "not a URL";
+  }
+  if (url.protocol !== "https:") return "http (not https)";
+  if (url.port !== "") return "port";
+  if (url.username !== "" || url.password !== "") return "credentials";
+  if (url.hostname.endsWith(".")) return "trailing dot";
+  if (url.hostname.startsWith("[") || /^[\d.]+$/.test(url.hostname)) return "IP address";
+  try {
+    validatePageHosts([url.hostname]);
+  } catch {
+    return "not a plain host name";
+  }
+  return null;
+}

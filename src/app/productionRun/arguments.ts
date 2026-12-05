@@ -110,6 +110,8 @@ export function parseRunArguments(argv: readonly string[], env: Readonly<Record<
   let pageReads: PageReadApproval | null = null;
   if (hostsValue !== undefined && expectedValue !== undefined) {
     if (!apply) throw new ProductionRunRefusal("--allow-page-hosts and --expect-page-reads are only valid with --apply.");
+    // NORMALIZE_OBSERVATION was not checked for what a mid-task stop leaves behind.
+    if (flags.has("include-normalize")) throw new ProductionRunRefusal("--include-normalize must not be combined with --allow-page-hosts.");
     if (!/^[1-9]\d{0,3}$/.test(expectedValue)) throw new ProductionRunRefusal("--expect-page-reads must be a whole number from 1 to 9999.");
     try {
       pageReads = { hosts: validatePageHosts(hostsValue.split(",")), expected: Number(expectedValue) };

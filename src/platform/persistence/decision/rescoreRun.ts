@@ -374,3 +374,55 @@ export async function selectOpenGateTasks(db: Queryable, workspaceId: string, jo
   );
   return rows as OpenGateTask[];
 }
+
+export interface LowAttemptTask {
+  task_id: string;
+  task_type: string;
+  canonical_job_id: string | null;
+  status: string;
+  attempt_count: number;
+  max_attempts: number;
+}
+
+/**
+ * Read only: open (PENDING, RUNNING, RETRY_WAIT) tasks of the given types with fewer than `needed` attempts left
+ * (max_attempts - attempt_count). Ids and counts only. A stop of the worker leaves its in-flight tasks RUNNING, each with
+ * one attempt used, and the re-claim uses another.
+ */
+export async function selectOpenTasksWithFewAttemptsLeft(
+  db: Queryable,
+  workspaceId: string,
+  taskTypes: readonly string[],
+  needed: number,
+): Promise<LowAttemptTask[]> {
+  const { rows } = await db.query(
+    `SELECT task.id::text AS task_id, task.task_type, version.canonical_job_id::text AS canonical_job_id, task.status,
+            task.attempt_count, task.max_attempts
+       FROM pipeline_tasks task
+       LEFT JOIN job_versions version ON version.workspace_id = task.workspace_id AND version.id::text = task.payload->>'job_version_id'
+      WHERE task.workspace_id = $1::uuid AND task.task_type = ANY($2::text[])
+        AND task.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT') AND task.max_attempts - task.attempt_count < $3::int
+      ORDER BY task.task_type, task.id`,
+    [workspaceId, [...taskTypes], needed],
+  );
+  return rows as LowAttemptTask[];
+}
+
+export interface RunningEmbeddingBatch {
+  batch_id: string;
+  pending_items: number;
+}
+
+/** Read only: embedding batches still RUNNING, with their PENDING items (a worker that was stopped mid-stage leaves such a batch). */
+export async function selectRunningEmbeddingBatches(db: Queryable, workspaceId: string): Promise<RunningEmbeddingBatch[]> {
+  const { rows } = await db.query(
+    `SELECT batch.id::text AS batch_id,
+            (SELECT COUNT(*)::int FROM embedding_batch_items item
+              WHERE item.workspace_id = batch.workspace_id AND item.embedding_batch_id = batch.id AND item.status = 'PENDING') AS pending_items
+       FROM embedding_batches batch
+      WHERE batch.workspace_id = $1::uuid AND batch.status = 'RUNNING'
+      ORDER BY batch.created_at, batch.id`,
+    [workspaceId],
+  );
+  return rows as RunningEmbeddingBatch[];
+}
