@@ -86,7 +86,7 @@ Modules are listed in dependency order. A module may import only the modules abo
 | 3 | `requirements` | Extract what a posting asks for, with quotes | `job_requirements`, `requirement_sets`, `requirement_extraction_runs`, `taxonomy_concepts` | `src/pipeline/requirementsExtractor.ts`, `src/requirements/` |
 | 4 | `profile` | Hold the owner's facts, evidence, credentials and preferences | `profile_*`, `candidate_profiles`, `evidence_sources`, `workspace_user_preference_*` | `src/profile/` |
 | 5 | `policy` | Apply the fixed rules: hard gates and lane routing | `gate_decisions`, `lane_decisions`, `lane_*`, `workspace_policy_snapshots` | `src/pipeline/hardGate.ts`, `src/services/criteria.ts`, `src/pipeline/laneRouter.ts`, `src/lanes/`, `src/policy/` |
-| 6 | `matching` | Match requirements to profile evidence | `match_runs`, `requirement_evidence_matches`, `embedding_*`, `semantic_embeddings` | `src/pipeline/deterministicMatcher.ts`, `src/embeddings/` |
+| 6 | `matching` | Match requirements to profile evidence | `match_runs`, `requirement_evidence_matches`, `embedding_*`, `semantic_embeddings` | `src/pipeline/deterministicMatcher.ts`, `src/embeddings/`, `src/modules/matching/` |
 | 7 | `decision` | Turn gates, lane and match into an outcome and a rank | `deterministic_decisions`, `job_ranking_snapshots`, `job_rematch_waits`, `ranking_policies` | `src/pipeline/recommendationDecider.ts`, `src/services/applicationRankingMaterializer.ts` |
 | 8 | `evaluation` | Queue and run the advisory model evaluation | `evaluation_queue`, `ai_evaluations`, `evaluation_attempts`, `evaluation_budget_deferrals` | `src/pipeline/explanationQueueEnqueuer.ts`, `scripts/evaluate_queue.ts`, part of `src/services/agent.ts` |
 | 9 | `documents` | Generate CVs and cover letters from verified evidence | `document_*`, `manual_application_*`, `manual_evidence_pairings` | `src/documents/`, `src/services/renderers/` |
@@ -355,6 +355,21 @@ Worked example: fit 80, coverage 60, evidence 70, lane 100 gives (80 x 37.5 + 60
 - **Preflight** (read only; `--plan`, the default, does only this): applied migrations equal the checkout's, one active non-fallback embedding space, every profile fact the matcher compares is embedded, and the active preference revisions are those given.
 - **Stop rules**, compared with the state before the first pass (kept in the log folder, so a resumed run compares with the same state): a new dead letter, more `PROCESSING_ERROR` jobs, a saved or rated-yes job newly hard-rejected and not in the owner's private list, a requirement score lost without a hard reject, a zero check leaving zero (`terminal_outcome_conflict` excepted), provider-task failures (3 or more and over 5 percent), a blocked request, a pass without a worker summary, unreadable state or branch, and counts unchanged for 3 passes while tasks are claimed. A `STOP` file in the log folder pauses between passes.
 
+### Stale embedding space (a command, not a stage)
+
+`scripts/deactivate_stale_embedding_spaces.ts` retires an active embedding space left over from an earlier configured primary, which the production-run preflight above refuses (one active non-fallback space is required). It adds no stage, state or table and writes no job column; it sets `embedding_spaces.active = FALSE` and deletes nothing. The cause is not changed here: `upsertSpace` in `src/embeddings/spaceRegistry.ts` saves a new space as active and nothing retires the old one.
+
+| Part | Where |
+|---|---|
+| Rules (pure): which space is stale, the apply conditions | `src/modules/matching/domain/` |
+| Use cases: report (read only), deactivate (one transaction, checked before commit) | `src/modules/matching/handlers/` |
+| Wiring: arguments, target choice, session | `src/app/embeddingSpaceDeactivation/` |
+| Queries | `src/platform/persistence/matching/` |
+
+- **Target**, as for the migration command (`src/db/migrationTarget.ts`): `--target replay` (the connection must report `REPLAY_BRANCH_ID`; the production branch is refused) or `--target production --confirm-production --confirm-workspace=<uuid> --expect-branch=<production branch id>` (`DATABASE_URL_UNPOOLED` only; the connection must report the known production branch). The branch is compared before anything else is read. It prints `target=... branch=<id>`, never a host.
+- **Dry run by default**, in a read-only transaction that is rolled back. It lists the active non-fallback spaces with their published and raw vector counts.
+- **`--apply`** also needs `EMBEDDING_SPACE_DEACTIVATE_ALLOWED=true` and `--confirm-workspace`. It deactivates only an active, non-fallback space that is not the configured primary and holds no vector row at all, and refuses unless the configured primary is active and holds published vectors. It prints a JSON report (space ids, counts before and after); there is no audit table.
+
 ## 10. Job states, decisions and status
 
 ### Job states
@@ -522,7 +537,7 @@ All four stop when the repository variable `WORKFLOW_KILL_SWITCH` is `true`.
 
 ## 14. As built
 
-Most of the code predates the target layout. `src/platform/` holds the `config`, `llm` and `security` (so far the LinkedIn request guard; the rest of that part is still in `src/security/`) parts and the `catalog`, `decision` and `evaluation` repositories; `src/modules/evaluation/` holds the owner's AI switch, the first domain module, and `src/modules/catalog/` holds the lead questions and the employer and location comparison used to recognise one posting under two records. `src/modules/decision/` with its repository holds the rule for the stored result of a job that waits for a re-match, the record of when the wait began, and the review lists (section 9), whose wiring is the first file under `src/app/`. Nothing lives under `src/interfaces/` yet.
+Most of the code predates the target layout. `src/platform/` holds the `config`, `llm` and `security` (so far the LinkedIn request guard; the rest of that part is still in `src/security/`) parts and the `catalog`, `decision` and `evaluation` repositories; `src/modules/evaluation/` holds the owner's AI switch, the first domain module, and `src/modules/catalog/` holds the lead questions and the employer and location comparison used to recognise one posting under two records. `src/modules/decision/` with its repository holds the rule for the stored result of a job that waits for a re-match, the record of when the wait began, and the review lists (section 9), whose wiring is the first file under `src/app/`. `src/modules/matching/` with its repository holds only the stale embedding space command (section 9); the matcher and the embedding code are still in `src/pipeline/` and `src/embeddings/`. Nothing lives under `src/interfaces/` yet.
 
 | Area today | Holds | Goes to |
 |---|---|---|
