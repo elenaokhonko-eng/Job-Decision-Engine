@@ -169,6 +169,8 @@ export interface GatePageReads {
   due: string[];
   /** The host (lowercase) of each job's link in `all`, for the owner's approval of hosts. Never the path. */
   hostById: Record<string, string>;
+  /** The latest job version id of each job in `all`: the scope of the page-read pass. */
+  versionById: Record<string, string>;
   /** Page-read jobs whose link cannot be approved (http, a port, an IP address, a trailing dot, credentials): id to the reason. */
   unapprovable: Record<string, string>;
 }
@@ -181,18 +183,20 @@ export async function readGatePageReads(db: DecisionQueryable, context: Workspac
   const all: string[] = [];
   const due: string[] = [];
   const hostById: Record<string, string> = {};
+  const versionById: Record<string, string> = {};
   const unapprovable: Record<string, string> = {};
   for (const job of await selectGatePageReadCandidates(db, context.workspaceId, GATE_VERSION)) {
     if (normalizeWorkMode(job.workplace_type) !== "UNKNOWN" || !requestablePage(job.canonical_url)) continue;
     const preview = await enrichWorkModeIfNeeded(queryOnly(db), context, job, { readOnly: true });
     if (preview.fetch_skipped !== true) continue;
     all.push(job.canonical_job_id);
+    versionById[job.canonical_job_id] = job.job_version_id;
     hostById[job.canonical_job_id] = new URL(job.canonical_url.trim()).hostname.toLowerCase();
     const issue = pageLinkIssue(job.canonical_url);
     if (issue) unapprovable[job.canonical_job_id] = issue;
     if (job.gate_due) due.push(job.canonical_job_id);
   }
-  return { all, due, hostById, unapprovable };
+  return { all, due, hostById, versionById, unapprovable };
 }
 
 /** The hosts of the approvable page-read jobs with the number of jobs on each. */

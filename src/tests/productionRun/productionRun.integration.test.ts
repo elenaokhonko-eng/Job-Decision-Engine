@@ -632,6 +632,41 @@ describe.skipIf(skipReal)("production run on a database", () => {
       await sql(`UPDATE pipeline_tasks SET status = 'COMPLETED', repair_action = 'RECONCILED_SYNTHETIC' WHERE payload->>'job_version_id' = $1`, [job.jobVersionId]);
     }, 300_000);
 
+    it("a stop in the middle of PUBLISH_EMBEDDING leaves a RUNNING batch that the report counts, and the next run is neither blocked nor misled", async () => {
+      const job = await s().seedRoutableJob("orphan-batch");
+      // The first embedding request ends the worker with the guard's exit code, as the guard does on a blocked request.
+      const killOnEmbedding = preload(`
+        globalThis.fetch = async () => { process.stderr.write("NETWORK BLOCKED host=generativelanguage.googleapis.com synthetic stop\\n"); process.exit(97); };`);
+      const dir = logDir();
+      const stopped = await run([...argv(), ...applying(dir, ["--max-passes=1"])], { workerPreloads: [killOnEmbedding] });
+      expect(stopped.code, stopped.text).toBe(1);
+      const left = report(dir).embedding_batches_left_running;
+      expect(left.note).toBe("left by the stop; inputs are redone on the next run");
+      expect(left.read_error).toBeNull();
+      expect(left.batches.length).toBeGreaterThan(0);
+      const rows = await sql(`SELECT batch.id::text AS id,
+          (SELECT COUNT(*)::int FROM embedding_batch_items i WHERE i.embedding_batch_id = batch.id AND i.status = 'PENDING') AS pending
+        FROM embedding_batches batch WHERE batch.status = 'RUNNING' ORDER BY batch.created_at, batch.id`);
+      expect(left.batches).toEqual(rows.map((row: { id: string; pending: number }) => ({ batch_id: row.id, pending_items: row.pending })));
+      expect(left.batches.some((batch: { pending_items: number }) => batch.pending_items > 0)).toBe(true);
+      // The stop left the interrupted tasks RUNNING; let their leases lapse, as they do in time.
+      await sql(`UPDATE pipeline_tasks SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE status = 'RUNNING'`);
+      // The orphan does not block the next run's preflight, and its zero checks do not count it.
+      const plan = await run(argv());
+      expect(plan.code, plan.text).toBe(0);
+      expect(plan.text).not.toContain("PREFLIGHT FAILED");
+      expect(plan.text).not.toMatch(/zero checks not zero=\{[^}]*embed/);
+      const again = logDir();
+      const next = await run([...argv(), ...applying(again)], { workerPreloads: [provider(false)] });
+      expect(next.code, next.text).toBe(0);
+      expect(report(again)).toMatchObject({ outcome: "DRAINED", reasons: [], new_dead_letter_ids: [], embedding_batches_left_running: null });
+      // The inputs are redone: a COMPLETED batch with COMPLETED items publishes them; the orphan stays RUNNING and is not read.
+      expect(await sql(`SELECT 1 FROM v_published_semantic_embeddings`)).not.toHaveLength(0);
+      expect(await sql(`SELECT 1 FROM embedding_batches WHERE status = 'COMPLETED'`)).not.toHaveLength(0);
+      await sql(`UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED' WHERE id = $1`, [job.canonicalJobId]);
+      await sql(`UPDATE pipeline_tasks SET status = 'COMPLETED', repair_action = 'RECONCILED_SYNTHETIC' WHERE payload->>'job_version_id' = $1 AND status <> 'COMPLETED'`, [job.jobVersionId]);
+    }, 300_000);
+
     it("stops before a posting page is requested by the gate's work-mode read, and the plan had named the job", async () => {
       const job = await s().seedRoutableJob("unknown-mode", { workplaceType: "", location: "London" });
       // Not gated yet, work mode unknown, a public job page: the gate would read it.
@@ -873,6 +908,10 @@ describe.skipIf(skipReal)("production run on a database", () => {
           expect(stopped).toMatchObject({ status: "RUNNING", attempt_count: 1 });
           // The stop left a plan that still names the job: the read has not happened, so it must be approved again.
           expect((await run(argv())).text).toContain("jobs whose gate run would ask for a posting page=1");
+          // With one task at a time the page-read pass claims the gate task before the job's extraction task; the extraction is done here
+          // so that a later pass enqueues no second gate task and the held one is the only task that can read the page.
+          await sql(`UPDATE pipeline_tasks SET status = 'COMPLETED', repair_action = 'RECONCILED_SYNTHETIC'
+                      WHERE task_type = 'EXTRACT_DETERMINISTIC_REQUIREMENTS' AND payload->>'job_version_id' = $1 AND status = 'PENDING'`, [job.jobVersionId]);
           // Before the lease expires nothing can claim it: a second run claims nothing and makes no request.
           // (The test holds the lease itself: a slow machine must not let it expire first.)
           await sql(`UPDATE pipeline_tasks SET lease_expires_at = NOW() + INTERVAL '1 hour' WHERE id = $1`, [stopped.id]);
@@ -918,8 +957,8 @@ describe.skipIf(skipReal)("production run on a database", () => {
           const refusedDir = logDir();
           const refused = await run(args(refusedDir), { workerPreloads: [provider(false), pagesByPath] });
           expect(refused.code).toBe(2);
-          expect(refused.text).toContain(`REFUSED: 1 open task(s) of the run's stages have fewer than 3 attempts left (APPLY_HARD_GATES=1;`);
-          expect(refused.text).toContain(`${task.id} (APPLY_HARD_GATES, 2 left)`);
+          expect(refused.text).toContain(`REFUSED: 1 open gate task(s) of the page-read jobs have fewer than 3 attempts left`);
+          expect(refused.text).toContain(`${task.id} (job ${job.canonicalJobId}, 2 left)`);
           expect(passLogs(refusedDir)).toEqual([]);
           expect(refused.text).not.toContain("jobs.example.test/");
           // 3 left: it starts (the task's lease is still held, so nothing is claimed and no request is made).
@@ -951,38 +990,90 @@ describe.skipIf(skipReal)("production run on a database", () => {
               { status: 200, headers: { "content-type": "text/html" } });
           };`);
 
-        it.each([
-          ["the allowance is spent exactly by pass 1 (a page after five hops)", 5, "used up (6 of 6 requests made; a further request to host jobs.example.test was blocked)", 0],
-          ["pass 1 spends part of it and the later pass runs into what is left (3 of 6 left)", 2, "used up (host jobs.example.test; the approved 6 requests for the whole run are spent)", 3],
-        ])("a later pass cannot spend more than the run's allowance: %s", async (_label, hopsInFirst, reasonText, readsInSecondPass) => {
-          const first = await seedPageJob(`allowance-a-${hopsInFirst}`, `/chain/${hopsInFirst}/0`);
+        it("a page read after the page-read pass stops the run: page hosts are allowed in the first, scoped pass only", async () => {
+          const first = await seedPageJob("scoped-a", "/remote");
           let second: StackJob | undefined;
           const dir = logDir();
           const result = await run(
             [...argv(), ...applying(dir, ["--allow-page-hosts=jobs.example.test", "--expect-page-reads=1"])],
             {
-              workerPreloads: [provider(false), chainPages],
-              // A job that needs a page read appears after pass 1: pass 2 would read it, over the allowance.
+              workerPreloads: [provider(false), pagesByPath],
+              // A job that needs a page read appears after pass 1; the passes after the page-read pass have no page host.
               afterWorker: async (pass) => {
                 if (pass !== 1) return;
-                second = await s().seedRoutableJob(`allowance-b-${hopsInFirst}`, { workplaceType: "", location: "London" });
-                await sql(`UPDATE canonical_jobs SET workplace_type = NULL, canonical_url = 'https://jobs.example.test/chain/5/0',
+                second = await s().seedRoutableJob("scoped-b", { workplaceType: "", location: "London" });
+                await sql(`UPDATE canonical_jobs SET workplace_type = NULL, canonical_url = 'https://jobs.example.test/remote',
                     processing_state = 'RAW_STAGED', processing_status = 'RAW_STAGED', gate_decision = NULL WHERE id = $1`, [second.canonicalJobId]);
               },
             },
           );
-          const log = (n: number) => fs.readFileSync(path.join(dir, `pass_${n}.log`), "utf8");
           const logs = passLogs(dir).map((name) => fs.readFileSync(path.join(dir, name), "utf8").slice(-1500)).join("\n");
           expect(result.code, `${result.text}\n${logs}`).toBe(1);
           const done = report(dir);
-          expect(done.reasons.join("|")).toContain(`STOPPED: page-request allowance ${reasonText}`);
-          // Pass 1 read its page (stored); the later pass made only what was left, or none, and stored nothing for the second job.
-          expect(log(1).match(/^PAGE READ /gm)).toHaveLength(hopsInFirst + 1);
-          expect(log(2).match(/^PAGE READ /gm)?.length ?? 0).toBe(readsInSecondPass);
-          expect(done.page_reads.requests_by_host["jobs.example.test"]).toBe(hopsInFirst + 1 + readsInSecondPass);
+          expect(done.reasons.join("|")).toContain("STOPPED: page read outside the page-read pass (host jobs.example.test;");
+          // The first job's read was made in the page-read pass and stored; the later pass made no page request at all.
           expect(await sql(`SELECT status FROM work_mode_enrichments WHERE canonical_job_id = $1`, [first.canonicalJobId])).toEqual([{ status: "ENRICHED" }]);
           expect(await sql(`SELECT 1 FROM work_mode_enrichments WHERE canonical_job_id = $1`, [second!.canonicalJobId])).toEqual([]);
-          expect(await sql(`SELECT 1 FROM gate_decisions WHERE job_version_id = $1`, [second!.jobVersionId])).toEqual([]);
+          expect(done.page_reads.requests_by_host["jobs.example.test"]).toBe(1);
+          expect(done.last_pass).toBeGreaterThanOrEqual(2);
+          await retire();
+        }, 600_000);
+
+        it("pass 1 claims only the page-read jobs' tasks, one at a time; the other jobs' tasks wait for the passes without page hosts", async () => {
+          const job = await seedPageJob("scoped-only", "/remote");
+          const other = await s().seedRoutableJob("scoped-other", { workplaceType: "REMOTE", location: "London" });
+          const since = (await sql(`SELECT NOW() AS now`))[0].now as Date;
+          const seen: Array<{ otherAttempts: number; overlaps: number; pageJobAttempts: number }> = [];
+          const dir = logDir();
+          const result = await run(
+            [...argv(), ...applying(dir, ["--allow-page-hosts=jobs.example.test", "--expect-page-reads=1"])],
+            {
+              workerPreloads: [provider(false), pagesByPath],
+              afterWorker: async (pass) => {
+                if (pass !== 1) return;
+                seen.push({
+                  otherAttempts: (await sql(`SELECT COUNT(*)::int AS n FROM pipeline_task_attempts a JOIN pipeline_tasks t ON t.id = a.task_id WHERE t.payload->>'job_version_id' = $1`, [other.jobVersionId]))[0].n,
+                  pageJobAttempts: (await sql(`SELECT COUNT(*)::int AS n FROM pipeline_task_attempts a JOIN pipeline_tasks t ON t.id = a.task_id WHERE t.payload->>'job_version_id' = $1`, [job.jobVersionId]))[0].n,
+                  overlaps: (await sql(`SELECT COUNT(*)::int AS n FROM pipeline_task_attempts a JOIN pipeline_task_attempts b ON a.id < b.id
+                      AND a.started_at < COALESCE(b.finished_at, NOW()) AND b.started_at < COALESCE(a.finished_at, NOW())
+                    WHERE a.started_at >= $1 AND b.started_at >= $1`, [since]))[0].n,
+                });
+              },
+            },
+          );
+          expect(result.code, result.text).toBe(0);
+          expect(seen).toHaveLength(1);
+          expect(seen[0]!.otherAttempts).toBe(0);
+          expect(seen[0]!.pageJobAttempts).toBeGreaterThan(0);
+          expect(seen[0]!.overlaps).toBe(0);
+          // Later passes, with full scope and no page host, took the other job through.
+          expect(await sql(`SELECT 1 FROM pipeline_task_attempts a JOIN pipeline_tasks t ON t.id = a.task_id WHERE t.payload->>'job_version_id' = $1`, [other.jobVersionId])).not.toHaveLength(0);
+          const logsOf = passLogs(dir).map((name) => fs.readFileSync(path.join(dir, name), "utf8"));
+          expect(logsOf.filter((text) => /PAGE READ/.test(text))).toHaveLength(1);
+          expect(logsOf.at(-1)).not.toMatch(/PAGE READ/);
+          await sql(`UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED' WHERE id = $1`, [other.canonicalJobId]);
+          await retire();
+        }, 600_000);
+
+        it("a failed read in pass 1 interrupts only the gate task that made it: no other task's attempt count moves", async () => {
+          const job = await seedPageJob("scoped-failed", "/http500");
+          const other = await s().seedRoutableJob("scoped-failed-other", { workplaceType: "REMOTE", location: "London" });
+          const counts = () => sql(`SELECT t.id::text AS id, t.task_type, t.status, t.attempt_count FROM pipeline_tasks t
+              WHERE t.payload->>'job_version_id' <> $1 OR t.payload->>'job_version_id' IS NULL ORDER BY t.id`, [job.jobVersionId]);
+          const before = await counts();
+          const result = await run([...argv(), ...applying(logDir(), ["--allow-page-hosts=jobs.example.test", "--expect-page-reads=1"])], { workerPreloads: [provider(false), pagesByPath] });
+          expect(result.code, result.text).toBe(1);
+          // The tasks of every other job are as before, down to the attempt count; only the page-read job's tasks moved.
+          const after = await counts();
+          // The scoped pass seeded and claimed nothing of the other job: no task of it exists that did not exist before.
+          expect(after.map((row: { id: string }) => row.id).sort()).toEqual((before as Array<{ id: string }>).map((row) => row.id).sort());
+          const byId = new Map(after.map((row: { id: string }) => [row.id, row]));
+          for (const row of before as Array<{ id: string; attempt_count: number; status: string }>) {
+            expect(byId.get(row.id), row.id).toMatchObject({ attempt_count: row.attempt_count, status: row.status });
+          }
+          const running = await sql(`SELECT task_type, attempt_count FROM pipeline_tasks WHERE status = 'RUNNING' AND payload->>'job_version_id' = $1`, [job.jobVersionId]);
+          expect(running).toEqual([{ task_type: "APPLY_HARD_GATES", attempt_count: 1 }]);
+          await sql(`UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED' WHERE id = $1`, [other.canonicalJobId]);
           await retire();
         }, 600_000);
 
@@ -1032,36 +1123,31 @@ describe.skipIf(skipReal)("production run on a database", () => {
           await retire();
         }, 600_000);
 
-        it("M2: any open task of the run's stages with fewer than 3 attempts left is listed in the plan and refuses the run; 3 left starts it", async () => {
+        it("M2: a low-attempt task of another stage is only a WARNING in the plan and the apply preamble; the run starts, also after a stop with an embedding in flight", async () => {
           const job = await seedPageJob("m2-other-stage", "/http500");
           expect((await run(approvedArgs(logDir()), { workerPreloads: [provider(false), pagesByPath] })).code).toBe(1);
           const [gate] = await gateTask(job);
-          // A model-backed stage task (3 attempts in all) already retried once: a stop would leave it with none to spare.
-          const routeId = await cloneTask(gate.id, { taskType: "ROUTE_LANE", status: "RETRY_WAIT", attempts: [1, 3] });
+          // The scenario of a stop with an embedding in flight: PUBLISH_EMBEDDING (3 attempts in all) RUNNING after one claim, 2 left.
+          const embeddingId = await cloneTask(gate.id, { taskType: "PUBLISH_EMBEDDING", status: "RUNNING", attempts: [1, 3] });
+          await sql(`UPDATE pipeline_tasks SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id IN ($1, $2)`, [embeddingId, gate.id]);
           const plan = await run(argv());
-          expect(plan.text).toContain("open tasks of the run's stages with fewer than 3 attempts left: 1 (ROUTE_LANE=1); the run is refused while any exists");
-          expect(plan.text).toContain(`ROUTE_LANE task ${routeId} job ${job.canonicalJobId} status=RETRY_WAIT attempt_count=1 max_attempts=3 attempts left=2`);
-          const refusedDir = logDir();
-          const refused = await run(approvedArgs(refusedDir), { workerPreloads: [provider(false), pagesByPath] });
-          expect(refused.code).toBe(2);
-          expect(refused.text).toContain("REFUSED: 1 open task(s) of the run's stages have fewer than 3 attempts left (ROUTE_LANE=1;");
-          expect(refused.text).toContain(`${routeId} (ROUTE_LANE, 2 left)`);
-          expect(passLogs(refusedDir)).toEqual([]);
-          // A task of another type that is not one of the run's stages does not count.
-          await sql(`UPDATE pipeline_tasks SET task_type = 'FETCH_JOB_CONTENT' WHERE id = $1`, [routeId]);
-          expect((await run(argv())).text).toContain("fewer than 3 attempts left: none");
-          // 3 left: the run starts.
-          await sql(`UPDATE pipeline_tasks SET task_type = 'ROUTE_LANE', attempt_count = 0 WHERE id = $1`, [routeId]);
-          const okDir = logDir();
-          const started = await run(approvedArgs(okDir), { workerPreloads: [provider(false), pagesByPath] });
+          expect(plan.text).toContain("WARNING other open tasks of the run's stages with fewer than 3 attempts left:");
+          expect(plan.text).toContain("a further stop could leave each one failure from dead-letter");
+          expect(plan.text).toContain(`PUBLISH_EMBEDDING task ${embeddingId} job ${job.canonicalJobId} status=RUNNING attempt_count=1 max_attempts=3 attempts left=2`);
+          const dir = logDir();
+          const started = await run(approvedArgs(dir), { workerPreloads: [provider(false), pagesByPath] });
           expect(started.text).not.toContain("REFUSED");
-          expect(passLogs(okDir)).not.toEqual([]);
+          expect(started.text).toContain(`PUBLISH_EMBEDDING task ${embeddingId}`);
+          expect(passLogs(dir)).not.toEqual([]);
+          // A task of a type that is not one of the run's stages is not listed.
+          await sql(`UPDATE pipeline_tasks SET task_type = 'FETCH_JOB_CONTENT', status = 'PENDING', lease_id = NULL, lease_expires_at = NULL WHERE id = $1`, [embeddingId]);
+          expect((await run(argv())).text).not.toContain(`PUBLISH_EMBEDDING task ${embeddingId}`);
           // Without the arguments nothing is listed and nothing is refused.
-          await sql(`UPDATE pipeline_tasks SET attempt_count = 2 WHERE id = $1`, [routeId]);
+          await sql(`UPDATE pipeline_tasks SET task_type = 'ROUTE_LANE' WHERE id = $1`, [embeddingId]);
           const plainDir = logDir();
           const plain = await run([...argv(), ...applying(plainDir)], { workerPreloads: [provider(false), pagesByPath] });
-          expect(plain.text).not.toMatch(/attempts left|not approvable|REFUSED/);
-          await sql(`UPDATE pipeline_tasks SET status = 'COMPLETED' WHERE id = $1`, [routeId]);
+          expect(plain.text).not.toMatch(/attempts left|not approvable|REFUSED|WARNING/);
+          await sql(`UPDATE pipeline_tasks SET status = 'COMPLETED' WHERE id = $1`, [embeddingId]);
           await retire();
         }, 600_000);
 

@@ -74,6 +74,7 @@ describe("command line", () => {
     ["production flags on a replay", base({}, ["--confirm-production"]), "belong to --target production"],
     ["zero passes", base({ "max-passes": "0" }), "--max-passes"],
     ["page hosts without --apply", base({ "allow-page-hosts": "pages.example.test", "expect-page-reads": "1" }), "only valid with --apply"],
+    ["page hosts with --include-normalize", base({ "log-dir": temp, "allow-page-hosts": "pages.example.test", "expect-page-reads": "1" }, ["--apply", "--include-normalize"]), "must not be combined with --allow-page-hosts"],
     ["page hosts without the count", base({ "log-dir": temp, "allow-page-hosts": "pages.example.test" }, ["--apply"]), "together or not at all"],
     ["the count without page hosts", base({ "log-dir": temp, "expect-page-reads": "1" }, ["--apply"]), "together or not at all"],
     ["a zero page-read count", base({ "log-dir": temp, "allow-page-hosts": "pages.example.test", "expect-page-reads": "0" }, ["--apply"]), "--expect-page-reads"],

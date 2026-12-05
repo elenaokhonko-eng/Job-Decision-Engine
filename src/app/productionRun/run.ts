@@ -44,7 +44,7 @@ import {
   type StateSnapshot,
 } from "./databaseReads.js";
 import { PAGE_REQUESTS_PER_READ } from "./networkGuardRules.js";
-import { attributeFailedRead, gateTaskLines, lowAttemptCounts, lowAttemptTaskLines, unapprovableLines, ATTEMPTS_LEFT_NEEDED_FOR_A_STOP, pageReadJobs, parsePageReadFailure, parsePageRequestEvents, type PageReadFailure, type PageRequestEvent } from "./pageReadReport.js";
+import { attributeFailedRead, gateTaskLines, lowAttemptTaskLines, tasksTooLowForAStop, unapprovableLines, ATTEMPTS_LEFT_NEEDED_FOR_A_STOP, pageReadJobs, parsePageReadFailure, parsePageRequestEvents, type PageReadFailure, type PageRequestEvent } from "./pageReadReport.js";
 import { applyProcessSettings, taskTypesFor, workerEnvironment } from "./settings.js";
 
 export interface RunDependencies {
@@ -258,7 +258,11 @@ async function execute(
     const ratedFound = await countRatedYesFound(db, context.workspaceId, ratedYesIds);
     const gateTasks = await readOpenGateTasks(db, context.workspaceId, pageReads.all);
     // Only when a page read is planned: every open task of the run's stages that a stop could leave with too few attempts.
-    const lowTasks = pageReads.all.length ? await readLowAttemptTasks(db, context.workspaceId, taskTypes, ATTEMPTS_LEFT_NEEDED_FOR_A_STOP) : [];
+    const gateJobs = new Set(pageReads.all);
+    const lowTasks = pageReads.all.length
+      ? (await readLowAttemptTasks(db, context.workspaceId, taskTypes, ATTEMPTS_LEFT_NEEDED_FOR_A_STOP))
+          .filter((task) => !(task.task_type === "APPLY_HARD_GATES" && task.canonical_job_id !== null && gateJobs.has(task.canonical_job_id)))
+      : [];
     const runningBatches = await readRunningEmbeddingBatches(db, context.workspaceId);
     return { failures: preflight.failures, context, snapshot, attemptsSince, pageReads, ratedFound, facts: preflight.facts, gateTasks, lowTasks, runningBatches };
   });
@@ -300,11 +304,12 @@ async function execute(
         `${unapprovable.length} page-read job(s) have a link that --allow-page-hosts cannot approve (${unapprovable.map(([id, reason]) => `${id}: ${reason}`).join("; ")}); the guard allows https on a plain host name at the default port only.`);
     }
     assertPageReadApproval(args.pageReads, pageReadHostCounts(start.pageReads!));
-    // A stop interrupts every task in flight (up to four, of any of the run's stages) and leaves each RUNNING; its re-claim uses
-    // one more attempt. Refuse if any open task could then end in a dead letter at its first failure.
-    if (start.lowTasks!.length) {
+    // A stop leaves the gate task RUNNING; its re-claim uses one more attempt. Refuse if that could end in a dead letter.
+    // Only the gate tasks of the page-read jobs refuse; every other low-attempt task is a warning in the plan and the preamble.
+    const low = tasksTooLowForAStop(start.gateTasks!);
+    if (low.length) {
       throw new ProductionRunRefusal(
-        `${start.lowTasks!.length} open task(s) of the run's stages have fewer than ${ATTEMPTS_LEFT_NEEDED_FOR_A_STOP} attempts left (${Object.entries(lowAttemptCounts(start.lowTasks!)).map(([type, count]) => `${type}=${count}`).join(", ")}; a stop uses one attempt, its re-claim another, and a failed attempt at max_attempts dead-letters): ${start.lowTasks!.slice(0, 20).map((task) => `${task.task_id} (${task.task_type}, ${task.max_attempts - task.attempt_count} left)`).join(", ")}${start.lowTasks!.length > 20 ? ", ..." : ""}.`);
+        `${low.length} open gate task(s) of the page-read jobs have fewer than ${ATTEMPTS_LEFT_NEEDED_FOR_A_STOP} attempts left (a stop uses one, its re-claim another, and a failed attempt at max_attempts dead-letters): ${low.map((task) => `${task.task_id} (job ${task.canonical_job_id}, ${task.max_attempts - task.attempt_count} left)`).join(", ")}.`);
     }
   }
   log("preflight passed");
@@ -313,7 +318,7 @@ async function execute(
     log("PLAN only: nothing was written. Add --apply and --log-dir=<private folder> to run.");
     return 0;
   }
-  const pageReadPlan = args.pageReads ? { approval: args.pageReads, jobIds: [...start.pageReads!.all], hostById: start.pageReads!.hostById } : null;
+  const pageReadPlan = args.pageReads ? { approval: args.pageReads, jobIds: [...start.pageReads!.all], hostById: start.pageReads!.hostById, versionIds: start.pageReads!.all.map((id) => start.pageReads!.versionById[id]!) } : null;
   return apply(prepared, env, start.context.workspaceId, start.snapshot!, start.attemptsSince!, root, dependencies, pageReadPlan, new Set(start.runningBatches!.map((batch) => batch.batch_id)));
 }
 
@@ -325,7 +330,7 @@ async function apply(
   attemptsSince: string,
   root: string,
   dependencies: RunDependencies,
-  pageReadPlan: { readonly approval: PageReadApproval; readonly jobIds: readonly string[]; readonly hostById: Readonly<Record<string, string>> } | null,
+  pageReadPlan: { readonly approval: PageReadApproval; readonly jobIds: readonly string[]; readonly hostById: Readonly<Record<string, string>>; readonly versionIds: readonly string[] } | null,
   startingBatchIds: ReadonlySet<string>,
 ): Promise<0 | 1> {
   const { args, connection, ratedYesIds, allowedRejects, providerKey } = prepared;
@@ -355,6 +360,8 @@ async function apply(
   const pageRequests: Record<string, number> = {};
   const pageEvents: PageRequestEvent[] = [];
   let pageFailure: PageReadFailure | null = null;
+  // The page-read pass: page hosts are allowed only while this is true (see workerEnvironment's scope). It ends when a scoped pass claims nothing.
+  let pageScoped = pageReadPlan !== null;
   const started = Date.now();
   log(stored ? `resuming after pass ${passNumber}: compared with the state before the first pass` : "starting; the state now is the baseline");
 
@@ -381,6 +388,8 @@ async function apply(
     }
     passNumber += 1;
     passes += 1;
+    if (pageScoped && pageReadPlan && pageAllowance(pageReadPlan.approval, pageEvents.length) <= 0) pageScoped = false;
+    const scopedPass = pageScoped;
     const passStarted = Date.now();
     const worker = await runWorker(
       root,
@@ -392,11 +401,12 @@ async function apply(
         includeNormalize: args.includeNormalize,
         deadLetterReportFile: file("dead_letter_health.json"),
         reconciliationReportFile: file("task_reconciliation.json"),
-        // The allowance is for the whole run: what earlier passes already asked is taken off. At zero the worker gets no page
-        // host at all, so any further page read is blocked (97) and the run stops.
-        pageReads: pageReadPlan && pageAllowance(pageReadPlan.approval, pageEvents.length) > 0
+        // Page hosts only in the page-read pass, which is scoped to the page-read jobs' versions and runs one task at a time. The
+        // allowance is for the whole run: what earlier passes already asked is taken off.
+        pageReads: scopedPass && pageReadPlan
           ? { hosts: pageReadPlan.approval.hosts, requestCap: pageAllowance(pageReadPlan.approval, pageEvents.length) }
           : undefined,
+        scope: scopedPass && pageReadPlan ? { jobVersionIds: pageReadPlan.versionIds } : undefined,
       }),
       dependencies.workerPreloads ?? [],
       dependencies.passTimeoutMs ?? PASS_TIMEOUT_MS,
@@ -416,13 +426,12 @@ async function apply(
 
     const workerReasons = workerStopReasons({ exitCode: worker.exitCode, summaryPrinted: summaryAt >= 0 });
     const failedRead = parsePageReadFailure(workerLog);
-    const allowanceUsedUp = pageReadPlan !== null && pageAllowance(pageReadPlan.approval, pageEvents.length) <= 0;
     const blockedHost = workerLog.match(/^NETWORK BLOCKED host=(\S+)/m)?.[1];
-    if (allowanceUsedUp && !failedRead && worker.exitCode === 97 && blockedHost) {
-      // The worker had no page host: a page read in a later pass than the approved requests allowed.
+    if (pageReadPlan && !scopedPass && !failedRead && worker.exitCode === 97 && blockedHost) {
+      // The worker had no page host: a page read in a pass after the page-read pass.
       const blocked = workerReasons.findIndex((reason) => reason.startsWith("a request other than the embedding request"));
       if (blocked >= 0) workerReasons.splice(blocked, 1);
-      workerReasons.unshift(`STOPPED: page-request allowance used up (${pageEvents.length} of ${pageReadPlan!.approval.expected * PAGE_REQUESTS_PER_READ} requests made; a further request to host ${blockedHost} was blocked)`);
+      workerReasons.unshift(`STOPPED: page read outside the page-read pass (host ${blockedHost}; page hosts are allowed only in the first, scoped pass)`);
     }
     if (failedRead) {
       // A page read that failed ended the worker before the reader could store anything: its own stop reason, not the generic block.
@@ -452,6 +461,11 @@ async function apply(
     }
     previous = snapshot.state;
     writeJson(file("last_state.json"), { pass: passNumber, state: snapshot.state } satisfies LastState);
+    if (scopedPass) {
+      // The scoped queue of the page-read jobs is drained when a scoped pass claims nothing; its counts say nothing about the whole queue.
+      if (!(claimed > 0)) pageScoped = false;
+      continue;
+    }
     const next = passProgress(progress, snapshot.state, claimed, taskTypes);
     progress = next.progress;
     if (next.verdict === "DRAINED") {

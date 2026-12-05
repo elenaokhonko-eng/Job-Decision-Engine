@@ -8,11 +8,12 @@ import {
   PAGE_REQUESTS_PER_READ,
   PageHostListError,
   pageReadOutcome,
+  pageLinkIssue,
   parsePageRequestCap,
   PROVIDER_HOST,
   validatePageHosts,
 } from "../../app/productionRun/networkGuardRules.js";
-import { ATTEMPTS_LEFT_NEEDED_FOR_A_STOP, attemptsLeft, gateTaskLines, tasksTooLowForAStop, pageReadJobs, parsePageRequestEvents } from "../../app/productionRun/pageReadReport.js";
+import { ATTEMPTS_LEFT_NEEDED_FOR_A_STOP, attemptsLeft, attributeFailedRead, lowAttemptCounts, lowAttemptTaskLines, unapprovableLines, gateTaskLines, tasksTooLowForAStop, pageReadJobs, parsePageRequestEvents } from "../../app/productionRun/pageReadReport.js";
 import { assertPageReadApproval } from "../../app/productionRun/arguments.js";
 import { LINKEDIN_DOMAINS } from "../../platform/security/index.js";
 import { redactor } from "../../app/productionRun/run.js";
@@ -364,5 +365,62 @@ describe("gate tasks of the page-read jobs", () => {
       "  job j2: no open task (the worker will seed one with a full budget)",
       "  job j3: open gate task t3 status=PENDING attempt_count=7 max_attempts=8 attempts left=1 (fewer than 3: a stop could end in a dead letter)",
     ]);
+  });
+});
+
+describe("failure attribution narrowed to the page-read jobs on the failing host", () => {
+  const running = (id: string, job: string | null) => ({ task_id: id, canonical_job_id: job, attempt_count: 2, max_attempts: 8 });
+  const scope = { jobIds: ["j1", "j2"], hostById: { j1: "a.example.test", j2: "b.example.test" }, host: "a.example.test" };
+
+  it("names one task when exactly one RUNNING gate task is a page-read job on the host, and counts the others", () => {
+    const result = attributeFailedRead([running("t1", "j1"), running("t2", "j2"), running("t3", "other"), running("t4", null)], scope);
+    expect(result.attribution).toBe("one gate task of a page-read job on this host was RUNNING");
+    expect(result.job_ids).toEqual(["j1"]);
+    expect(result.tasks.map((t) => t.task_id)).toEqual(["t1"]);
+    expect(result.other_running_gate_tasks_not_listed).toBe(3);
+  });
+
+  it("is ambiguous only when more than one remains, and says none when none does", () => {
+    expect(attributeFailedRead([running("t1", "j1"), running("t2", "j1")], scope).attribution).toBe("ambiguous: 2 gate tasks of page-read jobs on this host were RUNNING");
+    expect(attributeFailedRead([running("t2", "j2")], scope).attribution).toContain("no RUNNING gate task of a page-read job on this host found (1 other gate task(s) were RUNNING, not listed)");
+  });
+});
+
+describe("low-attempt tasks of the run's stages are warnings", () => {
+  const task = (id: string, type: string, count: number, max: number) => ({ task_id: id, task_type: type, canonical_job_id: "j1", status: "RUNNING", attempt_count: count, max_attempts: max });
+
+  it("counts by stage and lists each task with its attempts left", () => {
+    const tasks = [task("t1", "PUBLISH_EMBEDDING", 1, 3), task("t2", "ROUTE_LANE", 2, 3), task("t3", "PUBLISH_EMBEDDING", 2, 3)];
+    expect(lowAttemptCounts(tasks)).toEqual({ PUBLISH_EMBEDDING: 2, ROUTE_LANE: 1 });
+    const lines = lowAttemptTaskLines(tasks);
+    expect(lines[0]).toContain("WARNING");
+    expect(lines[0]).toContain("PUBLISH_EMBEDDING=2, ROUTE_LANE=1");
+    expect(lines[0]).not.toContain("refused while");
+    expect(lines[1]).toBe("    PUBLISH_EMBEDDING task t1 job j1 status=RUNNING attempt_count=1 max_attempts=3 attempts left=2");
+    expect(lowAttemptTaskLines([])).toEqual(["  other open tasks of the run's stages with fewer than 3 attempts left: none"]);
+  });
+});
+
+describe("links that --allow-page-hosts cannot approve", () => {
+  it.each([
+    ["https://jobs.example.test/p/1", null],
+    ["http://jobs.example.test/p/1", "http (not https)"],
+    ["https://jobs.example.test:8443/p", "port"],
+    ["https://user:pw@jobs.example.test/p", "credentials"],
+    ["https://jobs.example.test./p", "trailing dot"],
+    ["https://203.0.113.9/p", "IP address"],
+    ["https://[2001:db8::1]/p", "IP address"],
+    ["https://localhost/p", "not a plain host name"],
+    ["not a url", "not a URL"],
+  ])("%s -> %s", (link, issue) => {
+    expect(pageLinkIssue(link)).toBe(issue);
+  });
+
+  it("lists ids and reasons only, with a count by reason", () => {
+    expect(unapprovableLines({})).toEqual([]);
+    const lines = unapprovableLines({ a: "port", b: "port", c: "IP address" });
+    expect(lines[0]).toContain("not approvable: 3 job(s)");
+    expect(lines[0]).toContain("port=2, IP address=1");
+    expect(lines.slice(1)).toEqual(["    job a: port", "    job b: port", "    job c: IP address"]);
   });
 });

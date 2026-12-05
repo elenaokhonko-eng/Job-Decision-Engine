@@ -115,6 +115,9 @@ export function attributeFailedRead(
  * failed attempt when attemptNumber >= max_attempts (failPipelineTask). With c attempts used before the run, the run's
  * claim is attempt c+1 (the stop), the re-claim is attempt c+2, and a failure of that one dead-letters the task unless
  * c+2 < max_attempts, i.e. unless at least this many attempts are left (max_attempts - attempt_count).
+ * Only the page-read pass (scoped to the page-read jobs' versions, concurrency 1) can make a page read, so a page-read stop can
+ * interrupt only the task doing the read: an APPLY_HARD_GATES task of a page-read job. The refusal therefore applies to those
+ * tasks; any other open task with fewer than this many attempts left is a warning only.
  */
 export const ATTEMPTS_LEFT_NEEDED_FOR_A_STOP = 3;
 
@@ -162,11 +165,11 @@ export function lowAttemptCounts(tasks: readonly { readonly task_type: string }[
 
 const SHOWN_TASKS = 50;
 
-/** The plan's lines for open tasks of the run's stages with fewer than 3 attempts left: how many, by stage, and which. */
+/** WARNING lines for open tasks of the run's stages (other than the page-read jobs' gate tasks, which refuse) with fewer than 3 attempts left. */
 export function lowAttemptTaskLines(tasks: readonly LowAttemptTaskRow[]): string[] {
-  if (!tasks.length) return [`  open tasks of the run's stages with fewer than ${ATTEMPTS_LEFT_NEEDED_FOR_A_STOP} attempts left: none`];
+  if (!tasks.length) return [`  other open tasks of the run's stages with fewer than ${ATTEMPTS_LEFT_NEEDED_FOR_A_STOP} attempts left: none`];
   return [
-    `  open tasks of the run's stages with fewer than ${ATTEMPTS_LEFT_NEEDED_FOR_A_STOP} attempts left: ${tasks.length} (${Object.entries(lowAttemptCounts(tasks)).map(([type, count]) => `${type}=${count}`).join(", ")}); the run is refused while any exists`,
+    `  WARNING other open tasks of the run's stages with fewer than ${ATTEMPTS_LEFT_NEEDED_FOR_A_STOP} attempts left: ${tasks.length} (${Object.entries(lowAttemptCounts(tasks)).map(([type, count]) => `${type}=${count}`).join(", ")}); WARNING, not a refusal: a further stop could leave each one failure from dead-letter`,
     ...tasks.slice(0, SHOWN_TASKS).map((task) =>
       `    ${task.task_type} task ${task.task_id} job ${task.canonical_job_id ?? "none"} status=${task.status} attempt_count=${task.attempt_count} max_attempts=${task.max_attempts} attempts left=${attemptsLeft(task)}`),
     ...(tasks.length > SHOWN_TASKS ? [`    ... and ${tasks.length - SHOWN_TASKS} more`] : []),
