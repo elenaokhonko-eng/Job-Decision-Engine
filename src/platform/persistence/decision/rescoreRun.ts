@@ -292,3 +292,85 @@ export async function selectGatePageReadCandidates(
   );
   return rows as GatePageReadCandidate[];
 }
+
+export interface PageReadOutcome {
+  canonical_job_id: string;
+  /** Status and source of the newest stored work-mode enrichment of the job; null when it has none. */
+  enrichment_status: string | null;
+  enrichment_source_type: string | null;
+  /** The latest job version has a gate decision of the given gate version. */
+  has_current_gate_result: boolean;
+}
+
+/** Read only: what the work-mode reader stored for the given jobs (ids only; no link, quote or payload) and whether they have a current gate result. */
+export async function selectPageReadOutcomes(
+  db: Queryable,
+  workspaceId: string,
+  jobIds: readonly string[],
+  gateVersion: string,
+): Promise<PageReadOutcome[]> {
+  if (!jobIds.length) return [];
+  const { rows } = await db.query(
+    `SELECT job.id::text AS canonical_job_id,
+            enrichment.status AS enrichment_status, enrichment.source_type AS enrichment_source_type,
+            EXISTS (SELECT 1 FROM gate_decisions gate
+                     WHERE gate.workspace_id = job.workspace_id AND gate.job_version_id = job.latest_job_version_id
+                       AND gate.gate_version = $3) AS has_current_gate_result
+       FROM canonical_jobs job
+       LEFT JOIN LATERAL (
+         SELECT e.status, e.source_type FROM work_mode_enrichments e
+          WHERE e.workspace_id = job.workspace_id AND e.canonical_job_id = job.id
+          ORDER BY e.attempted_at DESC, e.id DESC LIMIT 1
+       ) enrichment ON TRUE
+      WHERE job.workspace_id = $1::uuid AND job.id = ANY($2::uuid[])
+      ORDER BY 1`,
+    [workspaceId, [...jobIds], gateVersion],
+  );
+  return rows as PageReadOutcome[];
+}
+
+export interface RunningGateTask {
+  task_id: string;
+  canonical_job_id: string | null;
+  attempt_count: number;
+  max_attempts: number;
+  lease_expires_at: string | null;
+  claimed_by: string | null;
+}
+
+/** Read only: APPLY_HARD_GATES tasks that are RUNNING, i.e. claimed and not finished (a stopped worker leaves its task so). Ids and counts only. */
+export async function selectRunningGateTasks(db: Queryable, workspaceId: string): Promise<RunningGateTask[]> {
+  const { rows } = await db.query(
+    `SELECT task.id::text AS task_id, version.canonical_job_id::text AS canonical_job_id, task.attempt_count, task.max_attempts,
+            task.lease_expires_at::text AS lease_expires_at, task.claimed_by
+       FROM pipeline_tasks task
+       LEFT JOIN job_versions version ON version.workspace_id = task.workspace_id AND version.id::text = task.payload->>'job_version_id'
+      WHERE task.workspace_id = $1::uuid AND task.task_type = 'APPLY_HARD_GATES' AND task.status = 'RUNNING'
+      ORDER BY task.updated_at DESC, task.id`,
+    [workspaceId],
+  );
+  return rows as RunningGateTask[];
+}
+
+export interface OpenGateTask {
+  canonical_job_id: string;
+  task_id: string;
+  status: string;
+  attempt_count: number;
+  max_attempts: number;
+}
+
+/** Read only: the open (PENDING, RUNNING or RETRY_WAIT) APPLY_HARD_GATES tasks of the latest version of the given jobs. Ids and counts only. */
+export async function selectOpenGateTasks(db: Queryable, workspaceId: string, jobIds: readonly string[]): Promise<OpenGateTask[]> {
+  if (!jobIds.length) return [];
+  const { rows } = await db.query(
+    `SELECT job.id::text AS canonical_job_id, task.id::text AS task_id, task.status, task.attempt_count, task.max_attempts
+       FROM canonical_jobs job
+       JOIN pipeline_tasks task ON task.workspace_id = job.workspace_id AND task.task_type = 'APPLY_HARD_GATES'
+        AND task.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT') AND task.payload->>'job_version_id' = job.latest_job_version_id::text
+      WHERE job.workspace_id = $1::uuid AND job.id = ANY($2::uuid[])
+      ORDER BY job.id, task.created_at, task.id`,
+    [workspaceId, [...jobIds]],
+  );
+  return rows as OpenGateTask[];
+}

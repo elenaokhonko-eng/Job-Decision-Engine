@@ -2,6 +2,7 @@
  * The fixed settings of the production run: the stages, limits and switches of the rehearsal of 29 November 2026
  * (embeddings only, quoted extraction off, AI held). Nothing here is taken from the caller's environment.
  */
+import { PAGE_HOSTS_ENV, PAGE_REQUEST_CAP_ENV } from "./networkGuardRules.js";
 
 export const BASE_TASK_TYPES = [
   "EXTRACT_DETERMINISTIC_REQUIREMENTS",
@@ -67,6 +68,8 @@ export interface WorkerEnvironmentInput {
   readonly includeNormalize: boolean;
   readonly deadLetterReportFile: string;
   readonly reconciliationReportFile: string;
+  /** Posting-page hosts the owner approved for this run (--allow-page-hosts) and the guard's request cap. */
+  readonly pageReads?: { readonly hosts: readonly string[]; readonly requestCap: number };
 }
 
 export function workerEnvironment(input: WorkerEnvironmentInput): Record<string, string> {
@@ -82,6 +85,10 @@ export function workerEnvironment(input: WorkerEnvironmentInput): Record<string,
     DATABASE_URL: input.databaseUrl,
     DATABASE_URL_UNPOOLED: input.directDatabaseUrl,
     GEMINI_API_KEY: input.providerKey,
+    // Only this command sets them: the caller's own values of these names are not inherited (not system variables).
+    ...(input.pageReads
+      ? { [PAGE_HOSTS_ENV]: input.pageReads.hosts.join(","), [PAGE_REQUEST_CAP_ENV]: String(input.pageReads.requestCap) }
+      : {}),
   };
 }
 

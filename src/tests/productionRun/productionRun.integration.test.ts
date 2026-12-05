@@ -7,6 +7,7 @@ import pg from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { runProductionRun, type RunDependencies } from "../../app/productionRun/run.js";
+import { claimPipelineTasks } from "../../tasks/pipelineTasks.js";
 import { KNOWN_PRODUCTION_BRANCH_ID } from "../../db/migrationTarget.js";
 import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
 import { STAGE1_3_STAGING_IDENTITY_EXPECTATIONS } from "../../db/stagingDatabaseIdentity.js";
@@ -648,5 +649,311 @@ describe.skipIf(skipReal)("production run on a database", () => {
       expect(fs.existsSync(callsFile) ? fs.readFileSync(callsFile, "utf8") : "").not.toContain("jobs.example.test");
       expect(result.text).not.toContain("jobs.example.test");
     }, 300_000);
+
+    describe("with approved posting-page hosts (--allow-page-hosts, --expect-page-reads)", () => {
+      /** Serves a synthetic posting page for the approved host and leaves everything else to the provider stub loaded before it. */
+      const pageServer = preload(`
+        import fs from "node:fs";
+        const prior = globalThis.fetch;
+        globalThis.fetch = async (input, init) => {
+          const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+          if (url.hostname !== "jobs.example.test") return prior(input, init);
+          fs.appendFileSync(${JSON.stringify(callsFile)}, "PAGE " + url.hostname + " " + (init?.method ?? "GET") + " " + init?.redirect + "\\n");
+          return new Response('<html><script type="application/ld+json">{"@type":"JobPosting","jobLocationType":"TELECOMMUTE"}</script></html>',
+            { status: 200, headers: { "content-type": "text/html" } });
+        };`);
+      let pageJob: StackJob;
+
+      // The earlier page-read test leaves its job waiting to be gated; this block names its own single job.
+      const retire = async () => {
+        await sql(`UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED'
+                    WHERE canonical_url LIKE 'https://jobs.example.test/%'`);
+        await sql(`UPDATE pipeline_tasks SET status = 'COMPLETED', repair_action = 'RECONCILED_SYNTHETIC'
+                    WHERE status IN ('PENDING', 'RUNNING', 'RETRY_WAIT') AND payload->>'job_version_id' IN
+                      (SELECT latest_job_version_id::text FROM canonical_jobs WHERE canonical_url LIKE 'https://jobs.example.test/%')`);
+      };
+
+      it("plans the host with its count, and refuses a wrong count, an extra host or a missing host before any worker starts", async () => {
+        await retire();
+        pageJob = await s().seedRoutableJob("approved-page", { workplaceType: "", location: "London" });
+        await sql(`UPDATE canonical_jobs SET workplace_type = NULL, canonical_url = 'https://Jobs.Example.Test/synthetic-approved-posting',
+            processing_state = 'RAW_STAGED', processing_status = 'RAW_STAGED', gate_decision = NULL WHERE id = $1`, [pageJob.canonicalJobId]);
+        const plan = await run(argv());
+        expect(plan.text).toContain("jobs whose gate run would ask for a posting page=1, of them due to be gated=1");
+        expect(plan.text).toContain("hosts of those jobs (for --allow-page-hosts=<hosts> --expect-page-reads=1): jobs.example.test=1");
+        expect(plan.text).not.toContain("synthetic-approved-posting");
+        const before = await snapshot();
+        const cases: Array<[string, string, string, string]> = [
+          ["a count that is too high", "jobs.example.test", "2", "--expect-page-reads=2 but 1 job(s) would ask for a posting page (hosts: jobs.example.test=1)."],
+          ["a count that is too low", "jobs.example.test", "1", ""],
+          ["an extra host", "jobs.example.test,more.example.test", "1", "extra [more.example.test], missing [none]"],
+          ["a missing host", "other.example.test", "1", "extra [other.example.test], missing [jobs.example.test]"],
+          ["a suffix lookalike of the host", "evil.jobs.example.test", "1", "extra [evil.jobs.example.test], missing [jobs.example.test]"],
+        ];
+        for (const [label, hosts, count, message] of cases.filter(([, , , text]) => text)) {
+          const dir = logDir();
+          const result = await run([...argv(), ...applying(dir, [`--allow-page-hosts=${hosts}`, `--expect-page-reads=${count}`])], { workerPreloads: [provider(false), pageServer] });
+          expect(result.code, label).toBe(2);
+          expect(result.text, label).toContain(`REFUSED: ${message.startsWith("--") ? "" : "--allow-page-hosts must equal the hosts of the page-read jobs: "}${message}`);
+          expect(passLogs(dir), label).toEqual([]);
+          expect(result.text).not.toContain("synthetic-approved-posting");
+        }
+        expect(await snapshot()).toEqual(before);
+      }, 300_000);
+
+      it("reads the approved page in the run, records it as normal evidence and counts it in the report", async () => {
+        fs.rmSync(callsFile, { force: true });
+        const dir = logDir();
+        const result = await run(
+          [...argv(), ...applying(dir, ["--allow-page-hosts=jobs.example.test", "--expect-page-reads=1"])],
+          { workerPreloads: [provider(false), pageServer] },
+        );
+        const logs = passLogs(dir).map((name) => fs.readFileSync(path.join(dir, name), "utf8").slice(-3000)).join("\n");
+        expect(result.code, `${result.text}\n${logs}`).toBe(0);
+        const done = report(dir);
+        expect(done).toMatchObject({ outcome: "DRAINED", reasons: [], new_dead_letter_ids: [] });
+        expect(done.page_reads).toEqual({
+          allowed_hosts: ["jobs.example.test"],
+          expected: 1,
+          requests_by_host: { "jobs.example.test": 1 },
+          request_outcomes: ["jobs.example.test n=1 200"],
+          jobs: [{
+            id: pageJob.canonicalJobId, host: "jobs.example.test", request_outcomes: ["200"], attribution: "unique host",
+            enrichment_status: "ENRICHED", enrichment_source_type: "CANONICAL_PAGE", has_current_gate_result: true, verdict: "read ok",
+          }],
+          read_error: null,
+        });
+        expect(result.text).toContain("page reads approved: hosts=jobs.example.test jobs=1");
+        expect(result.text).toContain(`${pageJob.canonicalJobId} host=jobs.example.test verdict=read ok requests=[200] (unique host) enrichment=ENRICHED source=CANONICAL_PAGE current gate result=true`);
+        const calls = fs.readFileSync(callsFile, "utf8");
+        expect(calls).toContain("PAGE jobs.example.test GET manual");
+        expect(calls).not.toMatch(/PAGE jobs\.example\.test GET (follow|undefined)/);
+        const stored = await sql(`SELECT status, source_type, workplace_type FROM work_mode_enrichments WHERE canonical_job_id = $1`, [pageJob.canonicalJobId]);
+        expect(stored).toEqual([{ status: "ENRICHED", source_type: "CANONICAL_PAGE", workplace_type: "REMOTE" }]);
+        expect(await sql(`SELECT 1 FROM gate_decisions WHERE job_version_id = $1`, [pageJob.jobVersionId])).not.toHaveLength(0);
+        // No path, title or employer anywhere the owner reads.
+        const everything = `${result.text}\n${files(dir).map((name) => fs.readFileSync(path.join(dir, name), "utf8")).join("\n")}`;
+        expect(everything).not.toContain("synthetic-approved-posting");
+        expect(everything).toMatch(/PAGE READ host=jobs\.example\.test n=1 outcome=200/);
+        await retire();
+      }, 300_000);
+
+      it("does not treat an approval as permission for another host: the same job on an unlisted host still stops the run", async () => {
+        await retire();
+        const job = await s().seedRoutableJob("approved-other", { workplaceType: "", location: "London" });
+        await sql(`UPDATE canonical_jobs SET workplace_type = NULL, canonical_url = 'https://jobs.example.test/synthetic-second',
+            processing_state = 'RAW_STAGED', processing_status = 'RAW_STAGED', gate_decision = NULL WHERE id = $1`, [job.canonicalJobId]);
+        const dir = logDir();
+        // The worker's guard allows the approved host only: a stub that redirects to another host would be blocked at the hop.
+        const redirecting = preload(`
+          const prior = globalThis.fetch;
+          globalThis.fetch = async (input, init) => {
+            const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+            if (url.hostname === "jobs.example.test") return new Response(null, { status: 302, headers: { location: "https://elsewhere.example.test/x" } });
+            return prior(input, init);
+          };`);
+        const result = await run([...argv(), ...applying(dir, ["--allow-page-hosts=jobs.example.test", "--expect-page-reads=1"])],
+          { workerPreloads: [provider(false), redirecting] });
+        expect(result.code).toBe(1);
+        expect(fs.readFileSync(path.join(dir, "pass_1.log"), "utf8")).toContain("NETWORK BLOCKED host=jobs.example.test page read failed: redirect blocked");
+        expect(report(dir).reasons.join()).toContain("STOPPED: page read failed (host jobs.example.test, redirect blocked)");
+        await retire();
+      }, 300_000);
+
+      // The guard ends the worker before the reader gets a response, so the gate's open transaction is rolled back.
+      const pagesByPath = preload(`
+        const prior = globalThis.fetch;
+        const stream = (error) => new ReadableStream({ pull(controller) { if (error) controller.error(new Error("synthetic body failure")); else controller.close(); } });
+        globalThis.fetch = async (input, init) => {
+          const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+          if (url.hostname !== "jobs.example.test") return prior(input, init);
+          const html = (body) => new Response(body, { status: 200, headers: { "content-type": "text/html" } });
+          switch (url.pathname) {
+            case "/remote": return html('<html><script type="application/ld+json">{"@type":"JobPosting","jobLocationType":"TELECOMMUTE"}</script></html>');
+            case "/nothing": return html("<html><body>A synthetic posting that says nothing about where it is done.</body></html>");
+            case "/http500": return new Response("no", { status: 500 });
+            case "/timeout": throw Object.assign(new Error("synthetic"), { name: "AbortError" });
+            case "/badbody": return new Response(stream(true), { status: 200 });
+            case "/unlisted": return new Response(null, { status: 302, headers: { location: "https://elsewhere.example.test/x" } });
+            default: return new Response("no", { status: 404 });
+          }
+        };`);
+      const TASK_CLAIM_FIELDS = ["status", "lease_id", "lease_expires_at", "heartbeat_at", "claimed_by", "attempt_count", "last_error", "updated_at"];
+      const withoutClaimFields = (row: Record<string, unknown>) =>
+        Object.fromEntries(Object.entries(row).filter(([key]) => !TASK_CLAIM_FIELDS.includes(key)));
+
+      async function seedPageJob(label: string, pagePath: string): Promise<StackJob> {
+        await retire();
+        const job = await s().seedRoutableJob(label, { workplaceType: "", location: "London" });
+        await sql(`UPDATE canonical_jobs SET workplace_type = NULL, canonical_url = $2,
+            processing_state = 'RAW_STAGED', processing_status = 'RAW_STAGED', gate_decision = NULL WHERE id = $1`,
+          [job.canonicalJobId, `https://jobs.example.test${pagePath}`]);
+        return job;
+      }
+      const gateTask = async (job: StackJob) =>
+        (await sql(`SELECT * FROM pipeline_tasks WHERE task_type = 'APPLY_HARD_GATES' AND payload->>'job_version_id' = $1`, [job.jobVersionId]));
+      const jobRows = async (job: StackJob) => ({
+        job: await sql(`SELECT * FROM canonical_jobs WHERE id = $1`, [job.canonicalJobId]),
+        version: await sql(`SELECT * FROM job_versions WHERE id = $1`, [job.jobVersionId]),
+        enrichments: await sql(`SELECT * FROM work_mode_enrichments WHERE canonical_job_id = $1`, [job.canonicalJobId]),
+        gates: await sql(`SELECT * FROM gate_decisions WHERE job_version_id = $1`, [job.jobVersionId]),
+      });
+
+      describe("a failed page read stops the run before anything is stored", () => {
+        it.each([
+          ["timeout", "/timeout", "timeout"],
+          ["an HTTP error", "/http500", "HTTP 500"],
+          ["a blocked redirect", "/unlisted", "redirect blocked"],
+          ["a body that fails to read", "/badbody", "body error"],
+        ])("%s: conditions 1 to 4 (no row stored, nothing written before the read, task re-runnable, report names job, host and reason)", async (_label, pagePath, reason) => {
+          const job = await seedPageJob(`failed-read-${reason.replace(/\W/g, "")}`, pagePath);
+          // The run's own seed creates the job's gate task: there is none before it.
+          expect(await gateTask(job)).toEqual([]);
+          const before = await snapshot();
+          const rowsBefore = await jobRows(job);
+          const dir = logDir();
+          const result = await run(
+            [...argv(), ...applying(dir, ["--allow-page-hosts=jobs.example.test", "--expect-page-reads=1"])],
+            { workerPreloads: [provider(false), pagesByPath] },
+          );
+          const passLog = fs.readFileSync(path.join(dir, "pass_1.log"), "utf8");
+          expect(result.code, `${result.text}\n${passLog.slice(-2000)}`).toBe(1);
+
+          // Condition 4: the report names the job, the host and the reason class, with a stop reason of its own.
+          const done = report(dir);
+          expect(done.outcome).toBe("STOPPED");
+          expect(done.reasons.join("|")).toContain(`STOPPED: page read failed (host jobs.example.test, ${reason})`);
+          expect(done.reasons.join("|")).not.toContain("a request other than the embedding request was blocked");
+          expect(done.page_read_failure).toMatchObject({
+            host: "jobs.example.test", reason, attribution: "one gate task was RUNNING", job_ids: [job.canonicalJobId],
+            tasks: [{ job_id: job.canonicalJobId, attempt: 1 }],
+          });
+          expect(result.text).toContain(`PAGE READ FAILED: host jobs.example.test, reason: ${reason}; one gate task was RUNNING; job ids: ${job.canonicalJobId}`);
+          expect(done.page_reads.jobs[0]).toMatchObject({ id: job.canonicalJobId, verdict: "not read", enrichment_status: null });
+
+          // Condition 1: nothing from the read was stored.
+          const rowsAfter = await jobRows(job);
+          expect(rowsAfter.enrichments).toEqual([]);
+          expect(rowsAfter.gates).toEqual([]);
+          // Condition 2: the job's rows are byte-identical, and so is every table but the task tables (the seed and the claim).
+          expect(rowsAfter).toEqual(rowsBefore);
+          const after = await snapshot();
+          const changed = Object.keys(after).filter((table) => after[table] !== before[table]).sort();
+          // Besides the task seed and claim, the worker's start stores workspace-level rows before it reaches any job (the preference
+          // context it resolves and the embedding-space seed): the same rows any pass writes, none of them about this job.
+          const WORKSPACE_LEVEL = ["embedding_spaces", "workspace_user_preference_context_revisions", "workspace_user_preference_contexts"];
+          expect(changed).toEqual(expect.arrayContaining(["pipeline_task_attempts", "pipeline_tasks"]));
+          expect(changed.filter((table) => !WORKSPACE_LEVEL.includes(table))).toEqual(["pipeline_task_attempts", "pipeline_tasks"]);
+
+          // Condition 3: the task is RUNNING with its lease, not finished and not dead-lettered; only its claim fields moved.
+          const [task] = await gateTask(job);
+          expect(task.status).toBe("RUNNING");
+          expect(new Date(task.lease_expires_at).getTime()).toBeGreaterThan(Date.now());
+          expect(task.attempt_count).toBe(1);
+          expect(task).toMatchObject({ completed_at: null });
+          expect(task.payload).toMatchObject({ job_version_id: job.jobVersionId });
+          expect(await sql(`SELECT 1 FROM pipeline_tasks WHERE id = $1 AND status IN ('DEAD_LETTER', 'COMPLETED')`, [task.id])).toEqual([]);
+
+          // It can be claimed again once its lease has expired, and that uses one more attempt.
+          await sql(`UPDATE pipeline_tasks SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1`, [task.id]);
+          const claimed = await claimPipelineTasks({ taskType: "APPLY_HARD_GATES", jobVersionIds: [job.jobVersionId] }, s().db, { context: s().ctx });
+          expect(claimed.map((claim) => claim.taskId)).toEqual([task.id]);
+          expect(claimed[0]!.attemptNumber).toBe(task.attempt_count + 1);
+          await retire();
+        }, 300_000);
+
+        it("running again repeats the page read with a fresh approval, and a task at max_attempts is still claimed (the attempt ceiling is the worker's)", async () => {
+          const job = await seedPageJob("failed-read-last-attempt", "/http500");
+          const args = (dir: string) => [...argv(), ...applying(dir, ["--allow-page-hosts=jobs.example.test", "--expect-page-reads=1"])];
+          const first = await run(args(logDir()), { workerPreloads: [provider(false), pagesByPath] });
+          expect(first.code, first.text).toBe(1);
+          const [stopped] = await gateTask(job);
+          expect(stopped).toMatchObject({ status: "RUNNING", attempt_count: 1 });
+          // The stop left a plan that still names the job: the read has not happened, so it must be approved again.
+          expect((await run(argv())).text).toContain("jobs whose gate run would ask for a posting page=1");
+          // Before the lease expires nothing can claim it: a second run claims nothing and makes no request.
+          const waiting = logDir();
+          const early = await run(args(waiting), { workerPreloads: [provider(false), pagesByPath] });
+          expect(passLogs(waiting).map((name) => fs.readFileSync(path.join(waiting, name), "utf8")).join("")).not.toContain("PAGE READ");
+          expect(early.text).not.toContain("PAGE READ FAILED");
+          // Once the lease has expired the second run claims the task (attempt 2), reads the page again and stops again.
+          await sql(`UPDATE pipeline_tasks SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1`, [stopped.id]);
+          const again = logDir();
+          const second = await run(args(again), { workerPreloads: [provider(false), pagesByPath] });
+          expect(second.code, second.text).toBe(1);
+          expect(report(again).page_read_failure).toMatchObject({ reason: "HTTP 500", job_ids: [job.canonicalJobId], tasks: [{ attempt: 2, max_attempts: stopped.max_attempts }] });
+          const [last] = await gateTask(job);
+          expect(last).toMatchObject({ status: "RUNNING", attempt_count: 2 });
+          // The claim has no attempt ceiling: a task already at max_attempts is claimed again as attempt max + 1, and the worker
+          // dead-letters a failure at or beyond max_attempts. This is why the run refuses tasks with fewer than 3 attempts left.
+          await sql(`UPDATE pipeline_tasks SET attempt_count = max_attempts, lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1`, [last.id]);
+          const claimed = await claimPipelineTasks({ taskType: "APPLY_HARD_GATES", jobVersionIds: [job.jobVersionId] }, s().db, { context: s().ctx });
+          expect(claimed).toHaveLength(1);
+          expect(claimed[0]!.attemptNumber).toBe(claimed[0]!.maxAttempts + 1);
+          await retire();
+        }, 600_000);
+
+        it("condition 6: the plan shows each page-read job's open gate task and attempts left; apply refuses below 3 left and starts at 3; no arguments change nothing", async () => {
+          const job = await seedPageJob("attempts-boundary", "/http500");
+          const noTask = await run(argv());
+          expect(noTask.text).toContain(`job ${job.canonicalJobId}: no open task (the worker will seed one with a full budget)`);
+          const args = (dir: string) => [...argv(), ...applying(dir, ["--allow-page-hosts=jobs.example.test", "--expect-page-reads=1"])];
+          // The first stop creates the task (attempt 1 of 8) and leaves it RUNNING.
+          expect((await run(args(logDir()), { workerPreloads: [provider(false), pagesByPath] })).code).toBe(1);
+          const [task] = await gateTask(job);
+          expect(task).toMatchObject({ status: "RUNNING", attempt_count: 1, max_attempts: 8 });
+          const plan = await run(argv());
+          expect(plan.text).toContain(`job ${job.canonicalJobId}: open gate task ${task.id} status=RUNNING attempt_count=1 max_attempts=8 attempts left=7`);
+          expect(plan.text).not.toContain("a stop could end");
+
+          const setAttempts = (used: number) => sql(`UPDATE pipeline_tasks SET attempt_count = $2, lease_expires_at = NOW() + INTERVAL '1 hour' WHERE id = $1`, [task.id, used]);
+          // 2 left: one stop and one re-claim leave no attempt for a failure of the re-claim, so the run does not start.
+          await setAttempts(6);
+          const lowPlan = await run(argv());
+          expect(lowPlan.text).toContain(`attempt_count=6 max_attempts=8 attempts left=2 (fewer than 3: a stop could end in a dead letter)`);
+          const refusedDir = logDir();
+          const refused = await run(args(refusedDir), { workerPreloads: [provider(false), pagesByPath] });
+          expect(refused.code).toBe(2);
+          expect(refused.text).toContain(`REFUSED: 1 open gate task(s) of the page-read jobs have fewer than 3 attempts left`);
+          expect(refused.text).toContain(`${task.id} (job ${job.canonicalJobId}, 2 left)`);
+          expect(passLogs(refusedDir)).toEqual([]);
+          expect(refused.text).not.toContain("jobs.example.test/");
+          // 3 left: it starts (the task's lease is still held, so nothing is claimed and no request is made).
+          await setAttempts(5);
+          const okDir = logDir();
+          const started = await run(args(okDir), { workerPreloads: [provider(false), pagesByPath] });
+          expect(started.text).not.toContain("REFUSED");
+          expect(passLogs(okDir)).not.toEqual([]);
+          expect(started.text).toContain("attempts left=3");
+          // Without the two arguments nothing changes: no task lines, no new refusal.
+          await setAttempts(7);
+          const plainDir = logDir();
+          const plain = await run([...argv(), ...applying(plainDir)], { workerPreloads: [provider(false), pagesByPath] });
+          expect(plain.text).not.toMatch(/open gate task|attempts left|REFUSED/);
+          await retire();
+        }, 600_000);
+
+        it("condition 5: a successful read is stored as normal evidence, with work mode found (ENRICHED) or not found (GENUINELY_UNKNOWN)", async () => {
+          for (const [pagePath, status, verdict, workplace] of [["/remote", "ENRICHED", "read ok", "REMOTE"], ["/nothing", "GENUINELY_UNKNOWN", "read ok", "UNKNOWN"]] as const) {
+            const job = await seedPageJob(`successful-read-${status.toLowerCase()}`, pagePath);
+            const dir = logDir();
+            const result = await run(
+              [...argv(), ...applying(dir, ["--allow-page-hosts=jobs.example.test", "--expect-page-reads=1"])],
+              { workerPreloads: [provider(false), pagesByPath] },
+            );
+            expect(result.code, `${result.text}\n${passLogs(dir).map((name) => fs.readFileSync(path.join(dir, name), "utf8").slice(-2000)).join("\n")}`).toBe(0);
+            expect(report(dir).page_read_failure).toBeNull();
+            expect(report(dir).page_reads.jobs).toEqual([expect.objectContaining({
+              id: job.canonicalJobId, enrichment_status: status, enrichment_source_type: "CANONICAL_PAGE", has_current_gate_result: true, verdict,
+              request_outcomes: ["200"],
+            })]);
+            expect(await sql(`SELECT status, source_type, workplace_type FROM work_mode_enrichments WHERE canonical_job_id = $1`, [job.canonicalJobId]))
+              .toEqual([{ status, source_type: "CANONICAL_PAGE", workplace_type: workplace }]);
+            expect(await sql(`SELECT 1 FROM gate_decisions WHERE job_version_id = $1`, [job.jobVersionId])).not.toHaveLength(0);
+            await retire();
+          }
+        }, 600_000);
+      });
+    });
   });
 });

@@ -5,11 +5,12 @@ import path from "node:path";
 import { resolveMigrationTarget, KNOWN_PRODUCTION_BRANCH_ID, MigrationTargetError, type ResolvedMigrationTarget } from "../../db/migrationTarget.js";
 import { requireReplayDatabaseUrl } from "../../reporting/replayGuard.js";
 import { ProductionRunRefusal } from "./checkout.js";
+import { PageHostListError, validatePageHosts } from "./networkGuardRules.js";
 
 const FLAGS = ["apply", "plan", "include-normalize", "confirm-production"] as const;
 const VALUES = [
   "target", "expect-branch", "commit", "confirm-workspace", "stage3-preferences", "lane-intent-preferences",
-  "rated-yes-file", "allow-reject-file", "log-dir", "max-passes",
+  "rated-yes-file", "allow-reject-file", "log-dir", "max-passes", "allow-page-hosts", "expect-page-reads",
 ] as const;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -37,6 +38,12 @@ export function assertPlainConnectionUrl(url: string, variable: string): void {
   }
 }
 
+/** The owner's approval of posting-page reads: the hosts and exactly how many jobs will be read. */
+export interface PageReadApproval {
+  readonly hosts: readonly string[];
+  readonly expected: number;
+}
+
 export interface RunArguments {
   readonly target: "replay" | "production";
   readonly apply: boolean;
@@ -49,6 +56,7 @@ export interface RunArguments {
   readonly allowRejectFile: string | null;
   readonly logDir: string | null;
   readonly maxPasses: number;
+  readonly pageReads: PageReadApproval | null;
   readonly database: ResolvedMigrationTarget;
 }
 
@@ -93,6 +101,23 @@ export function parseRunArguments(argv: readonly string[], env: Readonly<Record<
   if (apply && !logDir) throw new ProductionRunRefusal("--apply needs --log-dir=<private folder>.");
   const maxPasses = values.get("max-passes") ?? String(DEFAULT_MAX_PASSES);
   if (!/^[1-9]\d{0,2}$/.test(maxPasses)) throw new ProductionRunRefusal("--max-passes must be a whole number from 1 to 999.");
+
+  const hostsValue = values.get("allow-page-hosts");
+  const expectedValue = values.get("expect-page-reads");
+  if ((hostsValue === undefined) !== (expectedValue === undefined)) {
+    throw new ProductionRunRefusal("--allow-page-hosts and --expect-page-reads are given together or not at all.");
+  }
+  let pageReads: PageReadApproval | null = null;
+  if (hostsValue !== undefined && expectedValue !== undefined) {
+    if (!apply) throw new ProductionRunRefusal("--allow-page-hosts and --expect-page-reads are only valid with --apply.");
+    if (!/^[1-9]\d{0,3}$/.test(expectedValue)) throw new ProductionRunRefusal("--expect-page-reads must be a whole number from 1 to 9999.");
+    try {
+      pageReads = { hosts: validatePageHosts(hostsValue.split(",")), expected: Number(expectedValue) };
+    } catch (error) {
+      if (error instanceof PageHostListError) throw new ProductionRunRefusal(`--allow-page-hosts: ${error.message}`);
+      throw error;
+    }
+  }
 
   if (target === "replay") {
     if (flags.has("confirm-production") || values.has("confirm-workspace")) {
@@ -141,8 +166,28 @@ export function parseRunArguments(argv: readonly string[], env: Readonly<Record<
     allowRejectFile: values.has("allow-reject-file") ? path.resolve(values.get("allow-reject-file")!) : null,
     logDir: logDir ? path.resolve(logDir) : null,
     maxPasses: Number(maxPasses),
+    pageReads,
     database,
   };
+}
+
+const hostList = (hosts: Iterable<string>): string => [...hosts].sort().join(", ") || "none";
+
+/**
+ * The owner's approval against what the run would read: the count equals the number of page-read jobs and the hosts
+ * equal EXACTLY the hosts of their links (none extra, none missing). The text names counts and hosts only.
+ */
+export function assertPageReadApproval(approval: PageReadApproval, hostCounts: Readonly<Record<string, number>>): void {
+  const total = Object.values(hostCounts).reduce((sum, count) => sum + count, 0);
+  if (approval.expected !== total) {
+    throw new ProductionRunRefusal(`--expect-page-reads=${approval.expected} but ${total} job(s) would ask for a posting page (hosts: ${Object.entries(hostCounts).map(([host, count]) => `${host}=${count}`).join(", ") || "none"}).`);
+  }
+  const listed = new Set(approval.hosts);
+  const extra = approval.hosts.filter((host) => !(host in hostCounts));
+  const missing = Object.keys(hostCounts).filter((host) => !listed.has(host));
+  if (extra.length || missing.length) {
+    throw new ProductionRunRefusal(`--allow-page-hosts must equal the hosts of the page-read jobs: extra [${hostList(extra)}], missing [${hostList(missing)}].`);
+  }
 }
 
 /**
