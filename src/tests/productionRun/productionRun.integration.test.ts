@@ -872,6 +872,8 @@ describe.skipIf(skipReal)("production run on a database", () => {
           // The stop left a plan that still names the job: the read has not happened, so it must be approved again.
           expect((await run(argv())).text).toContain("jobs whose gate run would ask for a posting page=1");
           // Before the lease expires nothing can claim it: a second run claims nothing and makes no request.
+          // (The test holds the lease itself: a slow machine must not let it expire first.)
+          await sql(`UPDATE pipeline_tasks SET lease_expires_at = NOW() + INTERVAL '1 hour' WHERE id = $1`, [stopped.id]);
           const waiting = logDir();
           const early = await run(args(waiting), { workerPreloads: [provider(false), pagesByPath] });
           expect(passLogs(waiting).map((name) => fs.readFileSync(path.join(waiting, name), "utf8")).join("")).not.toContain("PAGE READ");
