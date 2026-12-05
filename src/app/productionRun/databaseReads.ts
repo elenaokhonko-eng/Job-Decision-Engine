@@ -20,7 +20,11 @@ import {
   selectDeadLetterTaskIds,
   selectGatePageReadCandidates,
   selectLeftBehindJobIds,
+  selectOpenGateTasks,
+  type OpenGateTask,
   selectPageReadOutcomes,
+  selectRunningGateTasks,
+  type RunningGateTask,
   type PageReadOutcome,
   selectProtectedHardRejectedIds,
   selectScoreHolders,
@@ -191,3 +195,11 @@ export function pageReadHostCounts(reads: Pick<GatePageReads, "all" | "hostById"
 /** Read only: for each page-read job, the stored work-mode enrichment's status and source, and whether it has a current gate result. */
 export const readPageReadOutcomes = (db: DecisionQueryable, workspaceId: string, jobIds: readonly string[]): Promise<PageReadOutcome[]> =>
   selectPageReadOutcomes(db, workspaceId, jobIds, GATE_VERSION);
+
+/** Read only: the RUNNING gate tasks, to name the job whose page read stopped the run. */
+export const readRunningGateTasks = (db: DecisionQueryable, workspaceId: string): Promise<RunningGateTask[]> =>
+  selectRunningGateTasks(db, workspaceId);
+
+/** Read only: the open gate task(s) of the page-read jobs, for the plan and for the refusal. */
+export const readOpenGateTasks = (db: DecisionQueryable, workspaceId: string, jobIds: readonly string[]): Promise<OpenGateTask[]> =>
+  selectOpenGateTasks(db, workspaceId, jobIds);

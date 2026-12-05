@@ -86,3 +86,47 @@ export function pageReadOutcome(result: { readonly status: number } | { readonly
   const name = result.error instanceof Error ? result.error.name : "";
   return `error ${/^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(name) ? name : "Error"}`;
 }
+
+/** The reader's own limit of redirect hops (src/platform/security/linkedInRequests.ts); a sixth 3xx makes it throw. */
+export const PAGE_REDIRECT_HOP_LIMIT = 5;
+const PAGE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+export type PageResponseVerdict =
+  /** A 2xx: the final response; the guard reads a clone of its body before it goes back to the reader. */
+  | { readonly kind: "final" }
+  /** A 3xx whose Location is an approved page read: only a hop, the next request is judged on its own. */
+  | { readonly kind: "hop"; readonly next: string }
+  /** The read failed: the run stops before the reader can store anything for the job. `reason` is the report's class. */
+  | { readonly kind: "failed"; readonly reason: string };
+
+/**
+ * Judges the response to an allowed page request. The reader follows redirects itself (one request per hop), so a 3xx
+ * with a Location that is itself an approved page read is a hop; any other 3xx (no Location, not http(s), a host that
+ * is not listed or LinkedIn, a sixth hop) and any non-2xx final status is a failed read.
+ */
+export function judgePageResponse(
+  requestUrl: URL,
+  status: number,
+  location: string | null,
+  hosts: ReadonlySet<string>,
+  priorHops: number,
+): PageResponseVerdict {
+  if (status >= 200 && status < 300) return { kind: "final" };
+  if (!PAGE_REDIRECT_STATUSES.has(status) || location === null) return { kind: "failed", reason: `HTTP ${status}` };
+  let next: URL;
+  try {
+    next = new URL(location, requestUrl);
+  } catch {
+    return { kind: "failed", reason: "redirect blocked" };
+  }
+  if (!isAllowedPageRead(next, "GET", hosts)) return { kind: "failed", reason: "redirect blocked" };
+  if (priorHops >= PAGE_REDIRECT_HOP_LIMIT) return { kind: "failed", reason: "redirect limit exceeded" };
+  return { kind: "hop", next: next.href };
+}
+
+/** The report's class for a request or a body read that threw: an abort or timeout, or a network or body error. */
+export function pageFailureReason(error: unknown, phase: "request" | "body"): string {
+  const name = error instanceof Error ? error.name : "";
+  if (name === "AbortError" || name === "TimeoutError") return "timeout";
+  return phase === "body" ? "body error" : "network error";
+}

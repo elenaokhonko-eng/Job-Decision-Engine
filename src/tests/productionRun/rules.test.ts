@@ -12,7 +12,7 @@ import {
   PROVIDER_HOST,
   validatePageHosts,
 } from "../../app/productionRun/networkGuardRules.js";
-import { pageReadJobs, parsePageRequestEvents } from "../../app/productionRun/pageReadReport.js";
+import { ATTEMPTS_LEFT_NEEDED_FOR_A_STOP, attemptsLeft, gateTaskLines, tasksTooLowForAStop, pageReadJobs, parsePageRequestEvents } from "../../app/productionRun/pageReadReport.js";
 import { assertPageReadApproval } from "../../app/productionRun/arguments.js";
 import { LINKEDIN_DOMAINS } from "../../platform/security/index.js";
 import { redactor } from "../../app/productionRun/run.js";
@@ -342,5 +342,26 @@ describe("page read outcomes and the verdict per job", () => {
       ["b", "read ok", "ambiguous: 2 jobs share this host"],
     ]);
     expect(result[0]!.request_outcomes).toEqual(["200", "404"]);
+  });
+});
+
+describe("gate tasks of the page-read jobs", () => {
+  const task = (id: string, attempt_count: number, max_attempts = 8, job = "j1") => ({ canonical_job_id: job, task_id: id, status: "PENDING", attempt_count, max_attempts });
+
+  it("needs 3 attempts left: the stop is one, the re-claim another, and a failure at max_attempts dead-letters", () => {
+    expect(ATTEMPTS_LEFT_NEEDED_FOR_A_STOP).toBe(3);
+    // c used before the run: stop = attempt c+1, re-claim = attempt c+2, whose failure is safe only when c+2 < max.
+    for (const [used, max, refused] of [[0, 8, false], [5, 8, false], [6, 8, true], [7, 8, true], [8, 8, true], [0, 3, false], [1, 3, true], [0, 2, true], [0, 1, true]] as const) {
+      expect(tasksTooLowForAStop([task("t", used, max)]).length > 0, `${used}/${max}`).toBe(refused);
+      expect(attemptsLeft(task("t", used, max))).toBe(max - used);
+    }
+  });
+
+  it("lists one line per job: its open task, or that the worker seeds one with a full budget", () => {
+    expect(gateTaskLines(["j1", "j2", "j3"], [task("t1", 1), task("t3", 7, 8, "j3")])).toEqual([
+      "  job j1: open gate task t1 status=PENDING attempt_count=1 max_attempts=8 attempts left=7",
+      "  job j2: no open task (the worker will seed one with a full budget)",
+      "  job j3: open gate task t3 status=PENDING attempt_count=7 max_attempts=8 attempts left=1 (fewer than 3: a stop could end in a dead letter)",
+    ]);
   });
 });

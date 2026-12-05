@@ -33,14 +33,16 @@ import {
   migrationFailures,
   pageReadHostCounts,
   readGatePageReads,
+  readOpenGateTasks,
   readPageReadOutcomes,
+  readRunningGateTasks,
   readPreflight,
   readStateSnapshot,
   readWorkspace,
   type StateSnapshot,
 } from "./databaseReads.js";
 import { PAGE_REQUESTS_PER_READ } from "./networkGuardRules.js";
-import { pageReadJobs, parsePageRequestEvents, type PageRequestEvent } from "./pageReadReport.js";
+import { attributeFailedRead, gateTaskLines, tasksTooLowForAStop, ATTEMPTS_LEFT_NEEDED_FOR_A_STOP, pageReadJobs, parsePageReadFailure, parsePageRequestEvents, type PageReadFailure, type PageRequestEvent } from "./pageReadReport.js";
 import { applyProcessSettings, taskTypesFor, workerEnvironment } from "./settings.js";
 
 export interface RunDependencies {
@@ -249,7 +251,8 @@ async function execute(
     const snapshot = await readStateSnapshot(db, context.workspaceId, { ratedYesIds, attemptsSince });
     const pageReads = await readGatePageReads(db, context);
     const ratedFound = await countRatedYesFound(db, context.workspaceId, ratedYesIds);
-    return { failures: preflight.failures, context, snapshot, attemptsSince, pageReads, ratedFound, facts: preflight.facts };
+    const gateTasks = await readOpenGateTasks(db, context.workspaceId, pageReads.all);
+    return { failures: preflight.failures, context, snapshot, attemptsSince, pageReads, ratedFound, facts: preflight.facts, gateTasks };
   });
 
   log(`mode=${args.apply ? "APPLY" : "PLAN"} target=${args.target} commit=${args.commit} stages=${taskTypes.join(",")}`);
@@ -266,6 +269,8 @@ async function execute(
     if (all.length) log(`  without --allow-page-hosts the network guard stops the run at such a request; first ids: ${(due.length ? due : all).slice(0, 10).join(",")}`);
     const hostCounts = pageReadHostCounts(start.pageReads);
     // Hosts only, and only in the plan: the owner copies them into --allow-page-hosts, with the count into --expect-page-reads.
+    // Ids and counts only. Not printed by an apply without the approval arguments, which is unchanged.
+    if (all.length && (!args.apply || args.pageReads)) for (const line of gateTaskLines(all, start.gateTasks)) log(line);
     if (all.length && !args.apply) {
       log(`  hosts of those jobs (for --allow-page-hosts=<hosts> --expect-page-reads=${all.length}): ${Object.entries(hostCounts).map(([host, count]) => `${host}=${count}`).join(", ")}`);
     }
@@ -276,7 +281,15 @@ async function execute(
     return 2;
   }
   // The owner's approval is checked before any worker starts, against the same read as the plan.
-  if (args.apply && args.pageReads) assertPageReadApproval(args.pageReads, pageReadHostCounts(start.pageReads!));
+  if (args.apply && args.pageReads) {
+    assertPageReadApproval(args.pageReads, pageReadHostCounts(start.pageReads!));
+    // A stop leaves the gate task RUNNING; its re-claim uses one more attempt. Refuse if that could end in a dead letter.
+    const low = tasksTooLowForAStop(start.gateTasks!);
+    if (low.length) {
+      throw new ProductionRunRefusal(
+        `${low.length} open gate task(s) of the page-read jobs have fewer than ${ATTEMPTS_LEFT_NEEDED_FOR_A_STOP} attempts left (a stop uses one, its re-claim another, and a failed attempt at max_attempts dead-letters): ${low.map((task) => `${task.task_id} (job ${task.canonical_job_id}, ${task.max_attempts - task.attempt_count} left)`).join(", ")}.`);
+    }
+  }
   log("preflight passed");
   if (args.apply && args.pageReads) log(`page reads approved: hosts=${args.pageReads.hosts.join(",")} jobs=${args.pageReads.expected}`);
   if (!args.apply) {
@@ -323,6 +336,7 @@ async function apply(
   let passes = 0;
   const pageRequests: Record<string, number> = {};
   const pageEvents: PageRequestEvent[] = [];
+  let pageFailure: PageReadFailure | null = null;
   const started = Date.now();
   log(stored ? `resuming after pass ${passNumber}: compared with the state before the first pass` : "starting; the state now is the baseline");
 
@@ -379,6 +393,14 @@ async function apply(
     log(`PASS ${passNumber} exit=${worker.exitCode ?? "ended"} claimed=${claimed} completed=${count("completed")} failed=${count("failed")} deadLettered=${count("deadLettered")} seconds=${Math.round((Date.now() - passStarted) / 1000)} ${rules}`);
 
     const workerReasons = workerStopReasons({ exitCode: worker.exitCode, summaryPrinted: summaryAt >= 0 });
+    const failedRead = parsePageReadFailure(workerLog);
+    if (failedRead) {
+      // A page read that failed ended the worker before the reader could store anything: its own stop reason, not the generic block.
+      pageFailure = failedRead;
+      const blocked = workerReasons.findIndex((reason) => reason.startsWith("a request other than the embedding request"));
+      if (blocked >= 0) workerReasons.splice(blocked, 1);
+      workerReasons.unshift(`STOPPED: page read failed (host ${failedRead.host}, ${failedRead.reason})`);
+    }
     if (workerLog.includes(LOCK_HELD_MARK)) workerReasons.push("another pipeline worker holds the lock (is a scheduled run active?)");
     try {
       await dependencies.afterWorker?.(passNumber);
@@ -410,6 +432,7 @@ async function apply(
     }
   }
 
+  const pageReadFailure = pageFailure ? await pageFailureReport(prepared, workspaceId, dependencies, pageFailure, pageEvents) : null;
   const pageReads = pageReadPlan ? await pageReadsReport(prepared, workspaceId, dependencies, pageReadPlan, pageRequests, pageEvents) : null;
   const { state } = snapshot;
   const baseRejected = new Set(baseline.state.protectedRejected);
@@ -430,10 +453,15 @@ async function apply(
     saved_or_yes_newly_rejected_ids: state.protectedRejected.filter((id) => !baseRejected.has(id)),
     new_dead_letter_ids: state.deadLetterIds.filter((id) => !baseDead.has(id)),
     page_reads: pageReads,
+    page_read_failure: pageReadFailure,
   };
   const reportName = `result_${new Date(started).toISOString().replace(/[:.]/g, "-")}.json`;
   writeJson(file(reportName), report);
   log(JSON.stringify(report, null, 2));
+  if (pageReadFailure) {
+    log(`PAGE READ FAILED: host ${pageReadFailure.host}, reason: ${pageReadFailure.reason}; ${pageReadFailure.attribution}; job ids: ${pageReadFailure.job_ids.join(",") || "none"}`);
+    log("  nothing was stored for it: its gate task is left RUNNING and can be claimed again after its lease expires; running again repeats the page read and needs a fresh --allow-page-hosts approval.");
+  }
   if (pageReads) {
     log(`page reads: approved hosts=${pageReads.allowed_hosts.join(",")} expected=${pageReads.expected} requests=${JSON.stringify(pageReads.requests_by_host)}`);
     if (pageReads.jobs) for (const job of pageReads.jobs) log(`  ${job.id} host=${job.host} verdict=${job.verdict} requests=[${job.request_outcomes.join("; ")}] (${job.attribution}) enrichment=${job.enrichment_status ?? "none"} source=${job.enrichment_source_type ?? "none"} current gate result=${job.has_current_gate_result}`);
@@ -476,6 +504,24 @@ async function pageReadsReport(
     return { ...base, jobs, read_error: null as string | null };
   } catch (error) {
     return { ...base, jobs: null, read_error: safeRefusal(error) as string | null };
+  }
+}
+
+/** The failed page read: host and reason class from the guard, the job from the RUNNING gate task(s) read after the worker stopped. */
+async function pageFailureReport(
+  prepared: Prepared,
+  workspaceId: string,
+  dependencies: RunDependencies,
+  failure: PageReadFailure,
+  events: readonly PageRequestEvent[],
+) {
+  const last = events.at(-1);
+  const base = { host: failure.host, reason: failure.reason, last_page_read_line: last ? `host=${last.host} n=${last.n} outcome=${last.outcome}` : null };
+  try {
+    const tasks = await read(prepared.args, prepared.connection, dependencies, (db) => readRunningGateTasks(db, workspaceId));
+    return { ...base, ...attributeFailedRead(tasks) };
+  } catch (error) {
+    return { ...base, attribution: `the running gate tasks could not be read (${safeRefusal(error)})`, job_ids: [] as string[], tasks: [] as ReturnType<typeof attributeFailedRead>["tasks"] };
   }
 }
 
