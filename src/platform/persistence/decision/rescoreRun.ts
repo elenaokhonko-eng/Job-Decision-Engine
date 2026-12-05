@@ -292,3 +292,39 @@ export async function selectGatePageReadCandidates(
   );
   return rows as GatePageReadCandidate[];
 }
+
+export interface PageReadOutcome {
+  canonical_job_id: string;
+  /** Status and source of the newest stored work-mode enrichment of the job; null when it has none. */
+  enrichment_status: string | null;
+  enrichment_source_type: string | null;
+  /** The latest job version has a gate decision of the given gate version. */
+  has_current_gate_result: boolean;
+}
+
+/** Read only: what the work-mode reader stored for the given jobs (ids only; no link, quote or payload) and whether they have a current gate result. */
+export async function selectPageReadOutcomes(
+  db: Queryable,
+  workspaceId: string,
+  jobIds: readonly string[],
+  gateVersion: string,
+): Promise<PageReadOutcome[]> {
+  if (!jobIds.length) return [];
+  const { rows } = await db.query(
+    `SELECT job.id::text AS canonical_job_id,
+            enrichment.status AS enrichment_status, enrichment.source_type AS enrichment_source_type,
+            EXISTS (SELECT 1 FROM gate_decisions gate
+                     WHERE gate.workspace_id = job.workspace_id AND gate.job_version_id = job.latest_job_version_id
+                       AND gate.gate_version = $3) AS has_current_gate_result
+       FROM canonical_jobs job
+       LEFT JOIN LATERAL (
+         SELECT e.status, e.source_type FROM work_mode_enrichments e
+          WHERE e.workspace_id = job.workspace_id AND e.canonical_job_id = job.id
+          ORDER BY e.attempted_at DESC, e.id DESC LIMIT 1
+       ) enrichment ON TRUE
+      WHERE job.workspace_id = $1::uuid AND job.id = ANY($2::uuid[])
+      ORDER BY 1`,
+    [workspaceId, [...jobIds], gateVersion],
+  );
+  return rows as PageReadOutcome[];
+}

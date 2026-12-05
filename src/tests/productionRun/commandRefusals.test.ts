@@ -45,6 +45,12 @@ describe("command line", () => {
     return "accepted";
   };
 
+  it("accepts page hosts and a count with --apply, lowercased", () => {
+    expect(parseRunArguments(base({ "log-dir": temp, "allow-page-hosts": "Pages.Example.Test, jobs.example.test", "expect-page-reads": "5" }, ["--apply"]), env))
+      .toMatchObject({ apply: true, pageReads: { hosts: ["pages.example.test", "jobs.example.test"], expected: 5 } });
+    expect(parseRunArguments(base({ "log-dir": temp }, ["--apply"]), env)).toMatchObject({ pageReads: null });
+  });
+
   it("accepts a complete replay plan", () => {
     expect(parseRunArguments(base(), env)).toMatchObject({ target: "replay", apply: false, includeNormalize: false, maxPasses: 60 });
   });
@@ -67,6 +73,13 @@ describe("command line", () => {
     ["a flag given twice", base({}, ["--target=production"]), "given twice"],
     ["production flags on a replay", base({}, ["--confirm-production"]), "belong to --target production"],
     ["zero passes", base({ "max-passes": "0" }), "--max-passes"],
+    ["page hosts without --apply", base({ "allow-page-hosts": "pages.example.test", "expect-page-reads": "1" }), "only valid with --apply"],
+    ["page hosts without the count", base({ "log-dir": temp, "allow-page-hosts": "pages.example.test" }, ["--apply"]), "together or not at all"],
+    ["the count without page hosts", base({ "log-dir": temp, "expect-page-reads": "1" }, ["--apply"]), "together or not at all"],
+    ["a zero page-read count", base({ "log-dir": temp, "allow-page-hosts": "pages.example.test", "expect-page-reads": "0" }, ["--apply"]), "--expect-page-reads"],
+    ["a count that is no number", base({ "log-dir": temp, "allow-page-hosts": "pages.example.test", "expect-page-reads": "two" }, ["--apply"]), "--expect-page-reads"],
+    ["LinkedIn among the page hosts", base({ "log-dir": temp, "allow-page-hosts": "pages.example.test,www.linkedin.com", "expect-page-reads": "1" }, ["--apply"]), "LinkedIn host"],
+    ["an IP address among the page hosts", base({ "log-dir": temp, "allow-page-hosts": "127.0.0.1", "expect-page-reads": "1" }, ["--apply"]), "not a plain DNS name"],
   ])("refuses %s", (_label, argv, message) => {
     expect(refusal(argv)).toContain(message);
   });
@@ -259,6 +272,148 @@ describe("network guard in a process", () => {
     expect(done.status, done.stderr).toBe(97);
     expect(done.stderr).toContain(`NETWORK BLOCKED`);
     expect(done.stderr).toContain(message);
+    expect(done.stdout).not.toMatch(/REACHED|CARRIED ON/);
+  }, 60_000);
+});
+
+describe("network guard with approved page hosts, in a process", () => {
+  // The stub stands where the network is. It answers a path "/moved" with a redirect to the host in the query.
+  const stub = write("page-stub.mjs", `globalThis.fetch = async (input, init) => {
+    const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+    process.stdout.write("REACHED " + url.hostname + " " + (init?.method ?? "GET") + " redirect=" + init?.redirect + "\\n");
+    if (url.pathname === "/boom") { const error = new TypeError("secret message with /private/path"); throw error; }
+    if (url.pathname === "/missing") return new Response("no", { status: 404 });
+    if (url.pathname === "/moved") return new Response(null, { status: 302, headers: { location: url.searchParams.get("to") } });
+    return new Response("<html></html>");
+  };`);
+  const guard = pathToFileURL(path.join(CHECKOUT_ROOT, "src", "app", "productionRun", "networkGuard.ts")).href;
+  const reader = pathToFileURL(path.join(CHECKOUT_ROOT, "src", "platform", "security", "linkedInRequests.ts")).href;
+  const attempt = (code: string, settings: Record<string, string> = {}) => {
+    const script = write("page-attempt.mjs", code);
+    return spawnSync(process.execPath, ["--import", "tsx", "--import", pathToFileURL(stub).href, "--import", guard, script], {
+      cwd: CHECKOUT_ROOT, encoding: "utf8", env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, ...settings },
+    });
+  };
+  const approved = { JDE_RUN_GUARD_PAGE_HOSTS: "pages.example.test,news.example.test", JDE_RUN_GUARD_PAGE_REQUEST_CAP: "12" };
+  const carryOn = (code: string) => `try { ${code} } catch {} process.stdout.write("CARRIED ON");`;
+
+  it("lets an approved page read through with redirects kept manual, and prints the host and count only", () => {
+    const done = attempt(`await fetch("https://pages.example.test/some/path?token=abc", { redirect: "manual" });
+      await fetch("https://news.example.test/other", { redirect: "error" });
+      await fetch("https://pages.example.test/third");
+      await fetch("https://pages.example.test/fourth", { redirect: "follow" });`, approved);
+    expect(done.status, done.stderr).toBe(0);
+    expect(done.stdout).toContain("REACHED pages.example.test GET redirect=manual");
+    expect(done.stdout).toContain("REACHED news.example.test GET redirect=error");
+    // No redirect mode, or "follow", becomes "manual": the guard never lets a request follow a redirect itself.
+    expect(done.stdout.match(/redirect=manual/g)).toHaveLength(3);
+    expect(done.stdout).not.toContain("redirect=follow");
+    expect(done.stdout).not.toContain("redirect=undefined");
+    expect(done.stderr.trim().split(/\r?\n/)).toEqual([
+      "PAGE READ host=pages.example.test n=1 outcome=200", "PAGE READ host=news.example.test n=2 outcome=200",
+      "PAGE READ host=pages.example.test n=3 outcome=200", "PAGE READ host=pages.example.test n=4 outcome=200",
+    ]);
+    expect(done.stderr).not.toMatch(/some|path|token/);
+  }, 60_000);
+
+  it("logs the outcome of each request after it settles: status, redirect status, or error class without its message", () => {
+    const done = attempt(`await fetch("https://pages.example.test/missing?secret-path");
+      await fetch("https://pages.example.test/moved?to=" + encodeURIComponent("https://news.example.test/x"), { redirect: "manual" });
+      try { await fetch("https://news.example.test/boom?secret-path"); } catch (error) { process.stdout.write("CAUGHT " + error.name + "\\n"); }`, approved);
+    expect(done.status, done.stderr).toBe(0);
+    expect(done.stdout).toContain("CAUGHT TypeError");
+    expect(done.stderr.trim().split(/\r?\n/)).toEqual([
+      "PAGE READ host=pages.example.test n=1 outcome=404",
+      "PAGE READ host=pages.example.test n=2 outcome=redirect 302",
+      "PAGE READ host=news.example.test n=3 outcome=error TypeError",
+    ]);
+    expect(done.stderr).not.toMatch(/secret|private|boom|missing/);
+  }, 60_000);
+
+  it("follows a redirect to another listed host through the reader, each hop passing the guard", () => {
+    const done = attempt(`import { fetchRefusingLinkedIn } from ${JSON.stringify(reader)};
+      const response = await fetchRefusingLinkedIn("https://pages.example.test/moved?to=" + encodeURIComponent("https://news.example.test/final"));
+      process.stdout.write("STATUS " + response.status + "\\n");`, approved);
+    expect(done.status, done.stderr).toBe(0);
+    expect(done.stdout).toContain("STATUS 200");
+    expect(done.stderr).toContain("PAGE READ host=news.example.test n=2 outcome=200");
+    expect(done.stderr).toContain("PAGE READ host=pages.example.test n=1 outcome=redirect 302");
+  }, 60_000);
+
+  it.each([
+    ["an unlisted host", "https://other.example.test/moved-to"],
+    ["a lookalike of a listed host", "https://evilnews.example.test/x"],
+    ["a suffix lookalike", "https://news.example.test.example.org/x"],
+    ["LinkedIn", "https://www.linkedin.com/jobs/view/1"],
+  ])("blocks a redirect hop to %s with 97", (_label, target) => {
+    const done = attempt(carryOn(`
+      const { fetchRefusingLinkedIn } = await import(${JSON.stringify(reader)});
+      await fetchRefusingLinkedIn("https://pages.example.test/moved?to=" + encodeURIComponent(${JSON.stringify(target)}));`), approved);
+    if (target.includes("linkedin")) {
+      // The reader itself refuses before a request: nothing was sent, nothing to block.
+      expect(done.stdout).toContain("CARRIED ON");
+      expect(done.stdout).not.toContain("REACHED www.linkedin.com");
+      return;
+    }
+    expect(done.status, done.stderr).toBe(97);
+    expect(done.stdout).not.toContain("CARRIED ON");
+    expect(done.stderr).toContain("NETWORK BLOCKED host=");
+    expect(done.stdout).not.toMatch(/REACHED (other|evilnews|news\.example\.test\.example\.org)/);
+  }, 60_000);
+
+  it("blocks with 97 on the request beyond the cap", () => {
+    const done = attempt(carryOn(`for (let i = 0; i < 4; i += 1) await fetch("https://pages.example.test/" + i);`),
+      { ...approved, JDE_RUN_GUARD_PAGE_REQUEST_CAP: "3" });
+    expect(done.status, done.stderr).toBe(97);
+    expect(done.stdout.match(/REACHED/g)).toHaveLength(3);
+    expect(done.stderr).toContain("page request cap of 3 exceeded host=pages.example.test");
+    expect(done.stdout).not.toContain("CARRIED ON");
+  }, 60_000);
+
+  it.each([
+    ["POST to an approved host", `await fetch("https://pages.example.test/", { method: "POST", body: "{}" });`],
+    ["a request with credentials", `await fetch("https://user:pass@pages.example.test/");`],
+    ["a request with a port", `await fetch("https://pages.example.test:8443/");`],
+    ["an unlisted host", `await fetch("https://other.example.test/");`],
+    ["a suffix lookalike", `await fetch("https://pages.example.test.example.org/");`],
+    ["node http to an approved host", `import http from "node:http"; http.get("http://pages.example.test/");`],
+    ["a generative call", `await fetch("https://generativelanguage.googleapis.com/v1beta/models/x:generateContent", { method: "POST" });`],
+  ])("still blocks %s with 97", (_label, code) => {
+    const done = attempt(code.startsWith("await") ? carryOn(code) : code, approved);
+    expect(done.status, done.stderr).toBe(97);
+    expect(done.stderr).toContain("NETWORK BLOCKED");
+    expect(done.stdout).not.toMatch(/REACHED|CARRIED ON/);
+  }, 60_000);
+
+  it("keeps the embedding rule with page hosts set", () => {
+    const done = attempt(`await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent", { method: "POST", body: "{}" });`, approved);
+    expect(done.status, done.stderr).toBe(0);
+    expect(done.stdout).toContain("REACHED generativelanguage.googleapis.com POST redirect=error");
+    expect(done.stderr).not.toContain("PAGE READ");
+  }, 60_000);
+
+  it.each([
+    ["LinkedIn in the list", { JDE_RUN_GUARD_PAGE_HOSTS: "pages.example.test,www.linkedin.com", JDE_RUN_GUARD_PAGE_REQUEST_CAP: "6" }],
+    ["lnkd.in in the list", { JDE_RUN_GUARD_PAGE_HOSTS: "lnkd.in", JDE_RUN_GUARD_PAGE_REQUEST_CAP: "6" }],
+    ["an IP address in the list", { JDE_RUN_GUARD_PAGE_HOSTS: "127.0.0.1", JDE_RUN_GUARD_PAGE_REQUEST_CAP: "6" }],
+    ["localhost in the list", { JDE_RUN_GUARD_PAGE_HOSTS: "localhost", JDE_RUN_GUARD_PAGE_REQUEST_CAP: "6" }],
+    ["the provider host in the list", { JDE_RUN_GUARD_PAGE_HOSTS: "generativelanguage.googleapis.com", JDE_RUN_GUARD_PAGE_REQUEST_CAP: "6" }],
+    ["an empty list", { JDE_RUN_GUARD_PAGE_HOSTS: "", JDE_RUN_GUARD_PAGE_REQUEST_CAP: "6" }],
+    ["hosts without a cap", { JDE_RUN_GUARD_PAGE_HOSTS: "pages.example.test" }],
+    ["a cap without hosts", { JDE_RUN_GUARD_PAGE_REQUEST_CAP: "6" }],
+    ["a cap that is no number", { JDE_RUN_GUARD_PAGE_HOSTS: "pages.example.test", JDE_RUN_GUARD_PAGE_REQUEST_CAP: "many" }],
+    ["a zero cap", { JDE_RUN_GUARD_PAGE_HOSTS: "pages.example.test", JDE_RUN_GUARD_PAGE_REQUEST_CAP: "0" }],
+  ])("blocks at install with 97 on %s, before any request", (_label, settings) => {
+    const done = attempt(`process.stdout.write("SCRIPT RAN");`, settings);
+    expect(done.status, done.stderr).toBe(97);
+    expect(done.stderr).toContain("NETWORK BLOCKED page-read settings invalid");
+    expect(done.stdout).not.toContain("SCRIPT RAN");
+  }, 60_000);
+
+  it("blocks any page read as before when neither variable is set", () => {
+    const done = attempt(carryOn(`await fetch("https://pages.example.test/");`));
+    expect(done.status, done.stderr).toBe(97);
+    expect(done.stderr).toContain("NETWORK BLOCKED host=pages.example.test");
     expect(done.stdout).not.toMatch(/REACHED|CARRIED ON/);
   }, 60_000);
 });

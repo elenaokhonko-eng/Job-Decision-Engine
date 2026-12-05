@@ -1,6 +1,20 @@
 import { describe, expect, it } from "vitest";
 
-import { allowedEmbeddingPaths, GUARD_EXIT_CODE, isAllowedRequest } from "../../app/productionRun/networkGuardRules.js";
+import {
+  allowedEmbeddingPaths,
+  GUARD_EXIT_CODE,
+  isAllowedPageRead,
+  isAllowedRequest,
+  PAGE_REQUESTS_PER_READ,
+  PageHostListError,
+  pageReadOutcome,
+  parsePageRequestCap,
+  PROVIDER_HOST,
+  validatePageHosts,
+} from "../../app/productionRun/networkGuardRules.js";
+import { pageReadJobs, parsePageRequestEvents } from "../../app/productionRun/pageReadReport.js";
+import { assertPageReadApproval } from "../../app/productionRun/arguments.js";
+import { LINKEDIN_DOMAINS } from "../../platform/security/index.js";
 import { redactor } from "../../app/productionRun/run.js";
 import { applyProcessSettings, taskTypesFor, workerEnvironment } from "../../app/productionRun/settings.js";
 import {
@@ -159,5 +173,174 @@ describe("worker settings", () => {
     const redact = redactor(["postgres://someone:pass-word@db.example.invalid/x", "the-provider-key"]);
     const text = redact("at db.example.invalid with pass-word and the-provider-key, postgres://other:p@h/d");
     expect(text).toBe("at <hidden> with <hidden> and <hidden>, <url>");
+  });
+});
+
+describe("page host rules of the network guard", () => {
+  const hosts = new Set(validatePageHosts(["news.example.test", "Jobs.Example.Test"]));
+
+  it("lowercases and de-duplicates a valid list", () => {
+    expect(validatePageHosts([" News.Example.Test ", "news.example.test", "a-b.example.test"])).toEqual(["news.example.test", "a-b.example.test"]);
+  });
+
+  it.each([
+    ["https://news.example.test/a/b?c=d", "GET", true],
+    ["http://news.example.test/", "get", true],
+    ["https://jobs.example.test/", "GET", true],
+    ["https://news.example.test:443/", "GET", true],
+    ["https://evilnews.example.test/", "GET", false],
+    ["https://news.example.test.example.org/", "GET", false],
+    ["https://evil.news.example.test/", "GET", false],
+    ["https://example.test/", "GET", false],
+    ["https://news.example.test./", "GET", false],
+    ["https://news.example.test@evil.example.test/", "GET", false],
+    ["https://user:pass@news.example.test/", "GET", false],
+    ["https://user@news.example.test/", "GET", false],
+    ["https://news.example.test:8443/", "GET", false],
+    ["http://news.example.test:8080/", "GET", false],
+    ["https://news.example.test/", "POST", false],
+    ["https://news.example.test/", "HEAD", false],
+    ["ftp://news.example.test/", "GET", false],
+    ["https://news.example.test.evil.test/", "GET", false],
+  ])("%s %s allowed=%s", (url, method, allowed) => {
+    expect(isAllowedPageRead(new URL(url), method, hosts)).toBe(allowed);
+  });
+
+  it("never lets a listed page host take the embedding provider's place", () => {
+    expect(isAllowedRequest(new URL("https://news.example.test/v1beta/models/gemini-embedding-001:embedContent"), "POST",
+      allowedEmbeddingPaths("gemini-embedding-001"))).toBe(false);
+  });
+
+  it.each([
+    ["an empty list", []],
+    ["an empty entry", [""]],
+    ["linkedin.com", ["linkedin.com"]],
+    ["www.linkedin.com", ["www.linkedin.com"]],
+    ["a deep LinkedIn subdomain", ["a.b.linkedin.com"]],
+    ["linkedin.cn", ["www.linkedin.cn"]],
+    ["lnkd.in", ["lnkd.in"]],
+    ["a lnkd.in subdomain", ["x.lnkd.in"]],
+    ["the LinkedIn CDN", ["media.licdn.com"]],
+    ["LinkedIn in capitals", ["WWW.LinkedIn.COM"]],
+    ["LinkedIn with a trailing dot", ["www.linkedin.com."]],
+    ["an IPv4 address", ["192.168.0.1"]],
+    ["a public IPv4 address", ["8.8.8.8"]],
+    ["an IPv6 address", ["[::1]"]],
+    ["a bare IPv6 address", ["::1"]],
+    ["localhost", ["localhost"]],
+    ["a loopback address", ["127.0.0.1"]],
+    ["a dotless name", ["intranet"]],
+    ["the provider host", [PROVIDER_HOST]],
+    ["a scheme", ["https://news.example.test"]],
+    ["a port", ["news.example.test:8080"]],
+    ["a path", ["news.example.test/jobs"]],
+    ["a wildcard", ["*.example.test"]],
+    ["a leading dot", [".example.test"]],
+    ["a space", ["news example.test"]],
+    ["credentials", ["user@news.example.test"]],
+    ["a trailing dot", ["news.example.test."]],
+    ["a valid host next to a bad one", ["news.example.test", "linkedin.com"]],
+  ])("refuses %s in the list", (_label, list) => {
+    expect(() => validatePageHosts(list)).toThrow(PageHostListError);
+  });
+
+  it("refuses every LinkedIn domain and subdomain of the one list of LinkedIn hosts, and names no entry", () => {
+    for (const domain of LINKEDIN_DOMAINS) {
+      for (const host of [domain, `www.${domain}`, `a.b.${domain}`, domain.toUpperCase()]) {
+        expect(() => validatePageHosts([host]), host).toThrow(/LinkedIn/);
+        try { validatePageHosts([host]); } catch (error) { expect((error as Error).message).not.toContain(domain); }
+      }
+    }
+  });
+
+  it("accepts a loopback host only when a test passes the explicit option", () => {
+    expect(() => validatePageHosts(["127.0.0.1"])).toThrow();
+    expect(validatePageHosts(["127.0.0.1", "localhost"], { allowLoopbackForTest: true })).toEqual(["127.0.0.1", "localhost"]);
+    // The option does not open anything else.
+    expect(() => validatePageHosts(["10.0.0.1"], { allowLoopbackForTest: true })).toThrow();
+    expect(() => validatePageHosts(["www.linkedin.com"], { allowLoopbackForTest: true })).toThrow();
+  });
+
+  it("parses the request cap", () => {
+    expect(parsePageRequestCap("30")).toBe(30);
+    expect(PAGE_REQUESTS_PER_READ).toBe(6);
+    for (const bad of ["", "0", "-1", "1.5", "abc", "007", "6001", "1e3", " 5"]) expect(() => parsePageRequestCap(bad), bad).toThrow(PageHostListError);
+  });
+});
+
+describe("approval of page reads against the plan", () => {
+  const counts = { "news.example.test": 2, "jobs.example.test": 1 };
+  const refusal = (hosts: string[], expected: number, found: Record<string, number> = counts) => {
+    try { assertPageReadApproval({ hosts, expected }, found); } catch (error) { return (error as Error).message; }
+    return "accepted";
+  };
+
+  it("accepts exactly the planned count and hosts", () => {
+    expect(refusal(["jobs.example.test", "news.example.test"], 3)).toBe("accepted");
+  });
+
+  it("refuses a count mismatch, naming counts and hosts only", () => {
+    expect(refusal(["jobs.example.test", "news.example.test"], 2)).toBe(
+      "--expect-page-reads=2 but 3 job(s) would ask for a posting page (hosts: news.example.test=2, jobs.example.test=1).");
+    expect(refusal(["jobs.example.test"], 1, {})).toContain("0 job(s)");
+  });
+
+  it("refuses an extra host and a missing host", () => {
+    expect(refusal(["jobs.example.test", "news.example.test", "more.example.test"], 3)).toContain("extra [more.example.test], missing [none]");
+    expect(refusal(["news.example.test"], 3)).toContain("extra [none], missing [jobs.example.test]");
+    expect(refusal(["other.example.test"], 3)).toContain("extra [other.example.test], missing [jobs.example.test, news.example.test]");
+  });
+});
+
+describe("page read outcomes and the verdict per job", () => {
+  it("describes a settled request without a path or message", () => {
+    expect(pageReadOutcome({ status: 200 })).toBe("200");
+    expect(pageReadOutcome({ status: 404 })).toBe("404");
+    expect(pageReadOutcome({ status: 302 })).toBe("redirect 302");
+    expect(pageReadOutcome({ error: new TypeError("https://x.test/private/path") })).toBe("error TypeError");
+    expect(pageReadOutcome({ error: Object.assign(new Error("m"), { name: "bad name with /path" }) })).toBe("error Error");
+    expect(pageReadOutcome({ error: "a string" })).toBe("error Error");
+  });
+
+  it("parses the guard's lines in order and ignores other lines", () => {
+    expect(parsePageRequestEvents("noise\nPAGE READ host=a.example.test n=1 outcome=200\r\nPAGE READ host=b.example.test n=2 outcome=redirect 302\nPAGE READ host=b.example.test n=3 outcome=error TypeError\nPAGE READ host=c.example.test n=4\n"))
+      .toEqual([
+        { host: "a.example.test", n: 1, outcome: "200" },
+        { host: "b.example.test", n: 2, outcome: "redirect 302" },
+        { host: "b.example.test", n: 3, outcome: "error TypeError" },
+      ]);
+  });
+
+  const job = (id: string, host: string, status: string | null, source: string | null = "CANONICAL_PAGE") =>
+    ({ id, host, enrichment_status: status, enrichment_source_type: source, has_current_gate_result: true });
+  const ev = (host: string, ...outcomes: string[]) => outcomes.map((outcome, i) => ({ host, n: i + 1, outcome }));
+  const verdicts = (jobs: ReturnType<typeof job>[], events: ReturnType<typeof ev>) => Object.fromEntries(pageReadJobs(jobs, events).map((j) => [j.id, j.verdict]));
+
+  it("read ok: a final 2xx with ENRICHED, or with GENUINELY_UNKNOWN (page read, no work mode found)", () => {
+    expect(verdicts([job("a", "h1.example.test", "ENRICHED"), job("b", "h2.example.test", "GENUINELY_UNKNOWN")],
+      [...ev("h1.example.test", "200"), ...ev("h2.example.test", "200")])).toEqual({ a: "read ok", b: "read ok" });
+  });
+
+  it("read failed, stored as unknown: a non-2xx, an error or an unfollowed redirect with an unknown or assumed row", () => {
+    expect(verdicts([
+      job("a", "h1.example.test", "GENUINELY_UNKNOWN"), job("b", "h2.example.test", "ASSUMED_HYBRID"),
+      job("c", "h3.example.test", "GENUINELY_UNKNOWN"), job("d", "h4.example.test", "FAILED"),
+    ], [...ev("h1.example.test", "404"), ...ev("h2.example.test", "error AbortError"), ...ev("h3.example.test", "redirect 302"), ...ev("h4.example.test", "500")]))
+      .toEqual({ a: "read failed, stored as unknown", b: "read failed, stored as unknown", c: "read failed, stored as unknown", d: "read failed, stored as unknown" });
+  });
+
+  it("not read: no stored row, or no request seen for the host, or a row from another source", () => {
+    expect(verdicts([job("a", "h1.example.test", null), job("b", "h2.example.test", "GENUINELY_UNKNOWN"), job("c", "h3.example.test", "ENRICHED", "STORED_DESCRIPTION")],
+      ev("h3.example.test", "200"))).toEqual({ a: "not read", b: "not read", c: "not read" });
+  });
+
+  it("says so when two jobs share a host and the outcome cannot be assigned, instead of guessing", () => {
+    const result = pageReadJobs([job("a", "h.example.test", "GENUINELY_UNKNOWN"), job("b", "h.example.test", "ENRICHED")], ev("h.example.test", "200", "404"));
+    expect(result.map((j) => [j.id, j.verdict, j.attribution])).toEqual([
+      ["a", "outcome not attributable", "ambiguous: 2 jobs share this host"],
+      // A stored ENRICHED page row proves a read whatever the order of requests.
+      ["b", "read ok", "ambiguous: 2 jobs share this host"],
+    ]);
+    expect(result[0]!.request_outcomes).toEqual(["200", "404"]);
   });
 });

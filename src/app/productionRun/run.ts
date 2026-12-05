@@ -26,17 +26,21 @@ import {
 import { withReadOnlySession } from "../../platform/persistence/index.js";
 import { selectDatabaseTime, type DecisionQueryable } from "../../platform/persistence/decision/index.js";
 import { requireApprovedReplayTarget } from "../../reporting/replayGuard.js";
-import { parseRunArguments, readIdList, type RunArguments } from "./arguments.js";
+import { assertPageReadApproval, parseRunArguments, readIdList, type PageReadApproval, type RunArguments } from "./arguments.js";
 import { assertCheckoutAtCommit, assertNoEnvFiles, assertPrivateFolder, CHECKOUT_ROOT, ProductionRunRefusal } from "./checkout.js";
 import {
   countRatedYesFound,
   migrationFailures,
+  pageReadHostCounts,
   readGatePageReads,
+  readPageReadOutcomes,
   readPreflight,
   readStateSnapshot,
   readWorkspace,
   type StateSnapshot,
 } from "./databaseReads.js";
+import { PAGE_REQUESTS_PER_READ } from "./networkGuardRules.js";
+import { pageReadJobs, parsePageRequestEvents, type PageRequestEvent } from "./pageReadReport.js";
 import { applyProcessSettings, taskTypesFor, workerEnvironment } from "./settings.js";
 
 export interface RunDependencies {
@@ -259,19 +263,28 @@ async function execute(
     log(`passing the gate with no match or decision and no open task=${leftBehind.length}`);
     const { all, due } = start.pageReads;
     log(`jobs whose gate run would ask for a posting page=${all.length}, of them due to be gated=${due.length}`);
-    if (all.length) log(`  the network guard stops the run at such a request; first ids: ${(due.length ? due : all).slice(0, 10).join(",")}`);
+    if (all.length) log(`  without --allow-page-hosts the network guard stops the run at such a request; first ids: ${(due.length ? due : all).slice(0, 10).join(",")}`);
+    const hostCounts = pageReadHostCounts(start.pageReads);
+    // Hosts only, and only in the plan: the owner copies them into --allow-page-hosts, with the count into --expect-page-reads.
+    if (all.length && !args.apply) {
+      log(`  hosts of those jobs (for --allow-page-hosts=<hosts> --expect-page-reads=${all.length}): ${Object.entries(hostCounts).map(([host, count]) => `${host}=${count}`).join(", ")}`);
+    }
   }
   if (start.failures.length) {
     for (const failure of start.failures) log(`PREFLIGHT FAILED: ${failure}`);
     log("REFUSED: preflight failed; nothing was written.");
     return 2;
   }
+  // The owner's approval is checked before any worker starts, against the same read as the plan.
+  if (args.apply && args.pageReads) assertPageReadApproval(args.pageReads, pageReadHostCounts(start.pageReads!));
   log("preflight passed");
+  if (args.apply && args.pageReads) log(`page reads approved: hosts=${args.pageReads.hosts.join(",")} jobs=${args.pageReads.expected}`);
   if (!args.apply) {
     log("PLAN only: nothing was written. Add --apply and --log-dir=<private folder> to run.");
     return 0;
   }
-  return apply(prepared, env, start.context.workspaceId, start.snapshot!, start.attemptsSince!, root, dependencies);
+  const pageReadPlan = args.pageReads ? { approval: args.pageReads, jobIds: [...start.pageReads!.all], hostById: start.pageReads!.hostById } : null;
+  return apply(prepared, env, start.context.workspaceId, start.snapshot!, start.attemptsSince!, root, dependencies, pageReadPlan);
 }
 
 async function apply(
@@ -282,6 +295,7 @@ async function apply(
   attemptsSince: string,
   root: string,
   dependencies: RunDependencies,
+  pageReadPlan: { readonly approval: PageReadApproval; readonly jobIds: readonly string[]; readonly hostById: Readonly<Record<string, string>> } | null,
 ): Promise<0 | 1> {
   const { args, connection, ratedYesIds, allowedRejects, providerKey } = prepared;
   const log = dependencies.log ?? console.log;
@@ -307,6 +321,8 @@ async function apply(
   let outcome: "DRAINED" | "STOPPED" | "STOP_FILE" | "MAX_PASSES" = "MAX_PASSES";
   let reasons: string[] = [];
   let passes = 0;
+  const pageRequests: Record<string, number> = {};
+  const pageEvents: PageRequestEvent[] = [];
   const started = Date.now();
   log(stored ? `resuming after pass ${passNumber}: compared with the state before the first pass` : "starting; the state now is the baseline");
 
@@ -344,6 +360,7 @@ async function apply(
         includeNormalize: args.includeNormalize,
         deadLetterReportFile: file("dead_letter_health.json"),
         reconciliationReportFile: file("task_reconciliation.json"),
+        pageReads: pageReadPlan ? { hosts: pageReadPlan.approval.hosts, requestCap: pageReadPlan.approval.expected * PAGE_REQUESTS_PER_READ } : undefined,
       }),
       dependencies.workerPreloads ?? [],
       dependencies.passTimeoutMs ?? PASS_TIMEOUT_MS,
@@ -351,6 +368,10 @@ async function apply(
     const workerLog = redact(worker.log);
     // Raw worker output may name jobs: it stays in the private folder and is never printed.
     fs.writeFileSync(file(`pass_${passNumber}.log`), workerLog, "utf8");
+    for (const event of parsePageRequestEvents(workerLog)) {
+      pageEvents.push(event);
+      pageRequests[event.host] = (pageRequests[event.host] ?? 0) + 1;
+    }
     const summaryAt = workerLog.indexOf(SUMMARY_MARK);
     const count = (key: string) => Number(summaryAt < 0 ? NaN : workerLog.slice(summaryAt).match(new RegExp(`"${key}": (\\d+)`))?.[1] ?? NaN);
     const claimed = count("claimed");
@@ -389,6 +410,7 @@ async function apply(
     }
   }
 
+  const pageReads = pageReadPlan ? await pageReadsReport(prepared, workspaceId, dependencies, pageReadPlan, pageRequests, pageEvents) : null;
   const { state } = snapshot;
   const baseRejected = new Set(baseline.state.protectedRejected);
   const baseDead = new Set(baseline.state.deadLetterIds);
@@ -407,13 +429,54 @@ async function apply(
     left_behind: { count: snapshot.leftBehind.length, ids: snapshot.leftBehind },
     saved_or_yes_newly_rejected_ids: state.protectedRejected.filter((id) => !baseRejected.has(id)),
     new_dead_letter_ids: state.deadLetterIds.filter((id) => !baseDead.has(id)),
+    page_reads: pageReads,
   };
   const reportName = `result_${new Date(started).toISOString().replace(/[:.]/g, "-")}.json`;
   writeJson(file(reportName), report);
   log(JSON.stringify(report, null, 2));
+  if (pageReads) {
+    log(`page reads: approved hosts=${pageReads.allowed_hosts.join(",")} expected=${pageReads.expected} requests=${JSON.stringify(pageReads.requests_by_host)}`);
+    if (pageReads.jobs) for (const job of pageReads.jobs) log(`  ${job.id} host=${job.host} verdict=${job.verdict} requests=[${job.request_outcomes.join("; ")}] (${job.attribution}) enrichment=${job.enrichment_status ?? "none"} source=${job.enrichment_source_type ?? "none"} current gate result=${job.has_current_gate_result}`);
+    else log(`  the stored results could not be read: ${pageReads.read_error}`);
+  }
   log(`report: ${reportName} in the log folder`);
   if (outcome === "STOP_FILE") log("Paused. Delete the STOP file and run the same command to continue.");
   return outcome === "DRAINED" ? 0 : 1;
+}
+
+/**
+ * The page_reads section of the report: what the owner approved, the requests the guard counted (from the pass logs, host
+ * only), and, read again read-only, what the work-mode reader stored for each approved job. Ids and statuses, no link.
+ * A stored status other than ENRICHED (FAILED, GENUINELY_UNKNOWN, an assumed fallback) shows a read that did not give a work mode.
+ */
+async function pageReadsReport(
+  prepared: Prepared,
+  workspaceId: string,
+  dependencies: RunDependencies,
+  plan: { readonly approval: PageReadApproval; readonly jobIds: readonly string[]; readonly hostById: Readonly<Record<string, string>> },
+  requests: Readonly<Record<string, number>>,
+  events: readonly PageRequestEvent[],
+) {
+  const base = {
+    allowed_hosts: [...plan.approval.hosts],
+    expected: plan.approval.expected,
+    requests_by_host: Object.fromEntries(Object.entries(requests).sort(([a], [b]) => a.localeCompare(b))),
+    request_outcomes: events.map((event) => `${event.host} n=${event.n} ${event.outcome}`),
+  };
+  try {
+    const rows = await read(prepared.args, prepared.connection, dependencies, (db) => readPageReadOutcomes(db, workspaceId, plan.jobIds));
+    const byId = new Map(rows.map((row) => [row.canonical_job_id, row]));
+    const jobs = pageReadJobs(plan.jobIds.map((id) => ({
+      id,
+      host: plan.hostById[id]!,
+      enrichment_status: byId.get(id)?.enrichment_status ?? null,
+      enrichment_source_type: byId.get(id)?.enrichment_source_type ?? null,
+      has_current_gate_result: byId.get(id)?.has_current_gate_result ?? false,
+    })), events);
+    return { ...base, jobs, read_error: null as string | null };
+  } catch (error) {
+    return { ...base, jobs: null, read_error: safeRefusal(error) as string | null };
+  }
 }
 
 const safeRefusal = (error: unknown): string => (error instanceof ProductionRunRefusal ? error.message : safeErrorText(error));

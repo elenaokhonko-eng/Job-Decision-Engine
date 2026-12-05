@@ -20,6 +20,8 @@ import {
   selectDeadLetterTaskIds,
   selectGatePageReadCandidates,
   selectLeftBehindJobIds,
+  selectPageReadOutcomes,
+  type PageReadOutcome,
   selectProtectedHardRejectedIds,
   selectScoreHolders,
   type DecisionQueryable,
@@ -153,19 +155,39 @@ const requestablePage = (link: string): boolean => {
   }
 };
 
+export interface GatePageReads {
+  all: string[];
+  due: string[];
+  /** The host (lowercase) of each job's link in `all`, for the owner's approval of hosts. Never the path. */
+  hostById: Record<string, string>;
+}
+
 /**
  * Jobs for which a gate run would ask for the posting page to read the work mode, by the work-mode reader's own
- * read-only preview (no request, no write). The run's network guard stops such a request, and the run with it.
+ * read-only preview (no request, no write). Unless the owner approved the hosts (--allow-page-hosts), the run's network guard stops such a request, and the run with it.
  */
-export async function readGatePageReads(db: DecisionQueryable, context: WorkspaceContext): Promise<{ all: string[]; due: string[] }> {
+export async function readGatePageReads(db: DecisionQueryable, context: WorkspaceContext): Promise<GatePageReads> {
   const all: string[] = [];
   const due: string[] = [];
+  const hostById: Record<string, string> = {};
   for (const job of await selectGatePageReadCandidates(db, context.workspaceId, GATE_VERSION)) {
     if (normalizeWorkMode(job.workplace_type) !== "UNKNOWN" || !requestablePage(job.canonical_url)) continue;
     const preview = await enrichWorkModeIfNeeded(queryOnly(db), context, job, { readOnly: true });
     if (preview.fetch_skipped !== true) continue;
     all.push(job.canonical_job_id);
+    hostById[job.canonical_job_id] = new URL(job.canonical_url.trim()).hostname.toLowerCase();
     if (job.gate_due) due.push(job.canonical_job_id);
   }
-  return { all, due };
+  return { all, due, hostById };
 }
+
+/** The hosts of the page-read jobs with the number of jobs on each. */
+export function pageReadHostCounts(reads: Pick<GatePageReads, "all" | "hostById">): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const id of reads.all) counts[reads.hostById[id]!] = (counts[reads.hostById[id]!] ?? 0) + 1;
+  return Object.fromEntries(Object.entries(counts).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+/** Read only: for each page-read job, the stored work-mode enrichment's status and source, and whether it has a current gate result. */
+export const readPageReadOutcomes = (db: DecisionQueryable, workspaceId: string, jobIds: readonly string[]): Promise<PageReadOutcome[]> =>
+  selectPageReadOutcomes(db, workspaceId, jobIds, GATE_VERSION);

@@ -648,5 +648,116 @@ describe.skipIf(skipReal)("production run on a database", () => {
       expect(fs.existsSync(callsFile) ? fs.readFileSync(callsFile, "utf8") : "").not.toContain("jobs.example.test");
       expect(result.text).not.toContain("jobs.example.test");
     }, 300_000);
+
+    describe("with approved posting-page hosts (--allow-page-hosts, --expect-page-reads)", () => {
+      /** Serves a synthetic posting page for the approved host and leaves everything else to the provider stub loaded before it. */
+      const pageServer = preload(`
+        import fs from "node:fs";
+        const prior = globalThis.fetch;
+        globalThis.fetch = async (input, init) => {
+          const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+          if (url.hostname !== "jobs.example.test") return prior(input, init);
+          fs.appendFileSync(${JSON.stringify(callsFile)}, "PAGE " + url.hostname + " " + (init?.method ?? "GET") + " " + init?.redirect + "\\n");
+          return new Response('<html><script type="application/ld+json">{"@type":"JobPosting","jobLocationType":"TELECOMMUTE"}</script></html>',
+            { status: 200, headers: { "content-type": "text/html" } });
+        };`);
+      let pageJob: StackJob;
+
+      // The earlier page-read test leaves its job waiting to be gated; this block names its own single job.
+      const retire = async () => {
+        await sql(`UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED'
+                    WHERE canonical_url LIKE 'https://jobs.example.test/%'`);
+        await sql(`UPDATE pipeline_tasks SET status = 'COMPLETED', repair_action = 'RECONCILED_SYNTHETIC'
+                    WHERE status IN ('PENDING', 'RUNNING', 'RETRY_WAIT') AND payload->>'job_version_id' IN
+                      (SELECT latest_job_version_id::text FROM canonical_jobs WHERE canonical_url LIKE 'https://jobs.example.test/%')`);
+      };
+
+      it("plans the host with its count, and refuses a wrong count, an extra host or a missing host before any worker starts", async () => {
+        await retire();
+        pageJob = await s().seedRoutableJob("approved-page", { workplaceType: "", location: "London" });
+        await sql(`UPDATE canonical_jobs SET workplace_type = NULL, canonical_url = 'https://Jobs.Example.Test/synthetic-approved-posting',
+            processing_state = 'RAW_STAGED', processing_status = 'RAW_STAGED', gate_decision = NULL WHERE id = $1`, [pageJob.canonicalJobId]);
+        const plan = await run(argv());
+        expect(plan.text).toContain("jobs whose gate run would ask for a posting page=1, of them due to be gated=1");
+        expect(plan.text).toContain("hosts of those jobs (for --allow-page-hosts=<hosts> --expect-page-reads=1): jobs.example.test=1");
+        expect(plan.text).not.toContain("synthetic-approved-posting");
+        const before = await snapshot();
+        const cases: Array<[string, string, string, string]> = [
+          ["a count that is too high", "jobs.example.test", "2", "--expect-page-reads=2 but 1 job(s) would ask for a posting page (hosts: jobs.example.test=1)."],
+          ["a count that is too low", "jobs.example.test", "1", ""],
+          ["an extra host", "jobs.example.test,more.example.test", "1", "extra [more.example.test], missing [none]"],
+          ["a missing host", "other.example.test", "1", "extra [other.example.test], missing [jobs.example.test]"],
+          ["a suffix lookalike of the host", "evil.jobs.example.test", "1", "extra [evil.jobs.example.test], missing [jobs.example.test]"],
+        ];
+        for (const [label, hosts, count, message] of cases.filter(([, , , text]) => text)) {
+          const dir = logDir();
+          const result = await run([...argv(), ...applying(dir, [`--allow-page-hosts=${hosts}`, `--expect-page-reads=${count}`])], { workerPreloads: [provider(false), pageServer] });
+          expect(result.code, label).toBe(2);
+          expect(result.text, label).toContain(`REFUSED: ${message.startsWith("--") ? "" : "--allow-page-hosts must equal the hosts of the page-read jobs: "}${message}`);
+          expect(passLogs(dir), label).toEqual([]);
+          expect(result.text).not.toContain("synthetic-approved-posting");
+        }
+        expect(await snapshot()).toEqual(before);
+      }, 300_000);
+
+      it("reads the approved page in the run, records it as normal evidence and counts it in the report", async () => {
+        fs.rmSync(callsFile, { force: true });
+        const dir = logDir();
+        const result = await run(
+          [...argv(), ...applying(dir, ["--allow-page-hosts=jobs.example.test", "--expect-page-reads=1"])],
+          { workerPreloads: [provider(false), pageServer] },
+        );
+        const logs = passLogs(dir).map((name) => fs.readFileSync(path.join(dir, name), "utf8").slice(-3000)).join("\n");
+        expect(result.code, `${result.text}\n${logs}`).toBe(0);
+        const done = report(dir);
+        expect(done).toMatchObject({ outcome: "DRAINED", reasons: [], new_dead_letter_ids: [] });
+        expect(done.page_reads).toEqual({
+          allowed_hosts: ["jobs.example.test"],
+          expected: 1,
+          requests_by_host: { "jobs.example.test": 1 },
+          request_outcomes: ["jobs.example.test n=1 200"],
+          jobs: [{
+            id: pageJob.canonicalJobId, host: "jobs.example.test", request_outcomes: ["200"], attribution: "unique host",
+            enrichment_status: "ENRICHED", enrichment_source_type: "CANONICAL_PAGE", has_current_gate_result: true, verdict: "read ok",
+          }],
+          read_error: null,
+        });
+        expect(result.text).toContain("page reads approved: hosts=jobs.example.test jobs=1");
+        expect(result.text).toContain(`${pageJob.canonicalJobId} host=jobs.example.test verdict=read ok requests=[200] (unique host) enrichment=ENRICHED source=CANONICAL_PAGE current gate result=true`);
+        const calls = fs.readFileSync(callsFile, "utf8");
+        expect(calls).toContain("PAGE jobs.example.test GET manual");
+        expect(calls).not.toMatch(/PAGE jobs\.example\.test GET (follow|undefined)/);
+        const stored = await sql(`SELECT status, source_type, workplace_type FROM work_mode_enrichments WHERE canonical_job_id = $1`, [pageJob.canonicalJobId]);
+        expect(stored).toEqual([{ status: "ENRICHED", source_type: "CANONICAL_PAGE", workplace_type: "REMOTE" }]);
+        expect(await sql(`SELECT 1 FROM gate_decisions WHERE job_version_id = $1`, [pageJob.jobVersionId])).not.toHaveLength(0);
+        // No path, title or employer anywhere the owner reads.
+        const everything = `${result.text}\n${files(dir).map((name) => fs.readFileSync(path.join(dir, name), "utf8")).join("\n")}`;
+        expect(everything).not.toContain("synthetic-approved-posting");
+        expect(everything).toMatch(/PAGE READ host=jobs\.example\.test n=1 outcome=200/);
+        await retire();
+      }, 300_000);
+
+      it("does not treat an approval as permission for another host: the same job on an unlisted host still stops the run", async () => {
+        await retire();
+        const job = await s().seedRoutableJob("approved-other", { workplaceType: "", location: "London" });
+        await sql(`UPDATE canonical_jobs SET workplace_type = NULL, canonical_url = 'https://jobs.example.test/synthetic-second',
+            processing_state = 'RAW_STAGED', processing_status = 'RAW_STAGED', gate_decision = NULL WHERE id = $1`, [job.canonicalJobId]);
+        const dir = logDir();
+        // The worker's guard allows the approved host only: a stub that redirects to another host would be blocked at the hop.
+        const redirecting = preload(`
+          const prior = globalThis.fetch;
+          globalThis.fetch = async (input, init) => {
+            const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+            if (url.hostname === "jobs.example.test") return new Response(null, { status: 302, headers: { location: "https://elsewhere.example.test/x" } });
+            return prior(input, init);
+          };`);
+        const result = await run([...argv(), ...applying(dir, ["--allow-page-hosts=jobs.example.test", "--expect-page-reads=1"])],
+          { workerPreloads: [provider(false), redirecting] });
+        expect(result.code).toBe(1);
+        expect(fs.readFileSync(path.join(dir, "pass_1.log"), "utf8")).toContain("NETWORK BLOCKED host=elsewhere.example.test");
+        expect(report(dir).reasons.join()).toContain("a request other than the embedding request was blocked");
+        await retire();
+      }, 300_000);
+    });
   });
 });
