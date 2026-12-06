@@ -30,6 +30,7 @@ import {
   type JobSupportRetryAllResult,
 } from "../contracts/jobStatus.js";
 import { classifyDescriptionQuality } from "../pipeline/descriptionQuality.js";
+import { countedAttempts } from "../platform/orchestration/index.js";
 import { replayDeadLetterPipelineTask } from "../tasks/pipelineTasks.js";
 import { seedRecoverablePipelineTasks } from "../tasks/stageTaskWorker.js";
 import type { WorkspaceContext } from "../workspace/context.js";
@@ -102,17 +103,22 @@ interface ActionEffect {
 async function retryDeadLetters(client: Queryable, ctx: WorkspaceContext, issue: JobSupportIssueRow): Promise<ActionEffect> {
   const retried: string[] = [];
   for (const taskId of issue.task_ids) {
-    const { rows } = await client.query<{ attempt_count: number; status: string }>(
-      `SELECT attempt_count, status FROM pipeline_tasks
+    const { rows } = await client.query<{ attempt_count: number; status: string; waited_attempts: number }>(
+      `SELECT attempt_count, status,
+              (SELECT COUNT(*)::int FROM pipeline_task_attempts waited
+                WHERE waited.task_id = pipeline_tasks.id AND waited.status = 'BLOCKED'
+                  AND waited.attempt_number <= pipeline_tasks.attempt_count) AS waited_attempts
+       FROM pipeline_tasks
        WHERE workspace_id = $1 AND id = $2::uuid
-       FOR UPDATE`,
+       FOR UPDATE OF pipeline_tasks`,
       [ctx.workspaceId, taskId],
     );
     const task = rows[0];
     if (!task || task.status !== "DEAD_LETTER") continue;
     const replay = await replayDeadLetterPipelineTask({
       taskId,
-      maxAttempts: Number(task.attempt_count) + SUPPORT_RETRY_EXTRA_ATTEMPTS,
+      // The extra attempts are real tries: pickups that only waited use none (countedAttempts).
+      maxAttempts: countedAttempts(Number(task.attempt_count), Number(task.waited_attempts), false) + SUPPORT_RETRY_EXTRA_ATTEMPTS,
     }, client as pg.PoolClient, { context: ctx });
     if (replay.replayed) retried.push(replay.taskId);
   }

@@ -64,10 +64,12 @@ export { syncRematchWaits } from "./handlers/rematchWaits.js";
 export {
   NETWORK_BLOCKED_EXIT_CODE,
   NO_PROGRESS_YET,
+  onlyWaitsLeft,
   passProgress,
   stopReasons,
   workerStopReasons,
   ZERO_CHECKS_NOT_STOPPING,
   type PassProgress,
+  type PassWork,
   type RescoreState,
 } from "./domain/rescoreRunRules.js";

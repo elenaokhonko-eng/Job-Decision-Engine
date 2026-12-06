@@ -41,6 +41,7 @@ import { runDeterministicMatcher as defaultRunDeterministicMatcher } from "../pi
 import { runRecommendationDecider as defaultRunRecommendationDecider } from "../pipeline/recommendationDecider.js";
 import { runExplanationQueueEnqueuer as defaultRunExplanationQueueEnqueuer } from "../pipeline/explanationQueueEnqueuer.js";
 import { readAiWorkSettings } from "../platform/config/index.js";
+import { countedAttempts } from "../platform/orchestration/index.js";
 import {
   AI_WORK_TASK_TYPE,
   claimableTaskTypes,
@@ -4993,7 +4994,7 @@ export async function runPipelineStageTaskWorker(
           summary.rateLimitDeferred += 1;
           return;
         }
-        const exhausted = task.attemptNumber >= task.maxAttempts;
+        const exhausted = countedAttempts(task.attemptNumber, task.waitedAttempts) >= task.maxAttempts;
         await failPipelineTask(task, message, laneClient as any, {
           context: ctx,
           ...(error instanceof PipelineTaskRetryAtError && error.retryAt

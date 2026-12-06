@@ -946,14 +946,14 @@ describe.skipIf(skipReal)("production run on a database", () => {
           const [task] = await gateTask(job);
           expect(task).toMatchObject({ status: "RUNNING", attempt_count: 1, max_attempts: 8 });
           const plan = await run(argv());
-          expect(plan.text).toContain(`job ${job.canonicalJobId}: open gate task ${task.id} status=RUNNING attempt_count=1 max_attempts=8 attempts left=7`);
+          expect(plan.text).toContain(`job ${job.canonicalJobId}: open gate task ${task.id} status=RUNNING attempt_count=1 waits=0 max_attempts=8 attempts left=7`);
           expect(plan.text).not.toContain("a stop could end");
 
           const setAttempts = (used: number) => sql(`UPDATE pipeline_tasks SET attempt_count = $2, lease_expires_at = NOW() + INTERVAL '1 hour' WHERE id = $1`, [task.id, used]);
           // 2 left: one stop and one re-claim leave no attempt for a failure of the re-claim, so the run does not start.
           await setAttempts(6);
           const lowPlan = await run(argv());
-          expect(lowPlan.text).toContain(`attempt_count=6 max_attempts=8 attempts left=2 (fewer than 3: a stop could end in a dead letter)`);
+          expect(lowPlan.text).toContain(`attempt_count=6 waits=0 max_attempts=8 attempts left=2 (fewer than 3: a stop could end in a dead letter)`);
           const refusedDir = logDir();
           const refused = await run(args(refusedDir), { workerPreloads: [provider(false), pagesByPath] });
           expect(refused.code).toBe(2);
@@ -1165,7 +1165,7 @@ describe.skipIf(skipReal)("production run on a database", () => {
           const plan = await run(argv());
           expect(plan.text).toContain("WARNING other open tasks of the run's stages with fewer than 3 attempts left:");
           expect(plan.text).toContain("a further stop could leave each one failure from dead-letter");
-          expect(plan.text).toContain(`PUBLISH_EMBEDDING task ${embeddingId} job ${job.canonicalJobId} status=RUNNING attempt_count=1 max_attempts=3 attempts left=2`);
+          expect(plan.text).toContain(`PUBLISH_EMBEDDING task ${embeddingId} job ${job.canonicalJobId} status=RUNNING attempt_count=1 waits=0 max_attempts=3 attempts left=2`);
           const dir = logDir();
           const started = await run(approvedArgs(dir), { workerPreloads: [provider(false), pagesByPath] });
           expect(started.text).not.toContain("REFUSED");

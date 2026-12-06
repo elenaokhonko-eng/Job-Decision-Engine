@@ -258,9 +258,19 @@ async function enqueueMatchTask(workspace: WorkspaceContext, canonicalJobId: str
   return result.taskId;
 }
 
-async function runWorker(workspace: WorkspaceContext, taskType: "MATCH_PROFILE_EVIDENCE" | "PUBLISH_EMBEDDING", dependencies: PipelineStageWorkerDependencies) {
+/**
+ * One task of the given type, scoped to the test's own job version when given: a task an earlier test left due (an
+ * exhausted repair's retry is due at once, its waits used no attempt) must not be claimed by the next test.
+ */
+async function runWorker(
+  workspace: WorkspaceContext,
+  taskType: "MATCH_PROFILE_EVIDENCE" | "PUBLISH_EMBEDDING",
+  dependencies: PipelineStageWorkerDependencies,
+  jobVersionId?: string,
+) {
   return runPipelineStageTaskWorker(getClient(), {
     context: workspace, seed: false, reconcileStalePending: false, taskTypes: [taskType], maxTasks: 1, heartbeatSeconds: 0,
+    ...(jobVersionId ? { jobVersionIds: [jobVersionId] } : {}),
   }, dependencies);
 }
 
@@ -349,17 +359,21 @@ describe.skipIf(skipReal)("requirement-embedding guard: worker chain (PostgreSQL
     const deps = dependenciesPublishing(workspace, jobVersionId, 0);
 
     for (let round = 1; round <= 3; round += 1) {
-      expect(await runWorker(workspace, "MATCH_PROFILE_EVIDENCE", deps)).toMatchObject({ blocked: 1, failed: 0 });
+      expect(await runWorker(workspace, "MATCH_PROFILE_EVIDENCE", deps, jobVersionId)).toMatchObject({ blocked: 1, failed: 0 });
       expect((await taskRow(matchTaskId)).status).toBe("BLOCKED_DEPENDENCY");
-      expect(await runWorker(workspace, "PUBLISH_EMBEDDING", deps)).toMatchObject({ completed: 1 });
+      expect(await runWorker(workspace, "PUBLISH_EMBEDDING", deps, jobVersionId)).toMatchObject({ completed: 1 });
       expect((await taskRow(matchTaskId)).status).toBe("PENDING");
     }
-    const exhausted = await runWorker(workspace, "MATCH_PROFILE_EVIDENCE", deps);
+    const exhausted = await runWorker(workspace, "MATCH_PROFILE_EVIDENCE", deps, jobVersionId);
     expect(exhausted.blocked).toBe(0);
     const job = await jobRow(canonicalJobId);
     expect(job.processing_state).toBe("NEEDS_MANUAL_REVIEW");
     expect(job.gate_decision).not.toBe("HARD_REJECT");
     expect((await taskRow(matchTaskId)).last_error ?? "").toContain("REQUIREMENT_EMBEDDING_REPAIR_EXHAUSTED");
+    // Three pickups only waited for the repair; the exhausted pickup is the first counted attempt: a retry due at once.
+    const retry = (await getClient().query<{ status: string; attempt_count: number; due: boolean }>(
+      `SELECT status, attempt_count, available_at <= NOW() AS due FROM pipeline_tasks WHERE id = $1`, [matchTaskId])).rows[0]!;
+    expect(retry).toEqual({ status: "RETRY_WAIT", attempt_count: 4, due: true });
     expect((await getClient().query(`SELECT id FROM match_runs WHERE canonical_job_id = $1`, [canonicalJobId])).rows).toEqual([]);
   }, 180_000);
 
@@ -372,10 +386,10 @@ describe.skipIf(skipReal)("requirement-embedding guard: worker chain (PostgreSQL
 
     let rounds = 0;
     for (; rounds < 8; rounds += 1) {
-      const result = await runWorker(workspace, "MATCH_PROFILE_EVIDENCE", deps);
+      const result = await runWorker(workspace, "MATCH_PROFILE_EVIDENCE", deps, jobVersionId);
       if (result.completed === 1) break;
       expect(result).toMatchObject({ blocked: 1, failed: 0 });
-      expect(await runWorker(workspace, "PUBLISH_EMBEDDING", deps)).toMatchObject({ completed: 1 });
+      expect(await runWorker(workspace, "PUBLISH_EMBEDDING", deps, jobVersionId)).toMatchObject({ completed: 1 });
       expect((await taskRow(matchTaskId)).status).toBe("PENDING");
     }
     expect(rounds).toBeGreaterThan(3);

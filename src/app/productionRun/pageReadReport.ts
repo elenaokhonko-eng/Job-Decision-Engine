@@ -1,3 +1,4 @@
+import { attemptsLeftInBudget } from "../../platform/orchestration/index.js";
 /** The page_reads section of the run report (pure): the guard's request lines and the stored work-mode rows, per job. */
 
 export interface PageRequestEvent {
@@ -80,6 +81,8 @@ export interface RunningGateTaskRow {
   readonly canonical_job_id: string | null;
   readonly attempt_count: number;
   readonly max_attempts: number;
+  /** Pickups that only waited for a dependency; absent counts as none. */
+  readonly waited_attempts?: number;
 }
 
 /**
@@ -114,7 +117,8 @@ export function attributeFailedRead(
  * increments attempt_count and does not look at max_attempts: CLAIM_PIPELINE_TASKS_SQL). The worker dead-letters a
  * failed attempt when attemptNumber >= max_attempts (failPipelineTask). With c attempts used before the run, the run's
  * claim is attempt c+1 (the stop), the re-claim is attempt c+2, and a failure of that one dead-letters the task unless
- * c+2 < max_attempts, i.e. unless at least this many attempts are left (max_attempts - attempt_count).
+ * c+2 < max_attempts, i.e. unless at least this many attempts are left (max_attempts - attempt_count). Pickups that only
+ * waited for a dependency (attempt row BLOCKED) are not attempts: c counts the others (attemptBudget).
  * Only the page-read pass (scoped to the page-read jobs' versions, concurrency 1) can make a page read, so a page-read stop can
  * interrupt only the task doing the read: an APPLY_HARD_GATES task of a page-read job. The refusal therefore applies to those
  * tasks; any other open task with fewer than this many attempts left is a warning only.
@@ -127,9 +131,12 @@ export interface OpenGateTaskRow {
   readonly status: string;
   readonly attempt_count: number;
   readonly max_attempts: number;
+  /** Pickups that only waited for a dependency; absent counts as none. */
+  readonly waited_attempts?: number;
 }
 
-export const attemptsLeft = (task: Pick<OpenGateTaskRow, "attempt_count" | "max_attempts">): number => task.max_attempts - task.attempt_count;
+/** Attempts left: max_attempts minus the attempts used. A pickup that only waited for a dependency uses none (attemptBudget). */
+export const attemptsLeft = (task: Pick<OpenGateTaskRow, "attempt_count" | "max_attempts" | "waited_attempts">): number => attemptsLeftInBudget(task);
 
 /** The plan's lines, one per page-read job: its open gate task and attempts left, or that the worker seeds one with a full budget. */
 export function gateTaskLines(jobIds: readonly string[], tasks: readonly OpenGateTaskRow[]): string[] {
@@ -138,7 +145,7 @@ export function gateTaskLines(jobIds: readonly string[], tasks: readonly OpenGat
     if (!own.length) return [`  job ${id}: no open task (the worker will seed one with a full budget)`];
     return own.map((task) => {
       const left = attemptsLeft(task);
-      return `  job ${id}: open gate task ${task.task_id} status=${task.status} attempt_count=${task.attempt_count} max_attempts=${task.max_attempts} attempts left=${left}${left < ATTEMPTS_LEFT_NEEDED_FOR_A_STOP ? ` (fewer than ${ATTEMPTS_LEFT_NEEDED_FOR_A_STOP}: a stop could end in a dead letter)` : ""}`;
+      return `  job ${id}: open gate task ${task.task_id} status=${task.status} attempt_count=${task.attempt_count} waits=${task.waited_attempts ?? 0} max_attempts=${task.max_attempts} attempts left=${left}${left < ATTEMPTS_LEFT_NEEDED_FOR_A_STOP ? ` (fewer than ${ATTEMPTS_LEFT_NEEDED_FOR_A_STOP}: a stop could end in a dead letter)` : ""}`;
     });
   });
 }
@@ -154,6 +161,8 @@ export interface LowAttemptTaskRow {
   readonly status: string;
   readonly attempt_count: number;
   readonly max_attempts: number;
+  /** Pickups that only waited for a dependency; absent counts as none. */
+  readonly waited_attempts?: number;
 }
 
 /** The count of tasks by stage, for the plan and the refusal. */
@@ -171,7 +180,7 @@ export function lowAttemptTaskLines(tasks: readonly LowAttemptTaskRow[]): string
   return [
     `  WARNING other open tasks of the run's stages with fewer than ${ATTEMPTS_LEFT_NEEDED_FOR_A_STOP} attempts left: ${tasks.length} (${Object.entries(lowAttemptCounts(tasks)).map(([type, count]) => `${type}=${count}`).join(", ")}); WARNING, not a refusal: a further stop could leave each one failure from dead-letter`,
     ...tasks.slice(0, SHOWN_TASKS).map((task) =>
-      `    ${task.task_type} task ${task.task_id} job ${task.canonical_job_id ?? "none"} status=${task.status} attempt_count=${task.attempt_count} max_attempts=${task.max_attempts} attempts left=${attemptsLeft(task)}`),
+      `    ${task.task_type} task ${task.task_id} job ${task.canonical_job_id ?? "none"} status=${task.status} attempt_count=${task.attempt_count} waits=${task.waited_attempts ?? 0} max_attempts=${task.max_attempts} attempts left=${attemptsLeft(task)}`),
     ...(tasks.length > SHOWN_TASKS ? [`    ... and ${tasks.length - SHOWN_TASKS} more`] : []),
   ];
 }
