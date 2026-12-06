@@ -18,6 +18,7 @@ import {
 import { pgConnectionConfig } from "../../db/pgSsl.js";
 import {
   NO_PROGRESS_YET,
+  onlyWaitsLeft,
   passProgress,
   stopReasons,
   workerStopReasons,
@@ -34,6 +35,8 @@ import {
   pageReadHostCounts,
   readGatePageReads,
   readLowAttemptTasks,
+  readDatabaseNow,
+  readRunStageWaitsSince,
   readOpenGateTasks,
   readRunningEmbeddingBatches,
   readPageReadOutcomes,
@@ -44,7 +47,7 @@ import {
   type StateSnapshot,
 } from "./databaseReads.js";
 import { PAGE_REQUESTS_PER_READ } from "./networkGuardRules.js";
-import { attributeFailedRead, gateTaskLines, lowAttemptTaskLines, tasksTooLowForAStop, unapprovableLines, ATTEMPTS_LEFT_NEEDED_FOR_A_STOP, pageReadJobs, parsePageReadFailure, parsePageRequestEvents, type PageReadFailure, type PageRequestEvent } from "./pageReadReport.js";
+import { attemptsLeft, attributeFailedRead, gateTaskLines, lowAttemptTaskLines, tasksTooLowForAStop, unapprovableLines, ATTEMPTS_LEFT_NEEDED_FOR_A_STOP, pageReadJobs, parsePageReadFailure, parsePageRequestEvents, type PageReadFailure, type PageRequestEvent } from "./pageReadReport.js";
 import { applyProcessSettings, taskTypesFor, workerEnvironment } from "./settings.js";
 
 export interface RunDependencies {
@@ -309,7 +312,7 @@ async function execute(
     const low = tasksTooLowForAStop(start.gateTasks!);
     if (low.length) {
       throw new ProductionRunRefusal(
-        `${low.length} open gate task(s) of the page-read jobs have fewer than ${ATTEMPTS_LEFT_NEEDED_FOR_A_STOP} attempts left (a stop uses one, its re-claim another, and a failed attempt at max_attempts dead-letters): ${low.map((task) => `${task.task_id} (job ${task.canonical_job_id}, ${task.max_attempts - task.attempt_count} left)`).join(", ")}.`);
+        `${low.length} open gate task(s) of the page-read jobs have fewer than ${ATTEMPTS_LEFT_NEEDED_FOR_A_STOP} attempts left (a stop uses one, its re-claim another, and a failed attempt at max_attempts dead-letters): ${low.map((task) => `${task.task_id} (job ${task.canonical_job_id}, ${attemptsLeft(task)} left)`).join(", ")}.`);
     }
   }
   log("preflight passed");
@@ -362,6 +365,10 @@ async function apply(
   let pageFailure: PageReadFailure | null = null;
   // The page-read pass: page hosts are allowed only while this is true (see workerEnvironment's scope). It ends when a scoped pass claims nothing.
   let pageScoped = pageReadPlan !== null;
+  // The database clock before the current pass: the tasks it left waiting are the ones changed since.
+  let passSince: string | null = null;
+  // Set when the run ends drained with only content waits left (owner, 6 Dec): those jobs wait on content, not on the run.
+  let waitingOnContent: { readonly jobs: number; readonly tasks: number } | null = null;
   const started = Date.now();
   log(stored ? `resuming after pass ${passNumber}: compared with the state before the first pass` : "starting; the state now is the baseline");
 
@@ -381,6 +388,7 @@ async function apply(
       assertNoEnvFiles(root, dependencies.cwd ?? process.cwd());
       (dependencies.inspectCheckout ?? assertCheckoutAtCommit)(root, args.commit);
       await checkBranch(args, connection, dependencies);
+      passSince = await read(args, connection, dependencies, (db) => readDatabaseNow(db));
     } catch (error) {
       outcome = "STOPPED";
       reasons = [`before pass ${passNumber + 1}: ${safeRefusal(error)}`];
@@ -472,6 +480,18 @@ async function apply(
       outcome = "DRAINED";
       break;
     }
+    const work = { claimed, completed: count("completed"), failed: count("failed"), deadLettered: count("deadLettered"), blocked: count("blocked") };
+    if (passSince && onlyWaitsLeft(progress, snapshot.state, work, taskTypes)) {
+      const since = passSince;
+      const waits = await read(args, connection, dependencies, (db) => readRunStageWaitsSince(db, workspaceId, taskTypes, since)).catch(() => null);
+      // Drained only when every task the pass left waiting waits for job content; any other wait keeps the no-progress stop.
+      if (waits?.length && waits.every((wait) => wait.waits_on === "JOB_CONTENT")) {
+        waitingOnContent = { jobs: waits.reduce((sum, wait) => sum + wait.jobs, 0), tasks: waits.reduce((sum, wait) => sum + wait.tasks, 0) };
+        log(`  drained; ${waitingOnContent.jobs} jobs waiting on content (${waitingOnContent.tasks} tasks woken and waiting again)`);
+        outcome = "DRAINED";
+        break;
+      }
+    }
     if (next.verdict === "UNCHANGED") {
       outcome = "STOPPED";
       reasons = [`counts unchanged for 3 passes while claiming ${claimed}`];
@@ -502,6 +522,7 @@ async function apply(
     page_reads: pageReads,
     page_read_failure: pageReadFailure,
     embedding_batches_left_running: batchesLeftRunning,
+    waiting_on_content: waitingOnContent,
   };
   const reportName = `result_${new Date(started).toISOString().replace(/[:.]/g, "-")}.json`;
   writeJson(file(reportName), report);

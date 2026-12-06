@@ -81,6 +81,25 @@ export const NO_PROGRESS_YET: PassProgress = { signature: "", unchanged: 0 };
 
 export type ProgressVerdict = "CONTINUE" | "DRAINED" | "UNCHANGED";
 
+/** What one pass did, from the worker's summary. */
+export interface PassWork {
+  readonly claimed: number;
+  readonly completed: number;
+  readonly failed: number;
+  readonly deadLettered: number;
+  readonly blocked: number;
+}
+
+/**
+ * Only waits are left: the counts are unchanged for 2 passes, nothing of the run's stages is pending, and every task the
+ * last pass claimed went back to waiting (none completed, failed or dead-lettered). The run then reads what those tasks
+ * wait for: if it is job content only, the run is drained, with those jobs waiting on content (owner, 6 Dec).
+ */
+export function onlyWaitsLeft(progress: PassProgress, state: RescoreState, work: PassWork, taskTypes: readonly string[]): boolean {
+  return progress.unchanged >= 2 && work.claimed > 1 && work.completed === 0 && work.failed === 0 && work.deadLettered === 0
+    && work.blocked === work.claimed && taskTypes.every((type) => (state.pending[type] ?? 0) === 0);
+}
+
 /**
  * DRAINED: counts unchanged for 2 passes and at most one task claimed. UNCHANGED (a stop): counts unchanged for 3
  * passes while tasks are still claimed.

@@ -22,6 +22,9 @@ import {
   selectLeftBehindJobIds,
   selectOpenGateTasks,
   selectOpenTasksWithFewAttemptsLeft,
+  selectDatabaseNow,
+  selectRunStageWaitsSince,
+  type RunStageWait,
   selectRunningEmbeddingBatches,
   type LowAttemptTask,
   type RunningEmbeddingBatch,
@@ -221,6 +224,13 @@ export const readOpenGateTasks = (db: DecisionQueryable, workspaceId: string, jo
 /** Read only: open tasks of the run's stages with fewer than `needed` attempts left. */
 export const readLowAttemptTasks = (db: DecisionQueryable, workspaceId: string, taskTypes: readonly string[], needed: number): Promise<LowAttemptTask[]> =>
   selectOpenTasksWithFewAttemptsLeft(db, workspaceId, taskTypes, needed);
+
+/** Read only: the database clock, taken before a pass. */
+export const readDatabaseNow = (db: DecisionQueryable): Promise<string> => selectDatabaseNow(db);
+
+/** Read only: the run's stage tasks left waiting since `since`, by what they wait for. */
+export const readRunStageWaitsSince = (db: DecisionQueryable, workspaceId: string, taskTypes: readonly string[], since: string): Promise<RunStageWait[]> =>
+  selectRunStageWaitsSince(db, workspaceId, taskTypes, since);
 
 /** Read only: embedding batches still RUNNING (left by a stopped worker), with their PENDING items. */
 export const readRunningEmbeddingBatches = (db: DecisionQueryable, workspaceId: string): Promise<RunningEmbeddingBatch[]> =>

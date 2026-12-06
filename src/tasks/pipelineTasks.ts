@@ -3,7 +3,7 @@ import pg from "pg";
 import { z } from "zod";
 import { buildPipelineTaskContextFingerprint } from "../pipeline/artifactContext.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../workspace/context.js";
-import { insertPendingPipelineTasks, selectPipelineTaskStates, type PendingPipelineTaskRow } from "../platform/orchestration/index.js";
+import { countedAttempts, insertPendingPipelineTasks, selectPipelineTaskStates, type PendingPipelineTaskRow } from "../platform/orchestration/index.js";
 import { archivedJobForPipelineTask, pipelineTaskTargetsArchivedJobSql } from "./jobArchiveGuard.js";
 import { DECIDER_VERSION } from "../pipeline/deciderVersion.js";
 import { OUTCOME_CONFLICT_REPAIR_ACTION, deciderReachableSql } from "./seedQueryScope.js";
@@ -521,6 +521,11 @@ export interface ClaimedPipelineTask {
   leaseExpiresAt: string;
   attemptNumber: number;
   maxAttempts: number;
+  /**
+   * Earlier pickups of this task that only waited for a dependency (attempt row BLOCKED). They use no attempt: the dead
+   * letter and the retry delay count `attemptNumber - waitedAttempts` (countedAttempts). Absent means none.
+   */
+  waitedAttempts?: number;
 }
 
 /**
@@ -598,7 +603,9 @@ export const CLAIM_PIPELINE_TASKS_SQL = `
               updated_at = NOW()
           FROM claimable
           WHERE t.id = claimable.id
-          RETURNING t.*
+          RETURNING t.*,
+            (SELECT COUNT(*)::int FROM pipeline_task_attempts waited
+              WHERE waited.task_id = t.id AND waited.status = 'BLOCKED') AS waited_attempts
         `;
 
 export async function claimPipelineTasks(
@@ -619,7 +626,7 @@ export async function claimPipelineTasks(
     const ctx = options?.context ?? (await resolveWorkspaceContext(client as any));
     await client.query("BEGIN");
     try {
-      const { rows } = await (client as QueryClient).query<PipelineTaskRow>(
+      const { rows } = await (client as QueryClient).query<PipelineTaskRow & { waited_attempts?: number | null }>(
         CLAIM_PIPELINE_TASKS_SQL,
         [
           ctx.workspaceId,
@@ -661,6 +668,7 @@ export async function claimPipelineTasks(
         leaseExpiresAt: row.lease_expires_at || new Date(Date.now() + leaseSeconds * 1000).toISOString(),
         attemptNumber: row.attempt_count,
         maxAttempts: row.max_attempts,
+        waitedAttempts: Number(row.waited_attempts ?? 0),
       }));
     } catch (err) {
       await client.query("ROLLBACK");
@@ -883,9 +891,11 @@ export async function failPipelineTask(
 
   // First retry is immediate; later retries back off exponentially (30s, 60s, …)
   // and dead-letter only after the bounded max-attempt policy is exhausted.
-  const delaySeconds = task.attemptNumber <= 1
+  // Pickups that only waited for a dependency use no attempt (countedAttempts).
+  const used = countedAttempts(task.attemptNumber, task.waitedAttempts);
+  const delaySeconds = used <= 1
     ? 0
-    : Math.min(3600, 30 * Math.pow(2, task.attemptNumber - 2));
+    : Math.min(3600, 30 * Math.pow(2, used - 2));
   const now = Date.now();
   const backoffAt = now + delaySeconds * 1000;
   const requestedRetryAt = options?.retryAt?.getTime();
@@ -912,7 +922,7 @@ export async function failPipelineTask(
         [ctx.workspaceId, task.taskId, task.attemptNumber, errorMessage]
       );
 
-      const deadLetter = task.attemptNumber >= task.maxAttempts;
+      const deadLetter = used >= task.maxAttempts;
       const updatedTask = await (client as QueryClient).query<{ id: string }>(
         `
           UPDATE pipeline_tasks

@@ -21,6 +21,7 @@ import { applyProcessSettings, taskTypesFor, workerEnvironment } from "../../app
 import {
   NETWORK_BLOCKED_EXIT_CODE,
   NO_PROGRESS_YET,
+  onlyWaitsLeft,
   passProgress,
   stopReasons,
   workerStopReasons,
@@ -361,9 +362,9 @@ describe("gate tasks of the page-read jobs", () => {
 
   it("lists one line per job: its open task, or that the worker seeds one with a full budget", () => {
     expect(gateTaskLines(["j1", "j2", "j3"], [task("t1", 1), task("t3", 7, 8, "j3")])).toEqual([
-      "  job j1: open gate task t1 status=PENDING attempt_count=1 max_attempts=8 attempts left=7",
+      "  job j1: open gate task t1 status=PENDING attempt_count=1 waits=0 max_attempts=8 attempts left=7",
       "  job j2: no open task (the worker will seed one with a full budget)",
-      "  job j3: open gate task t3 status=PENDING attempt_count=7 max_attempts=8 attempts left=1 (fewer than 3: a stop could end in a dead letter)",
+      "  job j3: open gate task t3 status=PENDING attempt_count=7 waits=0 max_attempts=8 attempts left=1 (fewer than 3: a stop could end in a dead letter)",
     ]);
   });
 });
@@ -386,6 +387,52 @@ describe("failure attribution narrowed to the page-read jobs on the failing host
   });
 });
 
+describe("a pickup that only waited for a dependency uses no attempt", () => {
+  const task = (attempt_count: number, waited_attempts: number, max_attempts = 8) =>
+    ({ task_id: "t", task_type: "MATCH_PROFILE_EVIDENCE", canonical_job_id: "j1", status: "PENDING", attempt_count, max_attempts, waited_attempts });
+
+  it("counts attempts left without the waits, in the warning and in the refusal of the page-read gate tasks", () => {
+    // The copy after step 11: 18 pickups of which 16 were waits leave 6 of 8, not -10.
+    expect(attemptsLeft(task(18, 16))).toBe(6);
+    expect(attemptsLeft(task(6, 0))).toBe(2);
+    expect(attemptsLeft(task(6, 6))).toBe(8);
+    expect(tasksTooLowForAStop([{ ...task(7, 5), canonical_job_id: "j1" }])).toEqual([]);
+    expect(tasksTooLowForAStop([{ ...task(7, 1), canonical_job_id: "j1" }])).toHaveLength(1);
+    expect(lowAttemptTaskLines([task(9, 3)])[1]).toBe("    MATCH_PROFILE_EVIDENCE task t job j1 status=PENDING attempt_count=9 waits=3 max_attempts=8 attempts left=2");
+  });
+
+  it("never counts more waits than pickups", () => {
+    expect(attemptsLeft(task(2, 5))).toBe(8);
+  });
+});
+
+describe("a run whose last passes only woke tasks that waited again", () => {
+  const work = (over: Partial<{ claimed: number; completed: number; failed: number; deadLettered: number; blocked: number }> = {}) =>
+    ({ claimed: 143, completed: 0, failed: 0, deadLettered: 0, blocked: 143, ...over });
+  const unchanged = (n: number): PassProgress => ({ signature: "s", unchanged: n });
+  const types = ["MATCH_PROFILE_EVIDENCE", "ROUTE_LANE"];
+
+  it("is waiting only after two unchanged passes in which every claimed task waited again and nothing is pending", () => {
+    expect(onlyWaitsLeft(unchanged(2), state(), work(), types)).toBe(true);
+    expect(onlyWaitsLeft(unchanged(3), state(), work(), types)).toBe(true);
+  });
+
+  it("is not, after fewer unchanged passes, with work done, a failure, a dead letter, a task not waiting, or pending work", () => {
+    expect(onlyWaitsLeft(unchanged(1), state(), work(), types)).toBe(false);
+    expect(onlyWaitsLeft(unchanged(2), state(), work({ completed: 1, blocked: 142 }), types)).toBe(false);
+    expect(onlyWaitsLeft(unchanged(2), state(), work({ failed: 1, blocked: 142 }), types)).toBe(false);
+    expect(onlyWaitsLeft(unchanged(2), state(), work({ deadLettered: 1, blocked: 142 }), types)).toBe(false);
+    expect(onlyWaitsLeft(unchanged(2), state(), work({ blocked: 142 }), types)).toBe(false);
+    expect(onlyWaitsLeft(unchanged(2), state({ pending: { ROUTE_LANE: 1 } }), work(), types)).toBe(false);
+    expect(onlyWaitsLeft(unchanged(2), state(), work({ claimed: 1, blocked: 1 }), types)).toBe(false);
+    expect(onlyWaitsLeft(unchanged(2), state(), work({ claimed: Number.NaN, blocked: Number.NaN }), types)).toBe(false);
+  });
+
+  it("ignores pending work of stages outside the run", () => {
+    expect(onlyWaitsLeft(unchanged(2), state({ pending: { NORMALIZE_OBSERVATION: 250 } }), work(), types)).toBe(true);
+  });
+});
+
 describe("low-attempt tasks of the run's stages are warnings", () => {
   const task = (id: string, type: string, count: number, max: number) => ({ task_id: id, task_type: type, canonical_job_id: "j1", status: "RUNNING", attempt_count: count, max_attempts: max });
 
@@ -396,7 +443,7 @@ describe("low-attempt tasks of the run's stages are warnings", () => {
     expect(lines[0]).toContain("WARNING");
     expect(lines[0]).toContain("PUBLISH_EMBEDDING=2, ROUTE_LANE=1");
     expect(lines[0]).not.toContain("refused while");
-    expect(lines[1]).toBe("    PUBLISH_EMBEDDING task t1 job j1 status=RUNNING attempt_count=1 max_attempts=3 attempts left=2");
+    expect(lines[1]).toBe("    PUBLISH_EMBEDDING task t1 job j1 status=RUNNING attempt_count=1 waits=0 max_attempts=3 attempts left=2");
     expect(lowAttemptTaskLines([])).toEqual(["  other open tasks of the run's stages with fewer than 3 attempts left: none"]);
   });
 });

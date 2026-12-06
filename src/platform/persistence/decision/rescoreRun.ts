@@ -334,6 +334,8 @@ export interface RunningGateTask {
   canonical_job_id: string | null;
   attempt_count: number;
   max_attempts: number;
+  /** Pickups that only waited for a dependency: they use no attempt. */
+  waited_attempts: number;
   lease_expires_at: string | null;
   claimed_by: string | null;
 }
@@ -342,6 +344,7 @@ export interface RunningGateTask {
 export async function selectRunningGateTasks(db: Queryable, workspaceId: string): Promise<RunningGateTask[]> {
   const { rows } = await db.query(
     `SELECT task.id::text AS task_id, version.canonical_job_id::text AS canonical_job_id, task.attempt_count, task.max_attempts,
+            (SELECT COUNT(*)::int FROM pipeline_task_attempts waited WHERE waited.task_id = task.id AND waited.status = 'BLOCKED') AS waited_attempts,
             task.lease_expires_at::text AS lease_expires_at, task.claimed_by
        FROM pipeline_tasks task
        LEFT JOIN job_versions version ON version.workspace_id = task.workspace_id AND version.id::text = task.payload->>'job_version_id'
@@ -358,13 +361,16 @@ export interface OpenGateTask {
   status: string;
   attempt_count: number;
   max_attempts: number;
+  /** Pickups that only waited for a dependency: they use no attempt. */
+  waited_attempts: number;
 }
 
 /** Read only: the open (PENDING, RUNNING or RETRY_WAIT) APPLY_HARD_GATES tasks of the latest version of the given jobs. Ids and counts only. */
 export async function selectOpenGateTasks(db: Queryable, workspaceId: string, jobIds: readonly string[]): Promise<OpenGateTask[]> {
   if (!jobIds.length) return [];
   const { rows } = await db.query(
-    `SELECT job.id::text AS canonical_job_id, task.id::text AS task_id, task.status, task.attempt_count, task.max_attempts
+    `SELECT job.id::text AS canonical_job_id, task.id::text AS task_id, task.status, task.attempt_count, task.max_attempts,
+            (SELECT COUNT(*)::int FROM pipeline_task_attempts waited WHERE waited.task_id = task.id AND waited.status = 'BLOCKED') AS waited_attempts
        FROM canonical_jobs job
        JOIN pipeline_tasks task ON task.workspace_id = job.workspace_id AND task.task_type = 'APPLY_HARD_GATES'
         AND task.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT') AND task.payload->>'job_version_id' = job.latest_job_version_id::text
@@ -382,12 +388,15 @@ export interface LowAttemptTask {
   status: string;
   attempt_count: number;
   max_attempts: number;
+  /** Pickups that only waited for a dependency: they use no attempt. */
+  waited_attempts: number;
 }
 
 /**
  * Read only: open (PENDING, RUNNING, RETRY_WAIT) tasks of the given types with fewer than `needed` attempts left
- * (max_attempts - attempt_count). Ids and counts only. A stop of the worker leaves its in-flight tasks RUNNING, each with
- * one attempt used, and the re-claim uses another.
+ * (max_attempts minus the attempts used; a pickup that only waited for a dependency, attempt row BLOCKED, uses none).
+ * Ids and counts only. A stop of the worker leaves its in-flight tasks RUNNING, each with one attempt used, and the
+ * re-claim uses another.
  */
 export async function selectOpenTasksWithFewAttemptsLeft(
   db: Queryable,
@@ -397,15 +406,57 @@ export async function selectOpenTasksWithFewAttemptsLeft(
 ): Promise<LowAttemptTask[]> {
   const { rows } = await db.query(
     `SELECT task.id::text AS task_id, task.task_type, version.canonical_job_id::text AS canonical_job_id, task.status,
-            task.attempt_count, task.max_attempts
+            task.attempt_count, task.max_attempts, waited.n AS waited_attempts
        FROM pipeline_tasks task
+       CROSS JOIN LATERAL (
+         SELECT COUNT(*)::int AS n FROM pipeline_task_attempts attempt
+          WHERE attempt.task_id = task.id AND attempt.status = 'BLOCKED'
+       ) waited
        LEFT JOIN job_versions version ON version.workspace_id = task.workspace_id AND version.id::text = task.payload->>'job_version_id'
       WHERE task.workspace_id = $1::uuid AND task.task_type = ANY($2::text[])
-        AND task.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT') AND task.max_attempts - task.attempt_count < $3::int
+        AND task.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT')
+        AND task.max_attempts - GREATEST(task.attempt_count - waited.n, 0) < $3::int
       ORDER BY task.task_type, task.id`,
     [workspaceId, [...taskTypes], needed],
   );
   return rows as LowAttemptTask[];
+}
+
+export interface RunStageWait {
+  /** What the tasks wait for: the part of blocked_on before the first colon (JOB_CONTENT, a task type, ...). */
+  waits_on: string;
+  tasks: number;
+  jobs: number;
+}
+
+/** Read only: the database clock, so a pass can be compared with rows it changed. */
+export async function selectDatabaseNow(db: Queryable): Promise<string> {
+  const { rows } = await db.query(`SELECT NOW()::text AS now`);
+  return String(rows[0].now);
+}
+
+/**
+ * Read only: tasks of the given types left waiting (BLOCKED_DEPENDENCY) and changed since `since`, by what they wait for,
+ * with the number of jobs. Counts only.
+ */
+export async function selectRunStageWaitsSince(
+  db: Queryable,
+  workspaceId: string,
+  taskTypes: readonly string[],
+  since: string,
+): Promise<RunStageWait[]> {
+  const { rows } = await db.query(
+    `SELECT split_part(COALESCE(task.blocked_on, 'UNKNOWN'), ':', 1) AS waits_on, COUNT(*)::int AS tasks,
+            COUNT(DISTINCT version.canonical_job_id)::int AS jobs
+       FROM pipeline_tasks task
+       LEFT JOIN job_versions version ON version.workspace_id = task.workspace_id AND version.id::text = task.payload->>'job_version_id'
+      WHERE task.workspace_id = $1::uuid AND task.task_type = ANY($2::text[]) AND task.status = 'BLOCKED_DEPENDENCY'
+        AND task.updated_at >= $3::timestamptz
+      GROUP BY 1
+      ORDER BY 1`,
+    [workspaceId, [...taskTypes], since],
+  );
+  return rows as RunStageWait[];
 }
 
 export interface RunningEmbeddingBatch {
