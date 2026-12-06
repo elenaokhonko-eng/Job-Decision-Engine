@@ -2,6 +2,7 @@
  * The fixed settings of the production run: the stages, limits and switches of the rehearsal of 29 November 2026
  * (embeddings only, quoted extraction off, AI held). Nothing here is taken from the caller's environment.
  */
+import { PAGE_HOSTS_ENV, PAGE_REQUEST_CAP_ENV } from "./networkGuardRules.js";
 
 export const BASE_TASK_TYPES = [
   "EXTRACT_DETERMINISTIC_REQUIREMENTS",
@@ -67,6 +68,14 @@ export interface WorkerEnvironmentInput {
   readonly includeNormalize: boolean;
   readonly deadLetterReportFile: string;
   readonly reconciliationReportFile: string;
+  /** Posting-page hosts the owner approved for this run (--allow-page-hosts) and the guard's request cap. */
+  readonly pageReads?: { readonly hosts: readonly string[]; readonly requestCap: number };
+  /**
+   * The page-read pass: the worker seeds and claims only the tasks of these job versions, one task at a time. A stop by the
+   * guard can then interrupt only the task that made the request. A scope also switches off the stale embedding
+   * dead-letter reconciliation and reads the scoped queue health; the passes without a scope restore both.
+   */
+  readonly scope?: { readonly jobVersionIds: readonly string[] };
 }
 
 export function workerEnvironment(input: WorkerEnvironmentInput): Record<string, string> {
@@ -77,11 +86,16 @@ export function workerEnvironment(input: WorkerEnvironmentInput): Record<string,
     ...PIPELINE_SETTINGS,
     ...WORKER_SETTINGS,
     PIPELINE_TASK_WORKER_TASK_TYPES: taskTypesFor(input.includeNormalize).join(","),
+    ...(input.scope ? { PIPELINE_TASK_WORKER_CONCURRENCY: "1", PIPELINE_TASK_WORKER_JOB_VERSION_IDS: input.scope.jobVersionIds.join(",") } : {}),
     PIPELINE_TASK_WORKER_DEAD_LETTER_REPORT_FILE: input.deadLetterReportFile,
     PIPELINE_TASK_WORKER_RECONCILIATION_REPORT_FILE: input.reconciliationReportFile,
     DATABASE_URL: input.databaseUrl,
     DATABASE_URL_UNPOOLED: input.directDatabaseUrl,
     GEMINI_API_KEY: input.providerKey,
+    // Only this command sets them: the caller's own values of these names are not inherited (not system variables).
+    ...(input.pageReads
+      ? { [PAGE_HOSTS_ENV]: input.pageReads.hosts.join(","), [PAGE_REQUEST_CAP_ENV]: String(input.pageReads.requestCap) }
+      : {}),
   };
 }
 

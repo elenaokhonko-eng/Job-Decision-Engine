@@ -20,12 +20,23 @@ import {
   selectDeadLetterTaskIds,
   selectGatePageReadCandidates,
   selectLeftBehindJobIds,
+  selectOpenGateTasks,
+  selectOpenTasksWithFewAttemptsLeft,
+  selectRunningEmbeddingBatches,
+  type LowAttemptTask,
+  type RunningEmbeddingBatch,
+  type OpenGateTask,
+  selectPageReadOutcomes,
+  selectRunningGateTasks,
+  type RunningGateTask,
+  type PageReadOutcome,
   selectProtectedHardRejectedIds,
   selectScoreHolders,
   type DecisionQueryable,
 } from "../../platform/persistence/decision/index.js";
 import { normalizeWorkMode } from "../../pipeline/workModeNormalizer.js";
 import { isLinkedInUrl } from "../../platform/security/index.js";
+import { pageLinkIssue } from "./networkGuardRules.js";
 import { OWNER_SAVED_SOURCE_NAMES } from "../../services/jobArchiveHardRejectedPolicy.js";
 import { enrichWorkModeIfNeeded } from "../../services/workModeEnrichment.js";
 import { runZeroChecks, staleStageResults } from "../../tasks/integrityZeroChecks.js";
@@ -153,19 +164,64 @@ const requestablePage = (link: string): boolean => {
   }
 };
 
+export interface GatePageReads {
+  all: string[];
+  due: string[];
+  /** The host (lowercase) of each job's link in `all`, for the owner's approval of hosts. Never the path. */
+  hostById: Record<string, string>;
+  /** The latest job version id of each job in `all`: the scope of the page-read pass. */
+  versionById: Record<string, string>;
+  /** Page-read jobs whose link cannot be approved (http, a port, an IP address, a trailing dot, credentials): id to the reason. */
+  unapprovable: Record<string, string>;
+}
+
 /**
  * Jobs for which a gate run would ask for the posting page to read the work mode, by the work-mode reader's own
- * read-only preview (no request, no write). The run's network guard stops such a request, and the run with it.
+ * read-only preview (no request, no write). Unless the owner approved the hosts (--allow-page-hosts), the run's network guard stops such a request, and the run with it.
  */
-export async function readGatePageReads(db: DecisionQueryable, context: WorkspaceContext): Promise<{ all: string[]; due: string[] }> {
+export async function readGatePageReads(db: DecisionQueryable, context: WorkspaceContext): Promise<GatePageReads> {
   const all: string[] = [];
   const due: string[] = [];
+  const hostById: Record<string, string> = {};
+  const versionById: Record<string, string> = {};
+  const unapprovable: Record<string, string> = {};
   for (const job of await selectGatePageReadCandidates(db, context.workspaceId, GATE_VERSION)) {
     if (normalizeWorkMode(job.workplace_type) !== "UNKNOWN" || !requestablePage(job.canonical_url)) continue;
     const preview = await enrichWorkModeIfNeeded(queryOnly(db), context, job, { readOnly: true });
     if (preview.fetch_skipped !== true) continue;
     all.push(job.canonical_job_id);
+    versionById[job.canonical_job_id] = job.job_version_id;
+    hostById[job.canonical_job_id] = new URL(job.canonical_url.trim()).hostname.toLowerCase();
+    const issue = pageLinkIssue(job.canonical_url);
+    if (issue) unapprovable[job.canonical_job_id] = issue;
     if (job.gate_due) due.push(job.canonical_job_id);
   }
-  return { all, due };
+  return { all, due, hostById, versionById, unapprovable };
 }
+
+/** The hosts of the approvable page-read jobs with the number of jobs on each. */
+export function pageReadHostCounts(reads: Pick<GatePageReads, "all" | "hostById" | "unapprovable">): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const id of reads.all) if (!(id in reads.unapprovable)) counts[reads.hostById[id]!] = (counts[reads.hostById[id]!] ?? 0) + 1;
+  return Object.fromEntries(Object.entries(counts).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+/** Read only: for each page-read job, the stored work-mode enrichment's status and source, and whether it has a current gate result. */
+export const readPageReadOutcomes = (db: DecisionQueryable, workspaceId: string, jobIds: readonly string[]): Promise<PageReadOutcome[]> =>
+  selectPageReadOutcomes(db, workspaceId, jobIds, GATE_VERSION);
+
+/** Read only: the RUNNING gate tasks, to name the job whose page read stopped the run. */
+export const readRunningGateTasks = (db: DecisionQueryable, workspaceId: string): Promise<RunningGateTask[]> =>
+  selectRunningGateTasks(db, workspaceId);
+
+/** Read only: the open gate task(s) of the page-read jobs, for the plan and for the refusal. */
+export const readOpenGateTasks = (db: DecisionQueryable, workspaceId: string, jobIds: readonly string[]): Promise<OpenGateTask[]> =>
+  selectOpenGateTasks(db, workspaceId, jobIds);
+
+/** Read only: open tasks of the run's stages with fewer than `needed` attempts left. */
+export const readLowAttemptTasks = (db: DecisionQueryable, workspaceId: string, taskTypes: readonly string[], needed: number): Promise<LowAttemptTask[]> =>
+  selectOpenTasksWithFewAttemptsLeft(db, workspaceId, taskTypes, needed);
+
+/** Read only: embedding batches still RUNNING (left by a stopped worker), with their PENDING items. */
+export const readRunningEmbeddingBatches = (db: DecisionQueryable, workspaceId: string): Promise<RunningEmbeddingBatch[]> =>
+  selectRunningEmbeddingBatches(db, workspaceId);
