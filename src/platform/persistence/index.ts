@@ -42,6 +42,39 @@ export async function withReadOnlySession<T>(
   }
 }
 
+/**
+ * Runs `work` inside one transaction that is committed only when `commit` is true and `work` returns; a refusal by
+ * `approve` or any error rolls it back. `approve` receives the connected database and branch before anything else is
+ * read, and throws to refuse them. For a command that must be a dry run unless told otherwise. Give it a direct endpoint.
+ */
+export async function withTransactionSession<T>(
+  connection: pg.ClientConfig,
+  approve: (identity: SessionIdentity) => void,
+  work: (db: SessionQueryable) => Promise<T>,
+  commit: boolean,
+): Promise<T> {
+  const client = new pg.Client(connection);
+  client.on("error", () => undefined);
+  await client.connect();
+  try {
+    await client.query("BEGIN");
+    try {
+      const { rows } = await client.query(
+        "SELECT current_database() AS database_name, current_setting('neon.branch_id', TRUE) AS branch_id",
+      );
+      approve({ databaseName: rows[0]?.database_name ?? null, branchId: rows[0]?.branch_id ?? null });
+      const result = await work(client);
+      await client.query(commit ? "COMMIT" : "ROLLBACK");
+      return result;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    }
+  } finally {
+    await client.end();
+  }
+}
+
 /** The host and port the driver itself will connect to for these settings. Opens nothing. */
 export function databaseEndpoint(connection: pg.ClientConfig): { host: string; port: number } {
   const { host, port } = new pg.Client(connection) as unknown as { host: string; port: number };
