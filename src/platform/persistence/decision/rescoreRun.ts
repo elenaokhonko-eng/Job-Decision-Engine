@@ -344,7 +344,7 @@ export interface RunningGateTask {
 export async function selectRunningGateTasks(db: Queryable, workspaceId: string): Promise<RunningGateTask[]> {
   const { rows } = await db.query(
     `SELECT task.id::text AS task_id, version.canonical_job_id::text AS canonical_job_id, task.attempt_count, task.max_attempts,
-            (SELECT COUNT(*)::int FROM pipeline_task_attempts waited WHERE waited.task_id = task.id AND waited.status = 'BLOCKED') AS waited_attempts,
+            (SELECT COUNT(*)::int FROM pipeline_task_attempts waited WHERE waited.task_id = task.id AND waited.status = 'BLOCKED' AND waited.attempt_number <= task.attempt_count) AS waited_attempts,
             task.lease_expires_at::text AS lease_expires_at, task.claimed_by
        FROM pipeline_tasks task
        LEFT JOIN job_versions version ON version.workspace_id = task.workspace_id AND version.id::text = task.payload->>'job_version_id'
@@ -370,7 +370,7 @@ export async function selectOpenGateTasks(db: Queryable, workspaceId: string, jo
   if (!jobIds.length) return [];
   const { rows } = await db.query(
     `SELECT job.id::text AS canonical_job_id, task.id::text AS task_id, task.status, task.attempt_count, task.max_attempts,
-            (SELECT COUNT(*)::int FROM pipeline_task_attempts waited WHERE waited.task_id = task.id AND waited.status = 'BLOCKED') AS waited_attempts
+            (SELECT COUNT(*)::int FROM pipeline_task_attempts waited WHERE waited.task_id = task.id AND waited.status = 'BLOCKED' AND waited.attempt_number <= task.attempt_count) AS waited_attempts
        FROM canonical_jobs job
        JOIN pipeline_tasks task ON task.workspace_id = job.workspace_id AND task.task_type = 'APPLY_HARD_GATES'
         AND task.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT') AND task.payload->>'job_version_id' = job.latest_job_version_id::text
@@ -410,7 +410,7 @@ export async function selectOpenTasksWithFewAttemptsLeft(
        FROM pipeline_tasks task
        CROSS JOIN LATERAL (
          SELECT COUNT(*)::int AS n FROM pipeline_task_attempts attempt
-          WHERE attempt.task_id = task.id AND attempt.status = 'BLOCKED'
+          WHERE attempt.task_id = task.id AND attempt.status = 'BLOCKED' AND attempt.attempt_number <= task.attempt_count
        ) waited
        LEFT JOIN job_versions version ON version.workspace_id = task.workspace_id AND version.id::text = task.payload->>'job_version_id'
       WHERE task.workspace_id = $1::uuid AND task.task_type = ANY($2::text[])

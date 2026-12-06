@@ -483,9 +483,16 @@ async function apply(
     const work = { claimed, completed: count("completed"), failed: count("failed"), deadLettered: count("deadLettered"), blocked: count("blocked") };
     if (passSince && onlyWaitsLeft(progress, snapshot.state, work, taskTypes)) {
       const since = passSince;
-      const waits = await read(args, connection, dependencies, (db) => readRunStageWaitsSince(db, workspaceId, taskTypes, since)).catch(() => null);
+      let waits: Awaited<ReturnType<typeof readRunStageWaitsSince>>;
+      try {
+        waits = await read(args, connection, dependencies, (db) => readRunStageWaitsSince(db, workspaceId, taskTypes, since));
+      } catch (error) {
+        outcome = "STOPPED";
+        reasons = [`after pass ${passNumber}: the waiting tasks could not be read (${safeRefusal(error)})`];
+        break;
+      }
       // Drained only when every task the pass left waiting waits for job content; any other wait keeps the no-progress stop.
-      if (waits?.length && waits.every((wait) => wait.waits_on === "JOB_CONTENT")) {
+      if (waits.length && waits.every((wait) => wait.waits_on === "JOB_CONTENT")) {
         waitingOnContent = { jobs: waits.reduce((sum, wait) => sum + wait.jobs, 0), tasks: waits.reduce((sum, wait) => sum + wait.tasks, 0) };
         log(`  drained; ${waitingOnContent.jobs} jobs waiting on content (${waitingOnContent.tasks} tasks woken and waiting again)`);
         outcome = "DRAINED";

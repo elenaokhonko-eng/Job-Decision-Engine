@@ -97,7 +97,12 @@ export async function findExpiredSnippetOnlyJobs(
                WHERE fetch_task.workspace_id = canonical.workspace_id
                  AND fetch_task.task_type = 'FETCH_JOB_CONTENT'
                  AND fetch_task.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT')
-                 AND fetch_task.attempt_count < fetch_task.max_attempts
+                 -- Attempts used: pickups that only waited for a dependency use none (platform/orchestration attemptBudget).
+                 AND GREATEST(fetch_task.attempt_count - (
+                       SELECT COUNT(*) FROM pipeline_task_attempts waited
+                        WHERE waited.task_id = fetch_task.id AND waited.status = 'BLOCKED'
+                          AND waited.attempt_number <= fetch_task.attempt_count
+                     ), 0) < fetch_task.max_attempts
                  AND fetch_version.canonical_job_id = canonical.id
             ) AS fetch_in_flight,
             EXISTS (

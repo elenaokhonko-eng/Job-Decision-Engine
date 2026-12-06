@@ -117,6 +117,19 @@ describe.skipIf(skipReal)("pickups that only wait use no attempt (PostgreSQL)", 
     expect(failures.rows[0].n).toBe(MAX_ATTEMPTS);
   });
 
+  it("waits from before an attempt_count reset do not count after it: real failures dead-letter at the limit", async () => {
+    for (let wait = 0; wait < 5; wait += 1) await waitOnce();
+    // A reopen resets attempt_count and leaves the attempt rows (as reopenUnstampedDeciderReassessments does).
+    await pool.query(`UPDATE pipeline_tasks SET status = 'PENDING', attempt_count = 0, available_at = NOW() WHERE id = $1`, [TASK_ID]);
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+      const claimed = await claimOne();
+      expect(claimed.waitedAttempts).toBe(0);
+      await failPipelineTask(claimed, `real failure ${attempt}`, pool, { context });
+      expect((await task()).status).toBe(attempt < MAX_ATTEMPTS ? "RETRY_WAIT" : "DEAD_LETTER");
+      if (attempt < MAX_ATTEMPTS) await due();
+    }
+  });
+
   it("the plan's warning still lists a task with fewer than 3 real attempts left", async () => {
     for (let attempt = 1; attempt <= MAX_ATTEMPTS - 2; attempt += 1) {
       const claimed = await claimOne();

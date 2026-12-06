@@ -605,7 +605,7 @@ export const CLAIM_PIPELINE_TASKS_SQL = `
           WHERE t.id = claimable.id
           RETURNING t.*,
             (SELECT COUNT(*)::int FROM pipeline_task_attempts waited
-              WHERE waited.task_id = t.id AND waited.status = 'BLOCKED') AS waited_attempts
+              WHERE waited.task_id = t.id AND waited.status = 'BLOCKED' AND waited.attempt_number < t.attempt_count) AS waited_attempts
         `;
 
 export async function claimPipelineTasks(
