@@ -990,6 +990,38 @@ describe.skipIf(skipReal)("production run on a database", () => {
               { status: 200, headers: { "content-type": "text/html" } });
           };`);
 
+        it("the allowance is for the whole run: a second scoped pass runs into what the first left, and the run stops with allowance used up", async () => {
+          // One approved read (cap 6). The page is four requests (three hops and the page), so two passes cannot both read it.
+          const job = await seedPageJob("allowance-two-passes", "/chain/3/0");
+          const dir = logDir();
+          const result = await run(
+            [...argv(), ...applying(dir, ["--allow-page-hosts=jobs.example.test", "--expect-page-reads=1"])],
+            {
+              workerPreloads: [provider(false), chainPages],
+              // After the first scoped pass the job is made due again (its read forgotten, its gate task pending), so the next
+              // scoped pass claims it and asks for the same page a second time.
+              afterWorker: async (pass) => {
+                if (pass !== 1) return;
+                await sql(`DELETE FROM work_mode_enrichments WHERE canonical_job_id = $1`, [job.canonicalJobId]);
+                await sql(`DELETE FROM gate_decisions WHERE job_version_id = $1`, [job.jobVersionId]);
+                await sql(`UPDATE canonical_jobs SET workplace_type = NULL, processing_state = 'RAW_STAGED', processing_status = 'RAW_STAGED', gate_decision = NULL WHERE id = $1`, [job.canonicalJobId]);
+                await sql(`UPDATE pipeline_tasks SET status = 'PENDING', attempt_count = 0, lease_id = NULL, lease_expires_at = NULL, claimed_by = NULL, completed_at = NULL, available_at = NOW()
+                            WHERE task_type = 'APPLY_HARD_GATES' AND payload->>'job_version_id' = $1`, [job.jobVersionId]);
+              },
+            },
+          );
+          const logs = passLogs(dir).map((name) => fs.readFileSync(path.join(dir, name), "utf8"));
+          expect(result.code, result.text).toBe(1);
+          const done = report(dir);
+          expect(done.reasons.join("|")).toContain("STOPPED: page-request allowance used up");
+          // Pass 1 read the page (4 requests); pass 2 got only what was left (2), so the run made 6 in all, not 4 + 6.
+          expect(logs[0]!.match(/^PAGE READ /gm)).toHaveLength(4);
+          const total = logs.reduce((sum, text) => sum + (text.match(/^PAGE READ /gm)?.length ?? 0), 0);
+          expect(total).toBeLessThanOrEqual(1 * 6);
+          expect(done.page_reads.requests_by_host["jobs.example.test"]).toBeLessThanOrEqual(6);
+          await retire();
+        }, 600_000);
+
         it("a page read after the page-read pass stops the run: page hosts are allowed in the first, scoped pass only", async () => {
           const first = await seedPageJob("scoped-a", "/remote");
           let second: StackJob | undefined;
