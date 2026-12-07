@@ -28,8 +28,8 @@ describe.skipIf(skipReal)("hard gate: an unknown work mode does not request a pa
     await stack?.close();
   });
 
-  async function gateOne(key: string, pageReadHosts?: readonly string[]) {
-    const seeded = await s().seedRoutableJob(key, { workplaceType: "UNKNOWN", location: "Asia" });
+  async function gateOne(key: string, pageReadHosts?: readonly string[], location = "Asia") {
+    const seeded = await s().seedRoutableJob(key, { workplaceType: "UNKNOWN", location });
     const fetchSpy = vi.fn(async () => new Response("<html><body>Work model: fully remote.</body></html>", { status: 200, headers: { "content-type": "text/html" } }));
     vi.stubGlobal("fetch", fetchSpy);
     const summary = await runHardGates(s().db, {
@@ -46,7 +46,7 @@ describe.skipIf(skipReal)("hard gate: an unknown work mode does not request a pa
       `SELECT 1 FROM work_mode_enrichments WHERE workspace_id = $1 AND canonical_job_id = $2`,
       [s().ctx.workspaceId, seeded.canonicalJobId],
     );
-    return { summary, job: rows[0], fetchSpy, enrichments: enrichments.length };
+    return { summary, job: rows[0], fetchSpy, enrichments: enrichments.length, seeded };
   }
 
   it("ends NEEDS_VERIFICATION with no network call and no stored enrichment when no host is approved", async () => {
@@ -60,9 +60,40 @@ describe.skipIf(skipReal)("hard gate: an unknown work mode does not request a pa
   });
 
   it("reads the page when its host is approved", async () => {
-    const { job, fetchSpy } = await gateOne("approved", ["example.test"]);
+    const { job, fetchSpy, enrichments } = await gateOne("approved", ["example.test"]);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(job.processing_state).not.toBe("NEEDS_VERIFICATION");
+    expect(job.workplace_type).toBe("REMOTE");
+    expect(enrichments).toBe(1);
+    const { rows } = await s().db.query(
+      `SELECT workplace_type, status, source_type FROM work_mode_enrichments WHERE workspace_id = $1 AND source_url LIKE '%approved%'`,
+      [s().ctx.workspaceId],
+    );
+    expect(rows).toEqual([{ workplace_type: "REMOTE", status: "ENRICHED", source_type: "CANONICAL_PAGE" }]);
+  });
+
+  it("a Singapore job gated without approval gets the assumed hybrid for that decision only; a later approved run reads the page and stores it", async () => {
+    const first = await gateOne("sg", undefined, "Singapore");
+    expect(first.fetchSpy).not.toHaveBeenCalled();
+    expect(first.job.processing_state).not.toBe("HARD_REJECTED");
+    const { rows: facts } = await s().db.query(
+      `SELECT workability_facts->>'attendance_basis' AS wt FROM canonical_jobs WHERE workspace_id = $1 AND id = $2`,
+      [s().ctx.workspaceId, first.seeded.canonicalJobId],
+    );
+    expect(facts[0].wt).toBe("OWNER_POLICY_DEFAULT_SG_UNKNOWN_WORK_MODE");
+    expect(first.job.workplace_type).toBe("UNKNOWN");
+    expect(first.enrichments).toBe(0);
+    const fetchSpy = vi.fn(async () => new Response("<html><body>Work model: fully remote.</body></html>", { status: 200, headers: { "content-type": "text/html" } }));
+    vi.stubGlobal("fetch", fetchSpy);
+    await runHardGates(s().db, { context: s().ctx, canonicalJobIds: [first.seeded.canonicalJobId], reprocess: true, pageReadHosts: ["example.test"] });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const { rows } = await s().db.query(
+      `SELECT canonical.workplace_type AS job_mode, enrichment.workplace_type AS stored_mode
+         FROM canonical_jobs canonical JOIN work_mode_enrichments enrichment ON enrichment.canonical_job_id = canonical.id
+        WHERE canonical.workspace_id = $1 AND canonical.id = $2`,
+      [s().ctx.workspaceId, first.seeded.canonicalJobId],
+    );
+    expect(rows).toEqual([{ job_mode: "REMOTE", stored_mode: "REMOTE" }]);
   });
 
   it("counts observations the normalise seed will queue, by source, without those with an open task", async () => {

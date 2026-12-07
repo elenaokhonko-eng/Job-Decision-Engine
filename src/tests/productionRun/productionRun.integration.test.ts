@@ -689,6 +689,12 @@ describe.skipIf(skipReal)("production run on a database", () => {
       expect(gated.gate_decision).not.toBe("HARD_REJECT");
       expect(await sql(`SELECT 1 FROM gate_decisions WHERE canonical_job_id = $1 AND decision = 'NEEDS_VERIFICATION' AND rejection_codes::text LIKE '%GATE_UNKNOWN_WORK_MODE%'`, [job.canonicalJobId])).not.toHaveLength(0);
       expect(await sql(`SELECT 1 FROM work_mode_enrichments WHERE canonical_job_id = $1`, [job.canonicalJobId])).toEqual([]);
+      // A later plan does not count it as a page-read job of the run (it is not due and the run does not read it): it is information only,
+      // so the forecast equals what an approved apply would read (nothing for this job).
+      const again = await run(argv());
+      expect(again.text).toContain("jobs whose gate run would ask for a posting page=0");
+      expect(again.text).toContain("needs verification because their page was not read: 1 (jobs.example.test=1); not read by this run");
+      expect(again.text).not.toContain("--expect-page-reads=");
     }, 300_000);
 
     describe("with approved posting-page hosts (--allow-page-hosts, --expect-page-reads)", () => {

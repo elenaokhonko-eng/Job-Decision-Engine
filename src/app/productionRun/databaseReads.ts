@@ -45,7 +45,7 @@ import { OWNER_SAVED_SOURCE_NAMES } from "../../services/jobArchiveHardRejectedP
 import { enrichWorkModeIfNeeded } from "../../services/workModeEnrichment.js";
 import { runZeroChecks, staleStageResults } from "../../tasks/integrityZeroChecks.js";
 import { DEFAULT_USER_KEY, DEFAULT_WORKSPACE_KEY, resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
-import { BASE_TASK_TYPES, PROVIDER_TASK_TYPES } from "./settings.js";
+import { BASE_TASK_TYPES, NORMALIZE_SEED_MAX_PER_PASS, PROVIDER_TASK_TYPES } from "./settings.js";
 
 /**
  * Only the query method of the session's client. Older helpers take a client with `connect` and no `release` for a pool
@@ -161,11 +161,11 @@ export const readSeedableObservations = (db: DecisionQueryable, workspaceId: str
   countSeedableObservationsBySource(db, workspaceId);
 
 /** The plan line about observations the run queues by itself; without --include-normalize they are left alone. */
-export function seedableObservationsLine(counts: Readonly<Record<string, number>>, includeNormalize: boolean): string {
+export function seedableObservationsLine(counts: Readonly<Record<string, number>>, includeNormalize: boolean, maxPerPass = NORMALIZE_SEED_MAX_PER_PASS): string {
   const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
   const bySource = Object.entries(counts).map(([source, n]) => `${source}=${n}`).join(", ");
   return includeNormalize
-    ? `will be queued by the run (normalise seed, besides the open tasks above): ${total}${total ? ` (${bySource})` : ""}`
+    ? `normalise seed will consider ${total}${total ? ` (${bySource})` : ""}; at most ${maxPerPass} per pass, besides the open tasks above`
     : `left alone (no --include-normalize): ${total} observation(s) without a job version${total ? ` (${bySource})` : ""}`;
 }
 
@@ -182,12 +182,16 @@ const requestablePage = (link: string): boolean => {
 };
 
 export interface GatePageReads {
+  /** The jobs this run's page-read pass can read: those it will gate (a gate or extraction task is open, or no current gate result). */
   all: string[];
   due: string[];
   /** The host (lowercase) of each job's link in `all`, for the owner's approval of hosts. Never the path. */
   hostById: Record<string, string>;
   /** The latest job version id of each job in `all`: the scope of the page-read pass. */
   versionById: Record<string, string>;
+  /** Jobs that need a page but are not due to be gated: the run does not read them (an earlier run sent them to needs-verification without a read). Hosts only, with counts. */
+  notReadIds: string[];
+  notReadHostCounts: Record<string, number>;
   /** Page-read jobs whose link cannot be approved (http, a port, an IP address, a trailing dot, credentials): id to the reason. */
   unapprovable: Record<string, string>;
 }
@@ -202,10 +206,18 @@ export async function readGatePageReads(db: DecisionQueryable, context: Workspac
   const hostById: Record<string, string> = {};
   const versionById: Record<string, string> = {};
   const unapprovable: Record<string, string> = {};
+  const notReadIds: string[] = [];
+  const notReadHostCounts: Record<string, number> = {};
   for (const job of await selectGatePageReadCandidates(db, context.workspaceId, GATE_VERSION)) {
     if (normalizeWorkMode(job.workplace_type) !== "UNKNOWN" || !requestablePage(job.canonical_url)) continue;
     const preview = await enrichWorkModeIfNeeded(queryOnly(db), context, job, { readOnly: true });
     if (preview.fetch_skipped !== true) continue;
+    if (!job.gate_due) {
+      notReadIds.push(job.canonical_job_id);
+      const host = new URL(job.canonical_url.trim()).hostname.toLowerCase();
+      notReadHostCounts[host] = (notReadHostCounts[host] ?? 0) + 1;
+      continue;
+    }
     all.push(job.canonical_job_id);
     versionById[job.canonical_job_id] = job.job_version_id;
     hostById[job.canonical_job_id] = new URL(job.canonical_url.trim()).hostname.toLowerCase();
@@ -213,7 +225,7 @@ export async function readGatePageReads(db: DecisionQueryable, context: Workspac
     if (issue) unapprovable[job.canonical_job_id] = issue;
     if (job.gate_due) due.push(job.canonical_job_id);
   }
-  return { all, due, hostById, versionById, unapprovable };
+  return { all, due, hostById, versionById, notReadIds, notReadHostCounts: Object.fromEntries(Object.entries(notReadHostCounts).sort(([a], [b]) => a.localeCompare(b))), unapprovable };
 }
 
 /** The hosts of the approvable page-read jobs with the number of jobs on each. */

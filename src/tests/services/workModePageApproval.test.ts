@@ -5,7 +5,8 @@ import {
   PAGE_READ_HOSTS_ENV,
 } from "../../tasks/stageTaskWorker.js";
 import { PAGE_HOSTS_ENV } from "../../app/productionRun/networkGuardRules.js";
-import { enrichWorkModeIfNeeded, PAGE_NOT_READ_EVIDENCE } from "../../services/workModeEnrichment.js";
+import { isAllowedPageRead } from "../../app/productionRun/networkGuardRules.js";
+import { enrichWorkModeIfNeeded, isPageReadApproved, PAGE_NOT_READ_EVIDENCE } from "../../services/workModeEnrichment.js";
 import { seedableObservationsLine } from "../../app/productionRun/databaseReads.js";
 
 // Deterministic: a recording pool and a stubbed fetch. No network.
@@ -97,6 +98,22 @@ describe("work-mode page read needs the owner's approval of the host", () => {
   });
 });
 
+describe("the enrichment's approval rule equals the network guard's", () => {
+  it.each([
+    "https://boards.example.test/a",
+    "http://boards.example.test/a",
+    "https://boards.example.test:8443/a",
+    "https://user:pw@boards.example.test/a",
+    "https://user@boards.example.test/a",
+    "https://sub.boards.example.test/a",
+    "https://other.example.test/a",
+    "https://BOARDS.example.test/a",
+  ])("%s", (link) => {
+    const hosts = ["boards.example.test"];
+    expect(isPageReadApproved(link, hosts)).toBe(isAllowedPageRead(new URL(link), "GET", new Set(hosts)));
+  });
+});
+
 describe("worker settings", () => {
   it("reads the approved hosts from the run's variable, and none without it", () => {
     expect(PAGE_READ_HOSTS_ENV).toBe(PAGE_HOSTS_ENV);
@@ -107,8 +124,8 @@ describe("worker settings", () => {
 
 describe("plan line for observations the run queues itself", () => {
   it("names the sources with --include-normalize and says they are left alone without it", () => {
-    expect(seedableObservationsLine({ ASHBY: 2, GREENHOUSE: 3 }, true)).toBe("will be queued by the run (normalise seed, besides the open tasks above): 5 (ASHBY=2, GREENHOUSE=3)");
+    expect(seedableObservationsLine({ ASHBY: 2, GREENHOUSE: 3 }, true)).toBe("normalise seed will consider 5 (ASHBY=2, GREENHOUSE=3); at most 200 per pass, besides the open tasks above");
     expect(seedableObservationsLine({ ASHBY: 2 }, false)).toContain("left alone");
-    expect(seedableObservationsLine({}, true)).toContain(": 0");
+    expect(seedableObservationsLine({}, true)).toContain("will consider 0");
   });
 });

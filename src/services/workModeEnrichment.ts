@@ -81,6 +81,8 @@ export const PAGE_NOT_READ_EVIDENCE = "Posting page not read: its host was not a
 export function isPageReadApproved(canonicalUrl: string | null | undefined, hosts: readonly string[] | undefined): boolean {
   const url = safeHttpUrl(canonicalUrl);
   if (!url || isLinkedInUrl(url)) return false;
+  // The network guard's rule for an approved page read (src/app/productionRun/networkGuardRules.ts, isAllowedPageRead): https, default port, no credentials, exact host.
+  if (url.protocol !== "https:" || url.port !== "" || url.username !== "" || url.password !== "") return false;
   return (hosts ?? []).some((host) => host.trim().toLowerCase() === url.hostname.toLowerCase());
 }
 

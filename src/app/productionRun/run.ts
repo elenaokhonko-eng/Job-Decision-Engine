@@ -287,6 +287,9 @@ async function execute(
     log(`jobs whose gate run would ask for a posting page=${all.length}, of them due to be gated=${due.length}`);
     if (all.length && !args.pageReads) log(`  no --allow-page-hosts: no page is requested; these jobs go to needs-verification (work mode unknown, page not read); first ids: ${(due.length ? due : all).slice(0, 10).join(",")}`);
     else if (all.length) log(`  the page is requested only for the approved hosts; first ids: ${(due.length ? due : all).slice(0, 10).join(",")}`);
+    if (start.pageReads.notReadIds.length) {
+      log(`needs verification because their page was not read: ${start.pageReads.notReadIds.length} (${Object.entries(start.pageReads.notReadHostCounts).map(([host, n]) => `${host}=${n}`).join(", ")}); not read by this run`);
+    }
     const hostCounts = pageReadHostCounts(start.pageReads);
     // Hosts only, and only in the plan: the owner copies them into --allow-page-hosts, with the count into --expect-page-reads.
     // Ids and counts only. Not printed by an apply without the approval arguments, which is unchanged.

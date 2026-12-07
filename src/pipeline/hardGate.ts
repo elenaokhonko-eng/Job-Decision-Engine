@@ -1226,7 +1226,9 @@ export async function runHardGates(
           workModeFetchSkipped = enriched.fetch_skipped === true;
           if (enriched.workplace_type !== "UNKNOWN") {
             rawJobAdapter.workplace_type = enriched.workplace_type;
-            await client.query(
+            // A page that was not read leaves no stored work mode: the value (the Singapore assumed hybrid) serves this decision only,
+            // so a later run that is allowed the page still asks for it.
+            if (!workModeFetchSkipped) await client.query(
               `UPDATE canonical_jobs
                SET workplace_type = $1, updated_at = NOW()
                WHERE workspace_id = $2 AND id = $3`,
@@ -1367,6 +1369,14 @@ export async function runHardGates(
         if (canonicalUpdate.rowCount !== 1) {
           await rollbackJob();
           continue;
+        }
+        // The gate's own update above writes ASSUMED_HYBRID on a pass; with the page not read that value is not stored either.
+        if (workModeFetchSkipped && !preview && String(rawJobAdapter.workplace_type) === "ASSUMED_HYBRID") {
+          await client.query(
+            `UPDATE canonical_jobs SET workplace_type = $3
+              WHERE workspace_id = $1 AND id = $2 AND workplace_type = 'ASSUMED_HYBRID'`,
+            [ctx.workspaceId, job.id, job.workplace_type ?? null],
+          );
         }
 
         // Validate the complete audit envelope before writing the immutable row.
