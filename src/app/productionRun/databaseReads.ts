@@ -11,6 +11,7 @@ import {
   countJobsAmong,
   countMatcherProfileFacts,
   countOpenTasksByType,
+  countSeedableObservationsBySource,
   countProcessingErrorJobs,
   countTaskAttemptsSince,
   countWaitingJobsByState,
@@ -153,6 +154,19 @@ export async function readStateSnapshot(db: DecisionQueryable, workspaceId: stri
     zeroSamples: Object.fromEntries(checks.filter((check) => check.total > 0).map((check) => [check.name, check.sample])),
     leftBehind: await selectLeftBehindJobIds(db, workspaceId, ["NORMALIZE_OBSERVATION", ...BASE_TASK_TYPES]),
   };
+}
+
+/** Read only: observations the run's normalise seed will queue by itself, by source name (none counted that already has an open task). */
+export const readSeedableObservations = (db: DecisionQueryable, workspaceId: string): Promise<Record<string, number>> =>
+  countSeedableObservationsBySource(db, workspaceId);
+
+/** The plan line about observations the run queues by itself; without --include-normalize they are left alone. */
+export function seedableObservationsLine(counts: Readonly<Record<string, number>>, includeNormalize: boolean): string {
+  const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+  const bySource = Object.entries(counts).map(([source, n]) => `${source}=${n}`).join(", ");
+  return includeNormalize
+    ? `will be queued by the run (normalise seed, besides the open tasks above): ${total}${total ? ` (${bySource})` : ""}`
+    : `left alone (no --include-normalize): ${total} observation(s) without a job version${total ? ` (${bySource})` : ""}`;
 }
 
 export const countRatedYesFound = countJobsAmong;

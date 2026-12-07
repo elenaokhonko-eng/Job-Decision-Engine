@@ -68,6 +68,26 @@ export interface WorkModeEnrichmentOptions {
    * steps as the hard gate. `fetch_skipped` marks results that could differ.
    */
   readonly readOnly?: boolean;
+  /**
+   * Hosts (lowercase host names) whose posting page may be requested. Absent or empty: no page is requested for any host
+   * (owner decision, December 2026: an unknown work mode needs verification, not a page the run did not approve).
+   */
+  readonly pageReadHosts?: readonly string[];
+}
+
+export const PAGE_NOT_READ_EVIDENCE = "Posting page not read: its host was not approved for this run";
+
+/** True when the posting page of this link would be requested at all and its host is on the approved list. */
+export function isPageReadApproved(canonicalUrl: string | null | undefined, hosts: readonly string[] | undefined): boolean {
+  const url = safeHttpUrl(canonicalUrl);
+  if (!url || isLinkedInUrl(url)) return false;
+  return (hosts ?? []).some((host) => host.trim().toLowerCase() === url.hostname.toLowerCase());
+}
+
+/** True when fetchCanonicalWorkMode would send a request for this link (valid public http(s), not LinkedIn). */
+export function wouldRequestPage(canonicalUrl: string | null | undefined): boolean {
+  const url = safeHttpUrl(canonicalUrl);
+  return url !== null && !isLinkedInUrl(url);
 }
 
 export function generateEnrichmentFingerprint(
@@ -394,6 +414,7 @@ export async function enrichWorkModeIfNeeded(
   const persist = (result: WorkModeEnrichmentResult): Promise<void> =>
     readOnly ? Promise.resolve() : persistEnrichmentResult(clientOrPool, context, job, result);
   let fetchSkipped = false;
+  let pageNotRead = false;
   const currentMode = String(job.workplace_type || "").trim().toUpperCase();
   const fingerprint = generateEnrichmentFingerprint(job.canonical_url ?? null, job.job_version_id);
 
@@ -538,6 +559,9 @@ export async function enrichWorkModeIfNeeded(
   // 4. Fetch canonical posting URL (never in a read-only preview)
   if (job.canonical_url && readOnly) {
     fetchSkipped = true;
+  } else if (job.canonical_url && wouldRequestPage(job.canonical_url) && !isPageReadApproved(job.canonical_url, options.pageReadHosts)) {
+    // The host is not approved: no request, and nothing below is stored, so a later approved read is not blocked by a cached result.
+    pageNotRead = true;
   } else if (job.canonical_url) {
     const fetched = await fetchCanonicalWorkMode(job.canonical_url);
     if (fetched.workplace_type !== "UNKNOWN") {
@@ -560,7 +584,8 @@ export async function enrichWorkModeIfNeeded(
       ...makeSingaporeAssumedHybridResult(fingerprint),
       source_type: "STORED_DESCRIPTION",
     };
-    await persist(sgResult).catch(() => undefined);
+    if (!pageNotRead) await persist(sgResult).catch(() => undefined);
+    if (pageNotRead) return { ...sgResult, fetch_skipped: true };
     return fetchSkipped ? { ...sgResult, fetch_skipped: true } : sgResult;
   }
 
@@ -571,11 +596,12 @@ export async function enrichWorkModeIfNeeded(
     attendance_basis: "UNKNOWN",
     territory_restriction: null,
     work_auth_restriction: null,
-    evidence_quote: null,
+    evidence_quote: pageNotRead ? PAGE_NOT_READ_EVIDENCE : null,
     source_type: "CANONICAL_PAGE",
-    status: "GENUINELY_UNKNOWN",
+    status: pageNotRead ? "SKIPPED" : "GENUINELY_UNKNOWN",
     fingerprint,
   };
+  if (pageNotRead) return { ...fallbackResult, fetch_skipped: true };
   await persist(fallbackResult).catch(() => undefined);
   return fetchSkipped ? { ...fallbackResult, fetch_skipped: true } : fallbackResult;
 }

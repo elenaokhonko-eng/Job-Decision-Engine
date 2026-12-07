@@ -34,6 +34,8 @@ import {
   migrationFailures,
   pageReadHostCounts,
   readGatePageReads,
+  readSeedableObservations,
+  seedableObservationsLine,
   readLowAttemptTasks,
   readDatabaseNow,
   readRunStageWaitsSince,
@@ -253,11 +255,12 @@ async function execute(
     }
     const migrations = await migrationFailures(db);
     // Later reads rely on the checkout's own tables and views.
-    if (migrations.length) return { failures: migrations, context, snapshot: null };
+    if (migrations.length) return { failures: migrations, context, snapshot: null, seedable: null };
     const preflight = await readPreflight(db, context, { stage3: args.stage3Preferences, laneIntent: args.laneIntentPreferences });
     const attemptsSince = await selectDatabaseTime(db);
     const snapshot = await readStateSnapshot(db, context.workspaceId, { ratedYesIds, attemptsSince });
     const pageReads = await readGatePageReads(db, context);
+    const seedable = await readSeedableObservations(db, context.workspaceId);
     const ratedFound = await countRatedYesFound(db, context.workspaceId, ratedYesIds);
     const gateTasks = await readOpenGateTasks(db, context.workspaceId, pageReads.all);
     // Only when a page read is planned: every open task of the run's stages that a stop could leave with too few attempts.
@@ -267,7 +270,7 @@ async function execute(
           .filter((task) => !(task.task_type === "APPLY_HARD_GATES" && task.canonical_job_id !== null && gateJobs.has(task.canonical_job_id)))
       : [];
     const runningBatches = await readRunningEmbeddingBatches(db, context.workspaceId);
-    return { failures: preflight.failures, context, snapshot, attemptsSince, pageReads, ratedFound, facts: preflight.facts, gateTasks, lowTasks, runningBatches };
+    return { failures: preflight.failures, context, snapshot, attemptsSince, pageReads, seedable, ratedFound, facts: preflight.facts, gateTasks, lowTasks, runningBatches };
   });
 
   log(`mode=${args.apply ? "APPLY" : "PLAN"} target=${args.target} commit=${args.commit} stages=${taskTypes.join(",")}`);
@@ -276,12 +279,14 @@ async function execute(
     log(`profile facts used by the matcher=${start.facts.matcherFacts} embedded=${start.facts.embedded}`);
     log(`rated-yes ids=${ratedYesIds.length} found=${start.ratedFound} allowed to be newly rejected=${allowedRejects.size}`);
     log(countsLine(state));
+    log(seedableObservationsLine(start.seedable!, args.includeNormalize));
     log(`zero checks not zero=${JSON.stringify(nonZero(state.zero))}`);
     log(`dead letters=${state.deadLetterIds.length} processing errors=${state.processingError} saved or rated-yes already rejected=${state.protectedRejected.length}`);
     log(`passing the gate with no match or decision and no open task=${leftBehind.length}`);
     const { all, due } = start.pageReads;
     log(`jobs whose gate run would ask for a posting page=${all.length}, of them due to be gated=${due.length}`);
-    if (all.length) log(`  without --allow-page-hosts the network guard stops the run at such a request; first ids: ${(due.length ? due : all).slice(0, 10).join(",")}`);
+    if (all.length && !args.pageReads) log(`  no --allow-page-hosts: no page is requested; these jobs go to needs-verification (work mode unknown, page not read); first ids: ${(due.length ? due : all).slice(0, 10).join(",")}`);
+    else if (all.length) log(`  the page is requested only for the approved hosts; first ids: ${(due.length ? due : all).slice(0, 10).join(",")}`);
     const hostCounts = pageReadHostCounts(start.pageReads);
     // Hosts only, and only in the plan: the owner copies them into --allow-page-hosts, with the count into --expect-page-reads.
     // Ids and counts only. Not printed by an apply without the approval arguments, which is unchanged.

@@ -99,6 +99,30 @@ export async function countOpenTasksByType(db: Queryable, workspaceId: string): 
   return countsBy(rows);
 }
 
+/**
+ * Read only: observations the worker's normalise seed would queue (no job version, status PENDING or empty), by source name, without
+ * those that already have an open NORMALIZE_OBSERVATION task (the open-task count already holds them). Same filter as the seed in
+ * src/tasks/stageTaskWorker.ts.
+ */
+export async function countSeedableObservationsBySource(db: Queryable, workspaceId: string): Promise<Record<string, number>> {
+  const { rows } = await db.query(
+    `SELECT obs.source_name AS key, COUNT(*)::int AS n
+       FROM raw_job_observations obs
+      WHERE obs.workspace_id = $1::uuid
+        AND obs.job_version_id IS NULL
+        AND COALESCE(obs.processing_status, 'PENDING') = 'PENDING'
+        AND NOT EXISTS (
+          SELECT 1 FROM pipeline_tasks task
+           WHERE task.workspace_id = obs.workspace_id
+             AND task.task_type = 'NORMALIZE_OBSERVATION'
+             AND task.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT')
+             AND task.payload->>'observation_id' = obs.id::text)
+      GROUP BY 1 ORDER BY 1`,
+    [workspaceId],
+  );
+  return countsBy(rows);
+}
+
 export async function countWaitingJobsByState(db: Queryable, workspaceId: string): Promise<Record<string, number>> {
   const { rows } = await db.query(
     `SELECT COALESCE(job.processing_state, job.processing_status) AS key, COUNT(*)::int AS n

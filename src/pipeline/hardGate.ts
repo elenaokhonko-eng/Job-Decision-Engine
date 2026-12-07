@@ -973,6 +973,8 @@ export async function runHardGates(
      * requested. Nothing is written. The client must not already be in a transaction (the final rollback would end it).
      */
     preview?: (result: GatePreviewResult) => void;
+    /** Hosts whose posting page the gate may request for an unknown work mode. Absent or empty: no page is requested. */
+    pageReadHosts?: readonly string[];
     /** Optional immutable answer context supplied by a task caller. */
     verificationAnswerContext?: VerificationAnswerContext | null;
     /** Answer revision identity from the task payload; stale revisions are ignored. */
@@ -1220,7 +1222,7 @@ export async function runHardGates(
             workplace_type: job.workplace_type,
             location: job.location,
             description_text: job.description_text,
-          }, { readOnly: preview !== undefined });
+          }, { readOnly: preview !== undefined, pageReadHosts: options?.pageReadHosts });
           workModeFetchSkipped = enriched.fetch_skipped === true;
           if (enriched.workplace_type !== "UNKNOWN") {
             rawJobAdapter.workplace_type = enriched.workplace_type;

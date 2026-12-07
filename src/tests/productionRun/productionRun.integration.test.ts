@@ -667,22 +667,28 @@ describe.skipIf(skipReal)("production run on a database", () => {
       await sql(`UPDATE pipeline_tasks SET status = 'COMPLETED', repair_action = 'RECONCILED_SYNTHETIC' WHERE payload->>'job_version_id' = $1 AND status <> 'COMPLETED'`, [job.jobVersionId]);
     }, 300_000);
 
-    it("stops before a posting page is requested by the gate's work-mode read, and the plan had named the job", async () => {
-      const job = await s().seedRoutableJob("unknown-mode", { workplaceType: "", location: "London" });
-      // Not gated yet, work mode unknown, a public job page: the gate would read it.
+    it("makes no page request without approved hosts: the plan names the job, the gate sends it to needs-verification and the run goes on", async () => {
+      const job = await s().seedRoutableJob("unknown-mode", { workplaceType: "", location: "Asia" });
+      // Not gated yet, work mode unknown, a public job page: without an approval the gate does not read it.
       await sql(`UPDATE canonical_jobs SET workplace_type = NULL, canonical_url = 'https://jobs.example.test/synthetic-posting',
           processing_state = 'RAW_STAGED', processing_status = 'RAW_STAGED', gate_decision = NULL WHERE id = $1`, [job.canonicalJobId]);
       const plan = await run(argv());
       expect(plan.text).toContain("jobs whose gate run would ask for a posting page=1, of them due to be gated=1");
+      expect(plan.text).toContain("no --allow-page-hosts: no page is requested; these jobs go to needs-verification");
       expect(plan.text).toContain(job.canonicalJobId);
       fs.rmSync(callsFile, { force: true });
       const dir = logDir();
       const result = await run([...argv(), ...applying(dir)], { workerPreloads: [provider(false)] });
-      expect(result.code, fs.readFileSync(path.join(dir, "pass_1.log"), "utf8")).toBe(1);
-      expect(report(dir).reasons.join()).toContain("a request other than the embedding request was blocked");
-      expect(fs.readFileSync(path.join(dir, "pass_1.log"), "utf8")).toContain("NETWORK BLOCKED host=jobs.example.test");
+      expect(fs.readFileSync(path.join(dir, "pass_1.log"), "utf8")).not.toContain("NETWORK BLOCKED");
+      expect(report(dir).reasons.join()).not.toContain("a request other than the embedding request was blocked");
       expect(fs.existsSync(callsFile) ? fs.readFileSync(callsFile, "utf8") : "").not.toContain("jobs.example.test");
       expect(result.text).not.toContain("jobs.example.test");
+      // The gate's own result: unknown work mode needs verification (the later stages may move a flagged job on), never a rejection.
+      const gated = (await sql(`SELECT processing_state, gate_decision, rejection_reason FROM canonical_jobs WHERE id = $1`, [job.canonicalJobId]))[0];
+      expect(gated.processing_state).not.toBe("HARD_REJECTED");
+      expect(gated.gate_decision).not.toBe("HARD_REJECT");
+      expect(await sql(`SELECT 1 FROM gate_decisions WHERE canonical_job_id = $1 AND decision = 'NEEDS_VERIFICATION' AND rejection_codes::text LIKE '%GATE_UNKNOWN_WORK_MODE%'`, [job.canonicalJobId])).not.toHaveLength(0);
+      expect(await sql(`SELECT 1 FROM work_mode_enrichments WHERE canonical_job_id = $1`, [job.canonicalJobId])).toEqual([]);
     }, 300_000);
 
     describe("with approved posting-page hosts (--allow-page-hosts, --expect-page-reads)", () => {
@@ -1022,7 +1028,7 @@ describe.skipIf(skipReal)("production run on a database", () => {
           await retire();
         }, 600_000);
 
-        it("a page read after the page-read pass stops the run: page hosts are allowed in the first, scoped pass only", async () => {
+        it("a job that needs a page after the page-read pass is sent to needs-verification without a request: page hosts are allowed in the first, scoped pass only", async () => {
           const first = await seedPageJob("scoped-a", "/remote");
           let second: StackJob | undefined;
           const dir = logDir();
@@ -1033,21 +1039,21 @@ describe.skipIf(skipReal)("production run on a database", () => {
               // A job that needs a page read appears after pass 1; the passes after the page-read pass have no page host.
               afterWorker: async (pass) => {
                 if (pass !== 1) return;
-                second = await s().seedRoutableJob("scoped-b", { workplaceType: "", location: "London" });
+                second = await s().seedRoutableJob("scoped-b", { workplaceType: "", location: "Asia" });
                 await sql(`UPDATE canonical_jobs SET workplace_type = NULL, canonical_url = 'https://jobs.example.test/remote',
                     processing_state = 'RAW_STAGED', processing_status = 'RAW_STAGED', gate_decision = NULL WHERE id = $1`, [second.canonicalJobId]);
               },
             },
           );
           const logs = passLogs(dir).map((name) => fs.readFileSync(path.join(dir, name), "utf8").slice(-1500)).join("\n");
-          expect(result.code, `${result.text}\n${logs}`).toBe(1);
+          expect(`${result.text}\n${logs}`).not.toContain("NETWORK BLOCKED");
           const done = report(dir);
-          expect(done.reasons.join("|")).toContain("STOPPED: page read outside the page-read pass (host jobs.example.test;");
-          // The first job's read was made in the page-read pass and stored; the later pass made no page request at all.
+          expect(done.reasons.join("|")).not.toContain("page read outside the page-read pass");
+          // The first job's read was made in the page-read pass and stored; the later pass made no page request at all and stored nothing.
           expect(await sql(`SELECT status FROM work_mode_enrichments WHERE canonical_job_id = $1`, [first.canonicalJobId])).toEqual([{ status: "ENRICHED" }]);
           expect(await sql(`SELECT 1 FROM work_mode_enrichments WHERE canonical_job_id = $1`, [second!.canonicalJobId])).toEqual([]);
+          expect(await sql(`SELECT 1 FROM gate_decisions WHERE canonical_job_id = $1 AND decision = 'NEEDS_VERIFICATION'`, [second!.canonicalJobId])).not.toHaveLength(0);
           expect(done.page_reads.requests_by_host["jobs.example.test"]).toBe(1);
-          expect(done.last_pass).toBeGreaterThanOrEqual(2);
           await retire();
         }, 600_000);
 
