@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SourcePluginSchema } from "../../contracts/index.js";
 import {
   WORKDAY_MAX_PAGE_SIZE,
+  WORKDAY_REDIRECT_TARGET_MAX,
   WorkdayAdapter,
   selectSingaporeFacet,
   workdayDeadlineBudget,
@@ -308,6 +309,49 @@ describe("Workday CXS adapter", () => {
     const bad = await adapter(["data engineer"]).fetchJobs({ limit: 5, cursor: "wd:v1:0:0" });
     expect(bad.error).toContain("Location header unparsable");
     expect(bad.error).not.toContain("bad");
+  });
+
+  it.each([
+    ["protocol-relative off-host", "//other.example.test/x/y?q=1", ["https://other.example.test/x/y", "(off-host)"], /\?|q=1/],
+    ["userinfo", `https://user:pw-secret@${HOST}/login`, [`https://${HOST}/login`, "(same-host)"], /user|pw-secret|@/],
+    ["scheme downgrade", `http://${HOST}/login`, [`http://${HOST}/login`, "(same-host, scheme changed)"], /\(same-host\)/],
+    ["non-http scheme", "data:text/html,<script>alert(1)</script>", ["Location data: (non-http, not recorded)"], /script|alert|</],
+    ["javascript scheme", "javascript:alert(document.cookie)", ["Location javascript: (non-http, not recorded)"], /alert|cookie/],
+  ])("describes a %s redirect target safely", async (_label, location, expected, forbidden) => {
+    const { calls } = fakeTenant({ override: (call) => (call.method === "POST" ? new Response(null, { status: 303, headers: { Location: location } }) : undefined) });
+
+    const result = await adapter(["data engineer"]).fetchJobs({ limit: 5, cursor: "wd:v1:0:0" });
+
+    expect(result).toMatchObject({ success: false, isRateLimited: true, nextCursor: "wd:v1:0:0" });
+    for (const part of expected) expect(result.error).toContain(part);
+    expect(result.error).not.toMatch(forbidden);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("cuts an over-long redirect target", async () => {
+    fakeTenant({ override: (call) => (call.method === "POST" ? new Response(null, { status: 303, headers: { Location: `/${"a".repeat(5000)}` } }) : undefined) });
+
+    const result = await adapter(["data engineer"]).fetchJobs({ limit: 5, cursor: "wd:v1:0:0" });
+
+    const target = /Location (\S+) \(/.exec(result.error ?? "")?.[1] ?? "";
+    expect(target.length).toBeLessThanOrEqual(WORKDAY_REDIRECT_TARGET_MAX + 1);
+    expect(target.endsWith("…")).toBe(true);
+    expect(result.error!.length).toBeLessThan(600);
+  });
+
+  it.each([403, 429])("records only the server and auth scheme of a %s, never cookies", async (status) => {
+    fakeTenant({
+      override: (call) => (call.method === "POST"
+        ? new Response("denied", { status, headers: { Server: "example-edge", "WWW-Authenticate": 'Basic realm="private-realm"', "Set-Cookie": "sid=cookie-value-xyz" } })
+        : undefined),
+    });
+
+    const result = await adapter(["data engineer"]).fetchJobs({ limit: 5, cursor: "wd:v1:0:0" });
+
+    expect(result).toMatchObject({ success: false, isRateLimited: true, nextCursor: "wd:v1:0:0" });
+    expect(result.error).toContain("server=example-edge");
+    expect(result.error).toContain("www-authenticate=Basic");
+    expect(result.error).not.toMatch(/cookie|sid=|private-realm|realm/);
   });
 
   it("records only the server and auth scheme of a 401, never cookies or the challenge parameters", async () => {

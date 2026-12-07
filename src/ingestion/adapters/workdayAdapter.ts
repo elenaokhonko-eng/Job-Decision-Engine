@@ -97,7 +97,14 @@ export class WorkdaySourceError extends Error {
   }
 }
 
-/** Where a redirect points, as origin + pathname only (no query, fragment or credentials), and whether it stays on the tenant host. Never followed. */
+/** The longest redirect target (origin + pathname) put in an error; a longer one is cut and marked with "…". */
+export const WORKDAY_REDIRECT_TARGET_MAX = 200;
+
+/**
+ * Where a redirect points, as origin + pathname only (no query, fragment or credentials), printable ASCII, at most
+ * WORKDAY_REDIRECT_TARGET_MAX characters, and whether it stays on the tenant origin. A non-http target is named by its
+ * scheme only. Never followed.
+ */
 export function describeWorkdayRedirect(location: string | null, requestUrl: string): string {
   if (!location || !location.trim()) return "no Location header";
   let target: URL;
@@ -106,8 +113,16 @@ export function describeWorkdayRedirect(location: string | null, requestUrl: str
   } catch {
     return "Location header unparsable";
   }
-  const sameHost = target.host === new URL(requestUrl).host;
-  return `Location ${target.origin}${target.pathname} (${sameHost ? "same-host" : "off-host"})`;
+  if (target.protocol !== "https:" && target.protocol !== "http:") {
+    return `Location ${target.protocol.replace(/[^a-z0-9+.:-]/gi, "").slice(0, 20)} (non-http, not recorded)`;
+  }
+  const request = new URL(requestUrl);
+  const place = target.origin === request.origin
+    ? "same-host"
+    : target.host === request.host ? "same-host, scheme changed" : "off-host";
+  const described = `${target.origin}${target.pathname}`.replace(/[^ -~]/g, "");
+  const capped = described.length > WORKDAY_REDIRECT_TARGET_MAX ? `${described.slice(0, WORKDAY_REDIRECT_TARGET_MAX)}…` : described;
+  return `Location ${capped} (${place})`;
 }
 
 /** Allow-listed edge-identifying response headers: `server` and the first token of `www-authenticate`. Never cookies. */
