@@ -1307,7 +1307,7 @@ export async function runHardGates(
                     -- rejection_reason also carries operational history (an exhausted embedding repair, an engine error): the stamp
                     -- replaces it only while it still is what the gate itself wrote (empty, or the stored audit codes).
                     rejection_reason = CASE WHEN rejection_reason IS NULL OR rejection_reason = '' OR rejection_reason = $7 THEN $5 ELSE rejection_reason END,
-                    workplace_type = CASE WHEN $8::varchar = 'PASS' AND ($4::jsonb->>'workplace_type') = 'ASSUMED_HYBRID' THEN 'ASSUMED_HYBRID' ELSE workplace_type END,
+                    workplace_type = CASE WHEN $8::varchar = 'PASS' AND ($4::jsonb->>'workplace_type') = 'ASSUMED_HYBRID' AND NOT $9::boolean THEN 'ASSUMED_HYBRID' ELSE workplace_type END,
                     gate_decision = CASE WHEN $6::boolean THEN 'PASS' ELSE gate_decision END,
                     processing_state = CASE WHEN $6::boolean AND COALESCE(processing_state, processing_status) = 'NEEDS_VERIFICATION' THEN 'PREQUALIFIED' ELSE processing_state END,
                     processing_status = CASE WHEN $6::boolean AND COALESCE(processing_state, processing_status) = 'NEEDS_VERIFICATION' THEN 'PREQUALIFIED' ELSE processing_status END,
@@ -1319,6 +1319,8 @@ export async function runHardGates(
               refresh.kind === "CLEAR_FLAG",
               refresh.storedCodes.join(", "),
               gateResult.status,
+              // A page that was not read never leaves an assumed work mode stored on the job.
+              workModeFetchSkipped,
             ],
           )
           : await client.query(
@@ -1329,7 +1331,7 @@ export async function runHardGates(
                rejection_reason   = $3,
                gate_evidence_quotes = $4,
                workability_facts  = $5,
-               workplace_type = CASE WHEN $1::varchar = 'PASS' AND ($5::jsonb->>'workplace_type') = 'ASSUMED_HYBRID' THEN 'ASSUMED_HYBRID' ELSE workplace_type END,
+               workplace_type = CASE WHEN $1::varchar = 'PASS' AND ($5::jsonb->>'workplace_type') = 'ASSUMED_HYBRID' AND NOT $9::boolean THEN 'ASSUMED_HYBRID' ELSE workplace_type END,
                primary_lane = CASE WHEN $8::boolean THEN NULL ELSE primary_lane END,
                secondary_lanes = CASE WHEN $8::boolean THEN NULL ELSE secondary_lanes END,
                lane_confidence = CASE WHEN $8::boolean THEN NULL ELSE lane_confidence END,
@@ -1363,7 +1365,8 @@ export async function runHardGates(
             // No re-gate clears a score, decision or ranking column: the recompute overwrites them (only a HARD_REJECT, a
             // changed result, clears the recommendation, by the SQL above). A plain forced reprocess also resets the lane and
             // the match and lane pointers so routing and matching run again; a version refresh keeps those too.
-            reprocess && options?.versionRefresh !== true
+            reprocess && options?.versionRefresh !== true,
+            workModeFetchSkipped,
           ]
         );
         if (canonicalUpdate.rowCount !== 1) {

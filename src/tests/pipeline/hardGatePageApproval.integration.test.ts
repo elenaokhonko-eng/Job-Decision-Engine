@@ -59,6 +59,13 @@ describe.skipIf(skipReal)("hard gate: an unknown work mode does not request a pa
     expect(enrichments).toBe(0);
   });
 
+  it("a job with location Remote and an unknown work mode still passes the gate with no request and no enrichment row", async () => {
+    const { job, fetchSpy, enrichments } = await gateOne("remote", undefined, "Remote");
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(job.gate_decision).toBe("PASS");
+    expect(enrichments).toBe(0);
+  });
+
   it("reads the page when its host is approved", async () => {
     const { job, fetchSpy, enrichments } = await gateOne("approved", ["example.test"]);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
