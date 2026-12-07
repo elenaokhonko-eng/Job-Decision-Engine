@@ -568,7 +568,7 @@ companies:
     target_lanes:
       - CORE_AI_DATA
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: illumina
     name: Illumina
@@ -584,7 +584,7 @@ companies:
       - HEALTH_BIO_PHARMA
       - CORE_AI_DATA
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: roche
     name: Roche
@@ -614,7 +614,7 @@ companies:
     target_lanes:
       - HEALTH_BIO_PHARMA
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: gsk
     name: GSK
@@ -629,7 +629,7 @@ companies:
     target_lanes:
       - HEALTH_BIO_PHARMA
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: sanofi
     name: Sanofi
@@ -659,7 +659,7 @@ companies:
     target_lanes:
       - HEALTH_BIO_PHARMA
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: thomson_reuters
     name: Thomson Reuters
@@ -706,7 +706,7 @@ companies:
     target_lanes:
       - INVESTMENT_MARKETS_FINTECH
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: lseg
     name: LSEG
@@ -736,7 +736,7 @@ companies:
     target_lanes:
       - INVESTMENT_MARKETS_FINTECH
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: state_street
     name: State Street
@@ -751,7 +751,7 @@ companies:
     target_lanes:
       - INVESTMENT_MARKETS_FINTECH
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: northern_trust
     name: Northern Trust
@@ -766,7 +766,7 @@ companies:
     target_lanes:
       - INVESTMENT_MARKETS_FINTECH
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: manulife
     name: Manulife
@@ -842,7 +842,7 @@ companies:
     target_lanes:
       - INVESTMENT_MARKETS_FINTECH
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: visa
     name: Visa
@@ -857,7 +857,7 @@ companies:
     target_lanes:
       - INVESTMENT_MARKETS_FINTECH
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: mastercard
     name: Mastercard
@@ -872,7 +872,7 @@ companies:
     target_lanes:
       - INVESTMENT_MARKETS_FINTECH
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: salesforce
     name: Salesforce
@@ -902,7 +902,7 @@ companies:
     target_lanes:
       - INVESTMENT_MARKETS_FINTECH
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: iqvia
     name: IQVIA
@@ -918,7 +918,7 @@ companies:
       - HEALTH_BIO_PHARMA
       - CORE_AI_DATA
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: barclays
     name: Barclays
@@ -948,7 +948,7 @@ companies:
     target_lanes:
       - HEALTH_BIO_PHARMA
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   - id: johnson_and_johnson
     name: Johnson & Johnson
@@ -963,6 +963,6 @@ companies:
     target_lanes:
       - HEALTH_BIO_PHARMA
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-08 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the owner's machine on 8 Dec, HTTP 303/401 from GitHub runners on 14 Nov); no workaround; one manual check a month
 
   # ── End Workday career sites ──────────────────────────────────────────

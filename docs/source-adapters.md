@@ -15,7 +15,7 @@ npm run sources:sync
 `config/source-plugins/*.yml` is the runtime source manifest. Sync it with `npm run sources:sync`; the active revision in PostgreSQL is what the source runner uses. `config/sources.yml` is retained only as a legacy config-registry import and is not read by the live adapter runner.
 
 - Greenhouse, Ashby, Lever, Workable, SmartRecruiters: employer ATS boards. Workable reads the public careers widget (one request per board, full snapshot paged locally). SmartRecruiters reads the documented Posting API: one list page of `items_per_run` (max 100) per company per run, then one sequential detail request per listed posting (1 s apart) for the job-ad sections; an unknown company identifier (HTTP 200, `totalFound: 0`) and any list or detail failure fail the source run without advancing the checkpoint.
-- Workday: employer career sites (UOB, GSK, Citi, ...) through the public CXS JSON that powers each site; see below.
+- Workday: employer career sites (Roche, Thomson Reuters, LSEG, ...) through the public CXS JSON that powers each site; see below.
 - Himalayas: public remote job API.
 - Jobicy: public remote job API; attribution retained.
 - Remotive: public remote job API; link-back attribution and 24-hour feed delay recorded.
@@ -67,6 +67,8 @@ Each employer is a `config/companies.yml` entry with `ats_provider: workday`, `w
 Per run and tenant the adapter makes one facet-discovery search (`limit` 1) to find the tenant's Singapore location facet, then searches up to 2 terms (the lanes' `role_terms` plus `target_functions`, sorted) for up to 2 pages each, and fetches up to `items_per_run` (8) details in Workday's relevance order. The `wd:v1:<term>:<position>` checkpoint resumes the next run where this one stopped, so a full cycle over all terms takes several daily runs. Requests are sequential with at least 1.1 s between them; all tenants share a 420 s budget (`WORKDAY_RUN_BUDGET_MS` in `scripts/run_adapters.ts`) and start from a tenant that rotates daily. Expect roughly 4-11 requests per tenant per run.
 
 403/429, a redirect (the message records the `Location` as origin + path, same-host or off-host, never followed), an HTML (bot) page, malformed JSON or another HTTP error fails that tenant's source run; postings fetched before the failure are still staged, but the checkpoint does not advance. A 404/410 detail (posting withdrawn since the search) is counted as gone. Workday postings are `WORKDAY` observations and, like Greenhouse/Lever/Ashby, establish retrieval from the employer's own ATS.
+
+On 2026-12-08, 16 Workday boards were switched off in `config/companies.yml` (each entry gives the reason). They refuse automated requests: one discovery request per board answered HTTP 429 from Cloudflare from a home network on 8 Dec, and HTTP 303 (401 for one) from GitHub runners on 14 Nov. Nothing is done to get past that protection, and there is no automatic retry; once a month the owner checks one of them by hand. Ten Workday boards stay on.
 
 ## Saved jobs from Streamlit (LinkedIn and MyCareersFuture)
 
