@@ -263,6 +263,69 @@ describe("Workday CXS adapter", () => {
     expect(result.nextCursor).toBe("wd:v1:0:0");
   });
 
+  it("records a same-host redirect target as origin + path only, never the query, and does not follow it", async () => {
+    const { calls } = fakeTenant({
+      override: (call) => (call.method === "POST"
+        ? new Response(null, { status: 303, headers: { Location: `/en-US/login?returnTo=secret-token-123&x=1#frag`, "Set-Cookie": "session=cookie-value-xyz" } })
+        : undefined),
+    });
+
+    const result = await adapter(["data engineer"]).fetchJobs({ limit: 5, cursor: "wd:v1:0:0" });
+
+    expect(result).toMatchObject({ success: false, isRateLimited: true, nextCursor: "wd:v1:0:0" });
+    expect(result.error).toContain(`https://${HOST}/en-US/login`);
+    expect(result.error).toContain("same-host");
+    expect(result.error).not.toContain("?");
+    expect(result.error).not.toMatch(/secret-token|returnTo|frag|cookie/);
+    expect(calls.every((call) => new URL(call.url).host === HOST)).toBe(true);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("records an off-host redirect as origin + path, says off-host and sends no request to that host", async () => {
+    const { calls } = fakeTenant({
+      override: (call) => (call.method === "POST"
+        ? new Response(null, { status: 303, headers: { Location: "https://other.example.test/challenge/page?token=abc" } })
+        : undefined),
+    });
+
+    const result = await adapter(["data engineer"]).fetchJobs({ limit: 5, cursor: "wd:v1:0:0" });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("https://other.example.test/challenge/page");
+    expect(result.error).toContain("off-host");
+    expect(result.error).not.toMatch(/\?|token|abc/);
+    expect(calls.some((call) => new URL(call.url).host !== HOST)).toBe(false);
+    expect(result.nextCursor).toBe("wd:v1:0:0");
+  });
+
+  it("says so when a redirect has no Location or an unparsable one", async () => {
+    fakeTenant({ override: (call) => (call.method === "POST" ? new Response(null, { status: 303 }) : undefined) });
+    const missing = await adapter(["data engineer"]).fetchJobs({ limit: 5, cursor: "wd:v1:0:0" });
+    expect(missing).toMatchObject({ success: false, isRateLimited: true, nextCursor: "wd:v1:0:0" });
+    expect(missing.error).toContain("no Location header");
+
+    fakeTenant({ override: (call) => (call.method === "POST" ? new Response(null, { status: 303, headers: { Location: "http://[bad" } }) : undefined) });
+    const bad = await adapter(["data engineer"]).fetchJobs({ limit: 5, cursor: "wd:v1:0:0" });
+    expect(bad.error).toContain("Location header unparsable");
+    expect(bad.error).not.toContain("bad");
+  });
+
+  it("records only the server and auth scheme of a 401, never cookies or the challenge parameters", async () => {
+    fakeTenant({
+      override: (call) => (call.method === "POST"
+        ? new Response("denied", { status: 401, headers: { Server: "example-edge", "WWW-Authenticate": 'Bearer realm="private-realm", error="x"', "Set-Cookie": "sid=cookie-value-xyz; Path=/" } })
+        : undefined),
+    });
+
+    const result = await adapter(["data engineer"]).fetchJobs({ limit: 5, cursor: "wd:v1:0:0" });
+
+    expect(result).toMatchObject({ success: false, isRateLimited: false, nextCursor: "wd:v1:0:0" });
+    expect(result.error).toContain("HTTP 401");
+    expect(result.error).toContain("server=example-edge");
+    expect(result.error).toContain("www-authenticate=Bearer");
+    expect(result.error).not.toMatch(/cookie|sid=|private-realm|realm/);
+  });
+
   it("keeps postings fetched before a mid-run block, but fails the run", async () => {
     fakeTenant({
       hitsByTerm: { "data engineer": [hit("a"), hit("b")] },
