@@ -860,7 +860,7 @@ function evaluateWorkabilityRules(
             : "Hybrid arrangement requires 4-5 days in-office"}. Posting evidence: "${sentenceContaining(description, attendance.evidence[0] ?? "") ?? attendance.evidence[0] ?? ""}"`,
           reasonCode: "GATE_HIGH_OFFICE_DAYS",
           rejectionCodes: ["GATE_HIGH_OFFICE_DAYS"],
-          facts: { ...baseFacts, office_days_min: attendance.office_days_min, office_days_max: attendance.office_days_max, attendance_basis: "EMPLOYER_STATED" }
+          facts: { ...baseFacts, workplace_type: "HYBRID", office_days_min: attendance.office_days_min, office_days_max: attendance.office_days_max, attendance_basis: "EMPLOYER_STATED" }
         };
       }
       if (officeDaysAnswerUnknown) {
@@ -879,7 +879,7 @@ function evaluateWorkabilityRules(
           reason: `Hybrid arrangement exceeds the accepted office-day cap. Posting evidence: "${sentenceContaining(description, attendance.evidence[0] ?? "") ?? attendance.evidence[0] ?? ""}"`,
           reasonCode: "GATE_HIGH_OFFICE_DAYS",
           rejectionCodes: ["GATE_HIGH_OFFICE_DAYS"],
-          facts: { ...baseFacts, office_days_min: attendance.office_days_min, office_days_max: attendance.office_days_max, attendance_basis: "EMPLOYER_STATED" }
+          facts: { ...baseFacts, workplace_type: "HYBRID", office_days_min: attendance.office_days_min, office_days_max: attendance.office_days_max, attendance_basis: "EMPLOYER_STATED" }
         };
       }
       return {
@@ -985,7 +985,7 @@ export interface GateResult {
     employment_type: "PERMANENT" | "CONTRACT" | "UNKNOWN";
     location_restriction: string | null;
     attendance_basis?: "EMPLOYER_STATED" | "POLICY_HYBRID_3_2" | "REMOTE" | "UNKNOWN" | "OWNER_POLICY_DEFAULT_SG_UNKNOWN_WORK_MODE";
-    workplace_type?: "REMOTE" | "HYBRID" | "ONSITE" | "ASSUMED_HYBRID" | "UNKNOWN";
+    workplace_type?: "REMOTE" | "HYBRID" | "ONSITE" | "ASSUMED_HYBRID" | "UNKNOWN" | null;
   };
 }
 
@@ -1684,7 +1684,9 @@ function evaluateGlobalGates(
   const pureGovKw = ["zero hands-on", "zero technical work", "steering committees", "vendor steering", "political change management"];
   for (const kw of pureGovKw) {
     if (d.includes(kw) || t.includes(kw)) {
-      return makeReject(["GATE_PURE_GOVERNANCE_ZERO_BUILD"], findEvidence(d, [kw]));
+      // A keyword only in the title quotes the title (posting text); one in the description quotes the description.
+      const governanceEvidence = d.includes(kw) ? findEvidence(d, [kw]) : [`Job title: "${(job.title || "").trim()}"`];
+      return makeReject(["GATE_PURE_GOVERNANCE_ZERO_BUILD"], governanceEvidence);
     }
   }
 

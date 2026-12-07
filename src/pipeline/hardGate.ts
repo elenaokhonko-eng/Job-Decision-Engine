@@ -64,6 +64,7 @@ import {
 import { buildDiscoveryLocationScope, loadLocationScopeConfig } from "../ingestion/discoveryLocationScope.js";
 import {
   applyConfirmedFactsToGateInput,
+  confirmedFactEvidenceQuote,
   loadCurrentConfirmedJobFacts,
   withConfirmedFactEvidence,
   type ConfirmedGateResult,
@@ -833,9 +834,9 @@ export function evaluateHardGatesForJob(input: {
     source_location_raw: confirmed.sourceLocation ?? null,
   };
   const requirements = confirmed.requirements;
-  // Hints are the posting's own requirement text, never the confirmed facts.
+  // Hints are the posting's own quoted text only: never the extracted requirement_text (engine wording) and never the confirmed facts.
   const requirementHints = input.requirements
-    .map((r) => r.quote_text || r.requirement_text)
+    .map((r) => r.quote_text)
     .filter(Boolean)
     .slice(0, 60)
     .join("\n");
@@ -885,6 +886,8 @@ export function evaluateHardGatesForJob(input: {
     enforcePostingQuote(
       combineGateResults([globalGateResult, persistedGateResult, exactProfileGateResult, remoteTerritoryGateResult]),
       postingCorpus,
+      // A recorded user confirmation (any source type) is evidence of its own, not a posting quote: only the exact lines built from the applied facts count.
+      confirmed.applied.map(confirmedFactEvidenceQuote),
     ),
     confirmed,
   );
