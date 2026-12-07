@@ -110,6 +110,18 @@ import { publicErrorSummary } from "../security/publicErrorSummary.js";
 dotenv.config();
 dotenv.config({ path: ".env.local" });
 
+/**
+ * Posting-page hosts the owner approved for this worker process. Only the production run's page-read pass sets this variable
+ * (src/app/productionRun/networkGuardRules.ts, PAGE_HOSTS_ENV: a test keeps the two names equal). Every other process, scheduled
+ * workflows included, has none, so the hard gate requests no posting page and an unknown work mode needs verification.
+ * The variable is valid only inside the production run's network guard: the guard checks every redirect hop, while the app code
+ * (isPageReadApproved) checks only the first URL.
+ */
+export const PAGE_READ_HOSTS_ENV = "JDE_RUN_GUARD_PAGE_HOSTS";
+export function approvedPageReadHostsFromEnv(env: NodeJS.ProcessEnv): string[] {
+  return String(env[PAGE_READ_HOSTS_ENV] ?? "").split(",").map((host) => host.trim().toLowerCase()).filter(Boolean);
+}
+
 const defaultPool = new pg.Pool(pgPoolConfig(process.env.DATABASE_URL));
 
 export const PIPELINE_STAGE_TASK_TYPES = [
@@ -4008,6 +4020,7 @@ async function executeStageTask(
       jobVersionIds: [jobVersionId],
       limit: 1,
       reprocess,
+      pageReadHosts: approvedPageReadHostsFromEnv(process.env),
       ...(versionRefresh ? { versionRefresh: true } : {}),
       verificationJobVersionId: jobVersionId,
       ...(verificationAnswerRevisionId

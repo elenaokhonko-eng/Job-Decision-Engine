@@ -12,6 +12,7 @@ import {
   type GateResult,
 } from "../services/criteria.js";
 import { findOnsiteException } from "./onsiteExceptions.js";
+import { enforcePostingQuote } from "./postingQuoteRule.js";
 import {
   GATE_ON_CALL_REQUIRED,
   GATE_SHIFT_WORK_REQUIRED,
@@ -63,6 +64,7 @@ import {
 import { buildDiscoveryLocationScope, loadLocationScopeConfig } from "../ingestion/discoveryLocationScope.js";
 import {
   applyConfirmedFactsToGateInput,
+  confirmedFactEvidenceQuote,
   loadCurrentConfirmedJobFacts,
   withConfirmedFactEvidence,
   type ConfirmedGateResult,
@@ -832,9 +834,9 @@ export function evaluateHardGatesForJob(input: {
     source_location_raw: confirmed.sourceLocation ?? null,
   };
   const requirements = confirmed.requirements;
-  // Hints are the posting's own requirement text, never the confirmed facts.
+  // Hints are the posting's own quoted text only: never the extracted requirement_text (engine wording) and never the confirmed facts.
   const requirementHints = input.requirements
-    .map((r) => r.quote_text || r.requirement_text)
+    .map((r) => r.quote_text)
     .filter(Boolean)
     .slice(0, 60)
     .join("\n");
@@ -878,8 +880,15 @@ export function evaluateHardGatesForJob(input: {
     workplaceType: job.workplace_type ?? null,
     description,
   }, territoryScope);
+  // Central rule (gate-2026-12.1): a rejection must quote the posting, never the engine's own policy sentence.
+  const postingCorpus = [job.title, job.company_name, job.location, job.source_location_raw, description, requirementHints].filter(Boolean).join("\n");
   return withConfirmedFactEvidence(
-    combineGateResults([globalGateResult, persistedGateResult, exactProfileGateResult, remoteTerritoryGateResult]),
+    enforcePostingQuote(
+      combineGateResults([globalGateResult, persistedGateResult, exactProfileGateResult, remoteTerritoryGateResult]),
+      postingCorpus,
+      // A recorded user confirmation (any source type) is evidence of its own, not a posting quote: only the exact lines built from the applied facts count.
+      confirmed.applied.map(confirmedFactEvidenceQuote),
+    ),
     confirmed,
   );
 }
@@ -973,6 +982,8 @@ export async function runHardGates(
      * requested. Nothing is written. The client must not already be in a transaction (the final rollback would end it).
      */
     preview?: (result: GatePreviewResult) => void;
+    /** Hosts whose posting page the gate may request for an unknown work mode. Absent or empty: no page is requested. */
+    pageReadHosts?: readonly string[];
     /** Optional immutable answer context supplied by a task caller. */
     verificationAnswerContext?: VerificationAnswerContext | null;
     /** Answer revision identity from the task payload; stale revisions are ignored. */
@@ -1220,11 +1231,13 @@ export async function runHardGates(
             workplace_type: job.workplace_type,
             location: job.location,
             description_text: job.description_text,
-          }, { readOnly: preview !== undefined });
+          }, { readOnly: preview !== undefined, pageReadHosts: options?.pageReadHosts });
           workModeFetchSkipped = enriched.fetch_skipped === true;
           if (enriched.workplace_type !== "UNKNOWN") {
             rawJobAdapter.workplace_type = enriched.workplace_type;
-            await client.query(
+            // A page that was not read leaves no stored work mode: the value (the Singapore assumed hybrid) serves this decision only,
+            // so a later run that is allowed the page still asks for it.
+            if (!workModeFetchSkipped) await client.query(
               `UPDATE canonical_jobs
                SET workplace_type = $1, updated_at = NOW()
                WHERE workspace_id = $2 AND id = $3`,
@@ -1303,7 +1316,7 @@ export async function runHardGates(
                     -- rejection_reason also carries operational history (an exhausted embedding repair, an engine error): the stamp
                     -- replaces it only while it still is what the gate itself wrote (empty, or the stored audit codes).
                     rejection_reason = CASE WHEN rejection_reason IS NULL OR rejection_reason = '' OR rejection_reason = $7 THEN $5 ELSE rejection_reason END,
-                    workplace_type = CASE WHEN $8::varchar = 'PASS' AND ($4::jsonb->>'workplace_type') = 'ASSUMED_HYBRID' THEN 'ASSUMED_HYBRID' ELSE workplace_type END,
+                    workplace_type = CASE WHEN $8::varchar = 'PASS' AND ($4::jsonb->>'workplace_type') = 'ASSUMED_HYBRID' AND NOT $9::boolean THEN 'ASSUMED_HYBRID' ELSE workplace_type END,
                     gate_decision = CASE WHEN $6::boolean THEN 'PASS' ELSE gate_decision END,
                     processing_state = CASE WHEN $6::boolean AND COALESCE(processing_state, processing_status) = 'NEEDS_VERIFICATION' THEN 'PREQUALIFIED' ELSE processing_state END,
                     processing_status = CASE WHEN $6::boolean AND COALESCE(processing_state, processing_status) = 'NEEDS_VERIFICATION' THEN 'PREQUALIFIED' ELSE processing_status END,
@@ -1315,6 +1328,8 @@ export async function runHardGates(
               refresh.kind === "CLEAR_FLAG",
               refresh.storedCodes.join(", "),
               gateResult.status,
+              // A page that was not read never leaves an assumed work mode stored on the job.
+              workModeFetchSkipped,
             ],
           )
           : await client.query(
@@ -1325,7 +1340,7 @@ export async function runHardGates(
                rejection_reason   = $3,
                gate_evidence_quotes = $4,
                workability_facts  = $5,
-               workplace_type = CASE WHEN $1::varchar = 'PASS' AND ($5::jsonb->>'workplace_type') = 'ASSUMED_HYBRID' THEN 'ASSUMED_HYBRID' ELSE workplace_type END,
+               workplace_type = CASE WHEN $1::varchar = 'PASS' AND ($5::jsonb->>'workplace_type') = 'ASSUMED_HYBRID' AND NOT $9::boolean THEN 'ASSUMED_HYBRID' ELSE workplace_type END,
                primary_lane = CASE WHEN $8::boolean THEN NULL ELSE primary_lane END,
                secondary_lanes = CASE WHEN $8::boolean THEN NULL ELSE secondary_lanes END,
                lane_confidence = CASE WHEN $8::boolean THEN NULL ELSE lane_confidence END,
@@ -1359,7 +1374,8 @@ export async function runHardGates(
             // No re-gate clears a score, decision or ranking column: the recompute overwrites them (only a HARD_REJECT, a
             // changed result, clears the recommendation, by the SQL above). A plain forced reprocess also resets the lane and
             // the match and lane pointers so routing and matching run again; a version refresh keeps those too.
-            reprocess && options?.versionRefresh !== true
+            reprocess && options?.versionRefresh !== true,
+            workModeFetchSkipped,
           ]
         );
         if (canonicalUpdate.rowCount !== 1) {

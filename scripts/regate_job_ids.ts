@@ -12,9 +12,10 @@
  *                         DATABASE_URL_UNPOOLED only; known production branch
  *
  * Default is a DRY RUN: it reports which ids runHardGates would select and, for
- * each of them, the result the gate would store. Every write is rolled back and
- * no job page is requested, so a job with unknown work mode and no cached answer
- * can differ when applied; those are marked.
+ * each of them, the result the gate would store. Every write is rolled back. Neither
+ * the dry run nor an apply requests a job page: this script has no host approval, so a
+ * job with unknown work mode and no cached answer gets NEEDS_VERIFICATION (page not read,
+ * nothing stored for it); those are marked [PAGE NOT REQUESTED].
  *
  *   npx tsx scripts/regate_job_ids.ts --target replay --ids-file=private/rollout/ids.txt
  *
@@ -243,7 +244,7 @@ export async function previewRegate(
   context: WorkspaceContext,
   ids: readonly string[],
 ): Promise<boolean> {
-  console.log("Preview: no job page is requested. A job with unknown work mode and no cached answer is previewed without it, so an apply can give a different result; such jobs are marked [PAGE NOT REQUESTED].");
+  console.log("Preview: no job page is requested. An apply requests none either (this script has no host approval). A job with unknown work mode and no cached answer needs verification; such jobs are marked [PAGE NOT REQUESTED].");
   console.log("Preview: next pipeline steps are queued by an apply only.");
   console.log("Preview: every eligible job is gated. An apply stops at the first batch with a failed job and leaves later batches untouched.");
   if (ids.length === 0) return true;

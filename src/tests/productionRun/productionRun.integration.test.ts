@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import pg from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
+import { GATE_VERSION } from "../../contracts/version.js";
 import { runProductionRun, type RunDependencies } from "../../app/productionRun/run.js";
 import { claimPipelineTasks } from "../../tasks/pipelineTasks.js";
 import { KNOWN_PRODUCTION_BRANCH_ID } from "../../db/migrationTarget.js";
@@ -408,6 +409,66 @@ describe.skipIf(skipReal)("production run on a database", () => {
       }
     }, 180_000);
 
+    it("stops when a saved or rated-yes job that passed leaves PASS for needs-verification, unless the private file allows it", async () => {
+      const passing = () => gate(saved, "PASS");
+      await stops(`left PASS without approval: ${saved.canonicalJobId}`, () => gate(saved, "NEEDS_VERIFICATION"), removeGates, { before: passing });
+      // To a hard reject it stops as well (reported as newly rejected, once).
+      const toReject = await stops(`newly rejected without approval: ${saved.canonicalJobId}`, () => gate(saved, "HARD_REJECT"), removeGates, { before: passing });
+      expect(report(toReject).reasons.join(" | ")).not.toContain("left PASS");
+      // A job that is not saved or rated-yes may leave PASS.
+      const plainPass = await run([...argv(), ...applying(logDir())], { afterWorker: async (pass) => { if (pass === 1) await gate(plain, "NEEDS_VERIFICATION"); } });
+      expect(plainPass.code, plainPass.text).toBe(0);
+      await removeGates();
+      // The private allow file accepts the move; it is still reported through the state.
+      const dir = logDir();
+      try {
+        await passing();
+        const allowed = write("allow-pass.txt", `${saved.canonicalJobId}\n`);
+        const result = await run([...argv([`--allow-reject-file=${allowed}`]), ...applying(dir)], {
+          afterWorker: async (pass) => { if (pass === 1) await gate(saved, "NEEDS_VERIFICATION"); },
+        });
+        expect(result.code, result.text).toBe(0);
+        expect(report(dir).reasons).toEqual([]);
+      } finally {
+        await removeGates();
+      }
+    }, 240_000);
+
+    it("the plan prints the count of live jobs due for the gate version refresh, and writes nothing", async () => {
+      const dueLine = /live jobs due for the gate version refresh \(gate version older than [^)]*\)=(\d+)/;
+      const countIn = (text: string) => Number(text.match(dueLine)?.[1] ?? "missing");
+      const before = countIn((await run(argv())).text);
+      expect(before).not.toBeNaN();
+      const job = await s().seedRoutableJob("version-due");
+      await sql(`UPDATE canonical_jobs SET description_quality_status = 'COMPLETE' WHERE id = $1`, [job.canonicalJobId]);
+      await sql(
+        `INSERT INTO raw_job_observations (id, workspace_id, source_name, source_external_id, source_url, retrieved_at,
+           company_name, title, description_raw, raw_payload, raw_payload_hash, processing_status, job_version_id)
+         VALUES ($1, $2, 'SYNTHETIC_BOARD', $3, 'https://example.test/due', NOW(), 'Synthetic', 'Synthetic', 'Synthetic',
+           '{}'::jsonb, $4, 'PROCESSED', $5)`,
+        [randomUUID(), s().ctx.workspaceId, `due-${randomUUID()}`, createHash("sha256").update(job.canonicalJobId).digest("hex"), job.jobVersionId]);
+      try {
+        // Gated under an older version: due. Under the current version: not due.
+        const decision = await sql(
+          `INSERT INTO gate_decisions (canonical_job_id, job_version_id, decision, workspace_id, gate_version) VALUES ($1, $2, 'PASS', $3, 'gate-2026-11.7') RETURNING id`,
+          [job.canonicalJobId, job.jobVersionId, s().ctx.workspaceId]);
+        const snapshotBefore = await snapshot();
+        const due = await run(argv());
+        expect(due.code, due.text).toBe(0);
+        expect(countIn(due.text)).toBe(before + 1);
+        expect(await snapshot()).toEqual(snapshotBefore);
+        await sql(`UPDATE gate_decisions SET gate_version = $2 WHERE id = $1`, [decision[0].id, GATE_VERSION]);
+        expect(countIn((await run(argv())).text)).toBe(before);
+        // An incomplete posting is not due.
+        await sql(`UPDATE gate_decisions SET gate_version = 'gate-2026-11.7' WHERE id = $1`, [decision[0].id]);
+        await sql(`UPDATE canonical_jobs SET description_quality_status = 'INCOMPLETE' WHERE id = $1`, [job.canonicalJobId]);
+        expect(countIn((await run(argv())).text)).toBe(before);
+      } finally {
+        await sql(`DELETE FROM gate_decisions WHERE canonical_job_id = $1`, [job.canonicalJobId]);
+        await sql(`UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED' WHERE id = $1`, [job.canonicalJobId]);
+      }
+    }, 180_000);
+
     it("stops when a requirement score is lost without a hard reject", async () => {
       const set = (score: number | null) => sql(`UPDATE canonical_jobs SET recommendation_requirement_score = $2 WHERE id = $1`, [plain.canonicalJobId, score]);
       await stops(`requirement score lost without a hard reject: 1, first ${plain.canonicalJobId}`, () => set(null), () => set(null), { before: () => set(0.5) });
@@ -667,22 +728,35 @@ describe.skipIf(skipReal)("production run on a database", () => {
       await sql(`UPDATE pipeline_tasks SET status = 'COMPLETED', repair_action = 'RECONCILED_SYNTHETIC' WHERE payload->>'job_version_id' = $1 AND status <> 'COMPLETED'`, [job.jobVersionId]);
     }, 300_000);
 
-    it("stops before a posting page is requested by the gate's work-mode read, and the plan had named the job", async () => {
-      const job = await s().seedRoutableJob("unknown-mode", { workplaceType: "", location: "London" });
-      // Not gated yet, work mode unknown, a public job page: the gate would read it.
+    it("makes no page request without approved hosts: the plan names the job, the gate sends it to needs-verification and the run goes on", async () => {
+      const job = await s().seedRoutableJob("unknown-mode", { workplaceType: "", location: "Asia" });
+      // Not gated yet, work mode unknown, a public job page: without an approval the gate does not read it.
       await sql(`UPDATE canonical_jobs SET workplace_type = NULL, canonical_url = 'https://jobs.example.test/synthetic-posting',
           processing_state = 'RAW_STAGED', processing_status = 'RAW_STAGED', gate_decision = NULL WHERE id = $1`, [job.canonicalJobId]);
       const plan = await run(argv());
       expect(plan.text).toContain("jobs whose gate run would ask for a posting page=1, of them due to be gated=1");
+      expect(plan.text).toContain("no --allow-page-hosts: no page is requested; these jobs go to needs-verification");
       expect(plan.text).toContain(job.canonicalJobId);
       fs.rmSync(callsFile, { force: true });
       const dir = logDir();
       const result = await run([...argv(), ...applying(dir)], { workerPreloads: [provider(false)] });
-      expect(result.code, fs.readFileSync(path.join(dir, "pass_1.log"), "utf8")).toBe(1);
-      expect(report(dir).reasons.join()).toContain("a request other than the embedding request was blocked");
-      expect(fs.readFileSync(path.join(dir, "pass_1.log"), "utf8")).toContain("NETWORK BLOCKED host=jobs.example.test");
+      expect(result.code, result.text).toBe(0);
+      expect(fs.readFileSync(path.join(dir, "pass_1.log"), "utf8")).not.toContain("NETWORK BLOCKED");
+      expect(report(dir).reasons.join()).not.toContain("a request other than the embedding request was blocked");
       expect(fs.existsSync(callsFile) ? fs.readFileSync(callsFile, "utf8") : "").not.toContain("jobs.example.test");
       expect(result.text).not.toContain("jobs.example.test");
+      // The gate's own result: unknown work mode needs verification (the later stages may move a flagged job on), never a rejection.
+      const gated = (await sql(`SELECT processing_state, gate_decision, rejection_reason FROM canonical_jobs WHERE id = $1`, [job.canonicalJobId]))[0];
+      expect(gated.processing_state).not.toBe("HARD_REJECTED");
+      expect(gated.gate_decision).not.toBe("HARD_REJECT");
+      expect(await sql(`SELECT 1 FROM gate_decisions WHERE canonical_job_id = $1 AND decision = 'NEEDS_VERIFICATION' AND rejection_codes::text LIKE '%GATE_UNKNOWN_WORK_MODE%'`, [job.canonicalJobId])).not.toHaveLength(0);
+      expect(await sql(`SELECT 1 FROM work_mode_enrichments WHERE canonical_job_id = $1`, [job.canonicalJobId])).toEqual([]);
+      // A later plan does not count it as a page-read job of the run (it is not due and the run does not read it): it is information only,
+      // so the forecast equals what an approved apply would read (nothing for this job).
+      const again = await run(argv());
+      expect(again.text).toContain("jobs whose gate run would ask for a posting page=0");
+      expect(again.text).toContain("needs verification because their page was not read: 1 (jobs.example.test=1); not read by this run");
+      expect(again.text).not.toContain("--expect-page-reads=");
     }, 300_000);
 
     describe("with approved posting-page hosts (--allow-page-hosts, --expect-page-reads)", () => {
@@ -1022,7 +1096,7 @@ describe.skipIf(skipReal)("production run on a database", () => {
           await retire();
         }, 600_000);
 
-        it("a page read after the page-read pass stops the run: page hosts are allowed in the first, scoped pass only", async () => {
+        it("a job that needs a page after the page-read pass is sent to needs-verification without a request: page hosts are allowed in the first, scoped pass only", async () => {
           const first = await seedPageJob("scoped-a", "/remote");
           let second: StackJob | undefined;
           const dir = logDir();
@@ -1033,21 +1107,22 @@ describe.skipIf(skipReal)("production run on a database", () => {
               // A job that needs a page read appears after pass 1; the passes after the page-read pass have no page host.
               afterWorker: async (pass) => {
                 if (pass !== 1) return;
-                second = await s().seedRoutableJob("scoped-b", { workplaceType: "", location: "London" });
+                second = await s().seedRoutableJob("scoped-b", { workplaceType: "", location: "Asia" });
                 await sql(`UPDATE canonical_jobs SET workplace_type = NULL, canonical_url = 'https://jobs.example.test/remote',
                     processing_state = 'RAW_STAGED', processing_status = 'RAW_STAGED', gate_decision = NULL WHERE id = $1`, [second.canonicalJobId]);
               },
             },
           );
           const logs = passLogs(dir).map((name) => fs.readFileSync(path.join(dir, name), "utf8").slice(-1500)).join("\n");
-          expect(result.code, `${result.text}\n${logs}`).toBe(1);
+          expect(result.code, `${result.text}\n${logs}`).toBe(0);
+          expect(`${result.text}\n${logs}`).not.toContain("NETWORK BLOCKED");
           const done = report(dir);
-          expect(done.reasons.join("|")).toContain("STOPPED: page read outside the page-read pass (host jobs.example.test;");
-          // The first job's read was made in the page-read pass and stored; the later pass made no page request at all.
+          expect(done.reasons.join("|")).not.toContain("page read outside the page-read pass");
+          // The first job's read was made in the page-read pass and stored; the later pass made no page request at all and stored nothing.
           expect(await sql(`SELECT status FROM work_mode_enrichments WHERE canonical_job_id = $1`, [first.canonicalJobId])).toEqual([{ status: "ENRICHED" }]);
           expect(await sql(`SELECT 1 FROM work_mode_enrichments WHERE canonical_job_id = $1`, [second!.canonicalJobId])).toEqual([]);
+          expect(await sql(`SELECT 1 FROM gate_decisions WHERE canonical_job_id = $1 AND decision = 'NEEDS_VERIFICATION'`, [second!.canonicalJobId])).not.toHaveLength(0);
           expect(done.page_reads.requests_by_host["jobs.example.test"]).toBe(1);
-          expect(done.last_pass).toBeGreaterThanOrEqual(2);
           await retire();
         }, 600_000);
 

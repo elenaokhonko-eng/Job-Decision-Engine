@@ -16,7 +16,8 @@ import {
   type ConfirmedJobFact,
   type GateRequirementRow,
 } from "../../pipeline/confirmedJobFacts.js";
-import { applyPersistedRequirementGates } from "../../pipeline/hardGate.js";
+import { applyPersistedRequirementGates, evaluateHardGatesForJob, remoteTerritoryScopeForPolicy } from "../../pipeline/hardGate.js";
+import { enforcePostingQuote } from "../../pipeline/postingQuoteRule.js";
 import { assessConfirmedValue, assessPostingFacts } from "../../pipeline/postingStatedFacts.js";
 import { loadWorkabilityPolicy } from "../../pipeline/workabilityPolicy.js";
 import { storedFactValue } from "../../services/jobConfirmedFactService.js";
@@ -387,7 +388,9 @@ describe("confirmed facts that fill an unknown", () => {
 
   it("lets a confirmed on-site role without an exception hard-reject with user-confirmed evidence", () => {
     const merged = applyConfirmedFactsToGateInput(gateInput(), [], [ONSITE], POLICY);
-    expect(globalGate(merged).status).toBe("HARD_REJECT");
+    // The global gate reads the posting text, which is silent on the work mode: a confirmed fact is not a posting quote, so the
+    // rejection comes from the persisted (confirmed) requirement below.
+    expect(globalGate(merged).status).toBe("NEEDS_VERIFICATION");
     const persisted = applyPersistedRequirementGates(
       { title: TITLE, company_name: "Synthetic Fixture Co", workplace_type: merged.workplaceType ?? undefined, description: DESCRIPTION },
       merged.requirements,
@@ -395,10 +398,42 @@ describe("confirmed facts that fill an unknown", () => {
     );
     expect(persisted.status).toBe("HARD_REJECT");
     expect(persisted.evidence_quotes).toContain("User-confirmed (source: hiring manager): work mode is on-site only");
-    const combined = withConfirmedFactEvidence(globalGate(merged), merged);
+    const combined = withConfirmedFactEvidence(persisted, merged);
     expect(combined.evidence_quotes).toContain(confirmedFactEvidenceQuote(ONSITE));
     expect(combined.rejection_codes).toContain("GATE_HIGH_OFFICE_DAYS");
     expect(combined.workability_facts.confirmed_fact_ids).toEqual([ONSITE.id]);
+  });
+
+  it("end to end: a confirmed on-site fact of every recorded source type, including OTHER, hard-rejects with the user-confirmed evidence", () => {
+    const sources = ["RECRUITER_EMAIL", "RECRUITER_CALL", "EMPLOYER_CAREERS_PAGE", "HIRING_MANAGER", "OTHER"];
+    for (const [index, source] of sources.entries()) {
+      const confirmed = fact({
+        id: `a1000000-0000-4000-8000-0000000001${index}0`,
+        fact_type: "WORK_MODE",
+        fact_value: { work_mode: "ONSITE" },
+        source_type: source,
+      });
+      const result = evaluateHardGatesForJob({
+        job: { title: TITLE, company_name: "Synthetic Fixture Co", description: DESCRIPTION, location: "Singapore", workplace_type: "ASSUMED_HYBRID", employment_type: "PERMANENT", compensation_raw: null },
+        requirements: [],
+        profileFacts: [],
+        policy: POLICY,
+        stage3Preferences: {},
+        territoryScope: remoteTerritoryScopeForPolicy(POLICY),
+        confirmedFacts: [confirmed],
+      });
+      expect(result.status).toBe("HARD_REJECT");
+      expect(result.evidence_quotes).toContain(confirmedFactEvidenceQuote(confirmed));
+      expect(result.workability_facts.confirmed_fact_ids).toEqual([confirmed.id]);
+    }
+  });
+
+  it("a user-confirmed line that no applied fact produced is not accepted as a quote", () => {
+    const forged = "User-confirmed (source: other): work mode is on-site only";
+    const result = { ...applyGlobalGates({ id: "x", title: TITLE, company_name: "C", source: "canonical", raw_description: DESCRIPTION, location: "Singapore", workplace_type: "REMOTE" } as any, POLICY),
+      status: "HARD_REJECT" as const, rejection_codes: ["GATE_HIGH_OFFICE_DAYS"], evidence_quotes: [forged] };
+    expect(enforcePostingQuote(result, DESCRIPTION).status).toBe("NEEDS_VERIFICATION");
+    expect(enforcePostingQuote(result, DESCRIPTION, [forged]).status).toBe("HARD_REJECT");
   });
 
   it("passes a confirmed hybrid role in an authorized territory and rejects confirmed four office days", () => {

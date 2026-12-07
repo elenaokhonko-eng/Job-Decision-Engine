@@ -106,7 +106,7 @@ describe.skipIf(skipReal)("re-gate command on a database", () => {
       [rejected.canonicalJobId]);
     // Unknown work mode, no cached answer, a public job page: the gate would request it.
     await s().db.query(
-      `UPDATE canonical_jobs SET workplace_type = NULL, location = 'Remote', location_summary = 'Remote',
+      `UPDATE canonical_jobs SET workplace_type = NULL, location = 'Asia', location_summary = 'Asia',
               canonical_url = 'https://example.com/synthetic-job' WHERE id = $1`,
       [unknown.canonicalJobId]);
     // An active preference makes the gate store a preference context before its first job.
@@ -241,14 +241,18 @@ describe.skipIf(skipReal)("re-gate command on a database", () => {
     expect(stdout).toContain("RESULT [0,null,null]");
   }, 90_000);
 
-  it("an apply still needs the owner's approval, then writes what the dry run showed and requests the page", async () => {
+  it("an apply still needs the owner's approval, then writes what the dry run showed and requests no page: an unknown work mode needs verification", async () => {
     const before = await snapshot();
     expect(await run(applyArgs(), replayEnv())).toBe(1);
     expect(text()).toContain("REGATE_APPLY_ALLOWED");
     expect(await snapshot()).toEqual(before);
 
     expect(await run(applyArgs(), { ...replayEnv(), REGATE_APPLY_ALLOWED: "true" }), text()).toBe(0);
-    expect(requested.some((url) => url.includes("example.com/synthetic-job"))).toBe(true);
+    expect(requested).toEqual([]);
+    const unknownRow = await s().db.query(
+      `SELECT gate_decision, workplace_type FROM canonical_jobs WHERE id = $1`, [unknown.canonicalJobId]);
+    expect(unknownRow.rows[0]).toEqual({ gate_decision: "NEEDS_VERIFICATION", workplace_type: null });
+    expect((await s().db.query(`SELECT 1 FROM work_mode_enrichments WHERE canonical_job_id = $1`, [unknown.canonicalJobId])).rows).toEqual([]);
     const { rows } = await s().db.query(
       `SELECT gate_decision, recommendation_outcome FROM canonical_jobs WHERE id = $1`, [rejected.canonicalJobId]);
     expect(rows[0]).toEqual({ gate_decision: "HARD_REJECT", recommendation_outcome: null });

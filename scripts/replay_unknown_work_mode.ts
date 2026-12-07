@@ -1,3 +1,4 @@
+// Note: this replay passes no approved page hosts, so it no longer enriches the work mode from posting pages (an unread page stays unknown).
 import pg from "pg";
 import dotenv from "dotenv";
 import { pgPoolConfig } from "../src/db/pgSsl.js";

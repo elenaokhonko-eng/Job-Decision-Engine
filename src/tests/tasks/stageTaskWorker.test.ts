@@ -1943,6 +1943,7 @@ describe("stageTaskWorker", () => {
       jobVersionIds: ["version-1"],
       limit: 1,
       reprocess: true,
+      pageReadHosts: [],
       verificationAnswerRevisionId: "answer-revision-1",
       verificationJobVersionId: "version-1",
     });
@@ -2125,6 +2126,7 @@ describe("stageTaskWorker", () => {
       jobVersionIds: ["version-repair"],
       limit: 1,
       reprocess: true,
+      pageReadHosts: [],
       verificationJobVersionId: "version-repair",
     });
   });

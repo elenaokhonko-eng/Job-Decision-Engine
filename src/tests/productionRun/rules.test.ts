@@ -30,7 +30,7 @@ import {
 } from "../../modules/decision/index.js";
 
 const state = (over: Partial<RescoreState> = {}): RescoreState => ({
-  deadLetterIds: [], processingError: 0, protectedRejected: [], scored: [], withoutScoreRejected: [], zero: {},
+  deadLetterIds: [], processingError: 0, protectedRejected: [], protectedPassing: [], scored: [], withoutScoreRejected: [], zero: {},
   staleByStage: {}, waitingByState: {}, pending: {}, providerAttempts: { total: 0, failed: 0 }, ...over,
 });
 const reasons = (now: Partial<RescoreState>, base: Partial<RescoreState> = {}, prev = base, allowed: string[] = []) =>
@@ -52,6 +52,16 @@ describe("stop rules of the production run", () => {
     expect(reasons(now, { protectedRejected: ["old"] }, {}, ["allowed"]))
       .toEqual(["saved or rated-yes job(s) newly rejected without approval: other"]);
     expect(reasons(now, { protectedRejected: ["old"] }, {}, ["allowed", "other"])).toEqual([]);
+  });
+
+  it("stops when a saved or rated-yes job leaves PASS and is not allowed; a newly rejected one is reported once", () => {
+    expect(reasons({ protectedPassing: ["stays"] }, { protectedPassing: ["stays", "left", "allowed"] }, {}, ["allowed"]))
+      .toEqual(["saved or rated-yes job(s) left PASS without approval: left"]);
+    expect(reasons({ protectedPassing: ["stays"] }, { protectedPassing: ["stays", "left"] }, {}, ["left"])).toEqual([]);
+    expect(reasons({ protectedPassing: [], protectedRejected: ["left"] }, { protectedPassing: ["left"] }))
+      .toEqual(["saved or rated-yes job(s) newly rejected without approval: left"]);
+    // A job that was not passing at the start is not a leaver.
+    expect(reasons({ protectedPassing: [] }, { protectedPassing: [] })).toEqual([]);
   });
 
   it("stops when a score of the last pass is gone and no hard reject explains it", () => {

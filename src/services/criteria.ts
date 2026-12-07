@@ -4,7 +4,7 @@ import { normalizeWorkMode } from "../pipeline/workModeNormalizer.js";
 import { neutralizeWorkplacePerkPhrases } from "../pipeline/workplacePerkPhrases.js";
 import { readOfficeDayWords } from "../pipeline/officeDayWords.js";
 import { findOfficeFirstDays } from "../pipeline/officeFirstDays.js";
-import { findExplicitOnsiteStatement, isSingaporeLocatedJob, withoutNonOfferedWorkModes } from "../pipeline/onsiteStatements.js";
+import { findExplicitOnsiteStatement, findOnsiteDayCount, hasOnsiteWorkModeValue, isSingaporeLocatedJob, withoutNonOfferedWorkModes } from "../pipeline/onsiteStatements.js";
 import { findPostingLocationLine, isUnknownJobLocation } from "../pipeline/postingLocationLine.js";
 import { findExplicitSalesDuty } from "../pipeline/customerFacingDuties.js";
 import { isOccurrenceNegated } from "../requirements/clauseAnalysis.js";
@@ -450,6 +450,8 @@ export interface WorkabilityEvaluation {
    */
   verificationCode?: WorkabilityVerificationCode;
   facts?: Partial<GateResult["workability_facts"]>;
+  /** Codes of a rejection that names its own (the default pair is UNWORKABLE_LOCATION_MODEL and GATE_HIGH_OFFICE_DAYS). */
+  rejectionCodes?: string[];
   /** Set when an on-site exception lifted an on-site / office-day rejection. */
   onsiteExceptionApplied?: OnsiteException;
   /** The on-site / office-day conflict that the exception lifted. */
@@ -501,6 +503,33 @@ export function evaluateWorkability(
     : workplaceType;
   const excepted = evaluateWorkabilityRules(location, exceptedWorkplace, description, employmentType, policy, answerContext, companyName, true);
   return { ...excepted, onsiteExceptionApplied: onsiteException, suppressedOnsiteReason: strict.reason };
+}
+
+/** The sentence of the original text that holds the snippet (read case-insensitively), or null. */
+function sentenceContaining(original: string, snippet: string): string | null {
+  const needle = String(snippet || "").trim().toLowerCase();
+  if (!needle) return null;
+  const text = String(original || "");
+  const at = text.toLowerCase().indexOf(needle);
+  if (at < 0) return null;
+  const start = Math.max(text.lastIndexOf(". ", at) + 2, text.lastIndexOf("\n", at) + 1, 0);
+  const endDot = text.indexOf(". ", at + needle.length);
+  const endNl = text.indexOf("\n", at + needle.length);
+  const ends = [endDot >= 0 ? endDot + 1 : text.length, endNl >= 0 ? endNl : text.length];
+  return text.slice(start, Math.min(...ends)).trim() || null;
+}
+
+/** The sentence that states office days ("Two days per week in the office"), or null. */
+function officeAttendanceSentence(original: string): string | null {
+  const match = /\b(?:one|two|three|four|five|[1-5])\s+days?\b[^.\n]{0,40}\boffice\b/i.exec(String(original || ""));
+  return match ? sentenceContaining(original, match[0]) : null;
+}
+
+/** A work-mode field value that the posting text itself repeats ("Location: Remote"), or null when only the label says it. */
+function workModeFieldQuote(mode: string, lowerText: string, original: string): string | null {
+  const word = mode === "ONSITE" ? "on-?site" : mode.toLowerCase();
+  const match = new RegExp(String.raw`\b${word}\b`, "i").exec(lowerText);
+  return match ? sentenceContaining(original, match[0]) : null;
 }
 
 function evaluateWorkabilityRules(
@@ -612,13 +641,6 @@ function evaluateWorkabilityRules(
     // An assumed hybrid is not employer evidence, so it never suppresses a statement.
     structuredWorkMode: String(workplaceType || "").toUpperCase() === "ASSUMED_HYBRID" ? null : wpRaw,
   });
-  const isExplicitOnsiteText = onsiteStatement !== null
-    || (officeDaysMatch !== null && Number(officeDaysMatch[1]) >= effectivePolicy.hardFailOfficeDaysPerWeek);
-
-  // An inferred hybrid signal is never affirmative employer evidence, and it
-  // never overrides an explicit on-site statement (owner rule 2026-11): such a
-  // job is read as on-site below, with no work-mode field.
-  const isAssumedHybrid = String(workplaceType || "").toUpperCase() === "ASSUMED_HYBRID";
   // The posting's own offered hybrid ("Work Type: Hybrid Working") is employer evidence,
   // so it is read as hybrid below rather than as the assumed default (gate-2026-11.4).
   // A technical "hybrid" ("hybrid RAG", "hybrid cloud", "hybrid model") is not a work mode,
@@ -626,28 +648,88 @@ function evaluateWorkabilityRules(
   const postingOffersHybrid = OFFERED_HYBRID.test(
     withoutNonOfferedWorkModes(workModeText).replace(TECHNICAL_HYBRID, (match) => " ".repeat(match.length)),
   );
+  // "Hybrid work model ... 4 days in the office" is a hybrid with 4 office days, not an on-site posting (gate-2026-12.1);
+  // the hybrid section below rejects it for its office days only.
+  const isExplicitOnsiteText = onsiteStatement !== null
+    || (officeDaysMatch !== null && !postingOffersHybrid && Number(officeDaysMatch[1]) >= effectivePolicy.hardFailOfficeDaysPerWeek);
+
+  // An inferred hybrid signal is never affirmative employer evidence, and it
+  // never overrides an explicit on-site statement (owner rule 2026-11): such a
+  // job is read as on-site below, with no work-mode field.
+  const isAssumedHybrid = String(workplaceType || "").toUpperCase() === "ASSUMED_HYBRID";
   if (isAssumedHybrid && !isExplicitOnsiteText && !postingOffersHybrid) {
     return unknownWorkModeOutcome(true);
   }
   const wp = isAssumedHybrid ? "UNKNOWN" : wpRaw;
 
+  // A listing label alone is not evidence (gate-2026-12.1): an on-site label (the structured work-mode field, or "(On-site)" in the
+  // location) with a posting text that is silent on the work mode needs verification; it is never a rejection.
+  // The posting's own words at a match of the lowercased, digit-read text (same length as the original).
+  const originalSlice = (match: RegExpMatchArray): string =>
+    description.trim().slice(match.index ?? 0, (match.index ?? 0) + match[0].length);
+  const onsiteTextQuote = onsiteStatement
+    ?? (officeDaysMatch && !postingOffersHybrid ? sentenceContaining(description, originalSlice(officeDaysMatch)) : null)
+    ?? findOnsiteDayCount(workModeText)?.quote
+    ?? null;
+  const postingTextStatesOnsite = isExplicitOnsiteText || hasOnsiteWorkModeValue(workModeText) || findOnsiteDayCount(workModeText) !== null
+    || (officeDaysMatch !== null && !postingOffersHybrid);
+  if (!onsiteAccepted && !effectivePolicy.allowedWorkModes.includes("ONSITE") && !postingTextStatesOnsite && !postingOffersHybrid
+    && (wp === "ONSITE" || (wp === "UNKNOWN" && /\(\s*on-?site\s*\)/i.test(loc)))) {
+    const label = wp === "ONSITE" ? `work-mode field "${String(workplaceType || wp).trim()}"` : `location label "${String(location || "").trim()}"`;
+    return {
+      workable: true,
+      needsVerify: true,
+      reason: `Work mode comes only from the listing label (${label}); the posting text does not state a work mode`,
+      reasonCode: "GATE_UNKNOWN_WORK_MODE",
+      facts: { ...baseFacts, office_days_min: null, office_days_max: null, attendance_basis: "UNKNOWN" },
+    };
+  }
+
   if (wp !== "UNKNOWN" && !effectivePolicy.allowedWorkModes.includes(wp) && !(onsiteAccepted && wp === "ONSITE")) {
+    // A rejection quotes the posting text. A work mode that only the engine's policy names has no quote, so it needs verification.
+    const attendanceEvidence = extractHybridAttendance(description)?.evidence[0] ?? null;
+    const officeDaysQuote = (officeDaysMatch ? sentenceContaining(description, originalSlice(officeDaysMatch)) : null)
+      ?? (attendanceEvidence ? sentenceContaining(description, attendanceEvidence) : null)
+      ?? officeAttendanceSentence(description);
+    const modeQuote = wp === "ONSITE" ? onsiteTextQuote : (workModeFieldQuote(wp, d, description) ?? officeDaysQuote);
+    if (!modeQuote) {
+      return {
+        workable: true,
+        needsVerify: true,
+        reason: `Work mode ${wp} is not stated by the posting text; needs verification`,
+        reasonCode: "GATE_UNKNOWN_WORK_MODE",
+        facts: { ...baseFacts, office_days_min: null, office_days_max: null, attendance_basis: "UNKNOWN" },
+      };
+    }
     return {
       workable: false,
       needsVerify: false,
-      reason: `${wp.toLowerCase()} work mode is not included in the active work-mode preference`,
+      reason: `${wp.toLowerCase()} work mode is not included in the active work-mode preference. Posting evidence: "${modeQuote}"`,
       reasonCode: wp === "REMOTE" ? "GATE_LOCATION_RESTRICTED" : "GATE_HIGH_OFFICE_DAYS",
       facts: { ...baseFacts, workplace_type: wp },
     };
   }
 
   if (!onsiteAccepted && ((!effectivePolicy.allowedWorkModes.includes("ONSITE") && wp === "ONSITE") || (!effectivePolicy.allowedWorkModes.includes("ONSITE") && isExplicitOnsiteText))) {
-    const minDays = officeDaysMatch ? Number(officeDaysMatch[1]) : 4;
-    const maxDays = officeDaysMatch ? Number(officeDaysMatch[1]) : 5;
+    // Office days come from the posting; an unknown count is never defaulted to a rejecting number. A statement that the role is
+    // on-site (with no count) means every working day, which is what the statement says, so it is stored as 5.
+    const stated = officeDaysMatch ? Number(officeDaysMatch[1]) : findOnsiteDayCount(workModeText)?.officeDaysMin ?? null;
+    const minDays = stated ?? 5;
+    const maxDays = officeDaysMatch ? Number(officeDaysMatch[1]) : findOnsiteDayCount(workModeText)?.officeDaysMax ?? 5;
+    const textQuote = onsiteTextQuote;
+    if (!textQuote) {
+      return {
+        workable: true,
+        needsVerify: true,
+        reason: "Work mode is not stated by the posting text; needs verification",
+        reasonCode: "GATE_UNKNOWN_WORK_MODE",
+        facts: { ...baseFacts, office_days_min: null, office_days_max: null, attendance_basis: "UNKNOWN" },
+      };
+    }
     return {
       workable: false,
       needsVerify: false,
-      reason: `Requires 100% on-premises / on-site presence (ONSITE mode not workable)${onsiteStatement ? `. Posting evidence: "${onsiteStatement}"` : ""}`,
+      reason: `Requires 100% on-premises / on-site presence (ONSITE mode not workable). Posting evidence: "${textQuote}"`,
       reasonCode: "GATE_HIGH_OFFICE_DAYS",
       facts: { ...baseFacts, office_days_min: minDays, office_days_max: maxDays }
     };
@@ -716,7 +798,7 @@ function evaluateWorkabilityRules(
     return {
       workable: false,
       needsVerify: false,
-      reason: `Job location is outside the authorized region (${[...authorizedRegions].join(", ")}): ${territory}`,
+      reason: `Job location is outside the authorized region (${[...authorizedRegions].join(", ")}): ${territory}. Posting evidence: "${String(location || "").trim()}"`,
       reasonCode: GATE_JOB_LOCATION_MISMATCH,
       facts: { ...baseFacts, location_restriction: territory },
     };
@@ -773,11 +855,12 @@ function evaluateWorkabilityRules(
         return {
           workable: false,
           needsVerify: false,
-          reason: attendance.contradictory
+          reason: `${attendance.contradictory
             ? "Hybrid attendance statements contradict one another"
-            : "Hybrid arrangement requires 4-5 days in-office",
+            : "Hybrid arrangement requires 4-5 days in-office"}. Posting evidence: "${sentenceContaining(description, attendance.evidence[0] ?? "") ?? attendance.evidence[0] ?? ""}"`,
           reasonCode: "GATE_HIGH_OFFICE_DAYS",
-          facts: { ...baseFacts, office_days_min: attendance.office_days_min, office_days_max: attendance.office_days_max, attendance_basis: "EMPLOYER_STATED" }
+          rejectionCodes: ["GATE_HIGH_OFFICE_DAYS"],
+          facts: { ...baseFacts, workplace_type: "HYBRID", office_days_min: attendance.office_days_min, office_days_max: attendance.office_days_max, attendance_basis: "EMPLOYER_STATED" }
         };
       }
       if (officeDaysAnswerUnknown) {
@@ -793,9 +876,10 @@ function evaluateWorkabilityRules(
         return {
           workable: false,
           needsVerify: false,
-          reason: "Hybrid arrangement exceeds the accepted office-day cap",
+          reason: `Hybrid arrangement exceeds the accepted office-day cap. Posting evidence: "${sentenceContaining(description, attendance.evidence[0] ?? "") ?? attendance.evidence[0] ?? ""}"`,
           reasonCode: "GATE_HIGH_OFFICE_DAYS",
-          facts: { ...baseFacts, office_days_min: attendance.office_days_min, office_days_max: attendance.office_days_max, attendance_basis: "EMPLOYER_STATED" }
+          rejectionCodes: ["GATE_HIGH_OFFICE_DAYS"],
+          facts: { ...baseFacts, workplace_type: "HYBRID", office_days_min: attendance.office_days_min, office_days_max: attendance.office_days_max, attendance_basis: "EMPLOYER_STATED" }
         };
       }
       return {
@@ -901,7 +985,7 @@ export interface GateResult {
     employment_type: "PERMANENT" | "CONTRACT" | "UNKNOWN";
     location_restriction: string | null;
     attendance_basis?: "EMPLOYER_STATED" | "POLICY_HYBRID_3_2" | "REMOTE" | "UNKNOWN" | "OWNER_POLICY_DEFAULT_SG_UNKNOWN_WORK_MODE";
-    workplace_type?: "REMOTE" | "HYBRID" | "ONSITE" | "ASSUMED_HYBRID" | "UNKNOWN";
+    workplace_type?: "REMOTE" | "HYBRID" | "ONSITE" | "ASSUMED_HYBRID" | "UNKNOWN" | null;
   };
 }
 
@@ -1179,7 +1263,7 @@ function evaluateGlobalGates(
       if (workability.reasonCode === GATE_JOB_LOCATION_MISMATCH) {
         return makeReject([GATE_JOB_LOCATION_MISMATCH], [workability.reason || "Job location is outside the authorized region"], workability.facts);
       }
-      return makeReject(["UNWORKABLE_LOCATION_MODEL", "GATE_HIGH_OFFICE_DAYS"], [workability.reason || "Unworkable location/workplace model"], workability.facts);
+      return makeReject(workability.rejectionCodes ?? ["UNWORKABLE_LOCATION_MODEL", "GATE_HIGH_OFFICE_DAYS"], [workability.reason || "Unworkable location/workplace model"], workability.facts);
     }
   }
 
@@ -1329,12 +1413,15 @@ function evaluateGlobalGates(
   if (configuredOfficeDaysConflict && onsiteException) {
     recordOnsiteException(`"${configuredOfficeDaysMatch ? postingWords(configuredOfficeDaysMatch) : ""}"`);
   } else if (configuredOfficeDaysMatch && configuredOfficeDaysConflict) {
+    // A posting that offers a hybrid model is a hybrid with these office days: the quote is its sentence (gate-2026-12.1).
+    const offersHybrid = OFFERED_HYBRID.test(withoutNonOfferedWorkModes(workModeText).replace(TECHNICAL_HYBRID, (m) => " ".repeat(m.length)));
     return makeReject(
       ["GATE_HIGH_OFFICE_DAYS"],
-      [postingWords(configuredOfficeDaysMatch)],
+      [(offersHybrid ? sentenceContaining(descriptionCorpus(job), postingWords(configuredOfficeDaysMatch)) : null) ?? postingWords(configuredOfficeDaysMatch)],
       {
         office_days_min: Number(configuredOfficeDaysMatch[1]),
         office_days_max: Number(configuredOfficeDaysMatch[1]),
+        ...(offersHybrid ? { workplace_type: "HYBRID" as const, attendance_basis: "EMPLOYER_STATED" as const } : {}),
       }
     );
   }
@@ -1430,7 +1517,7 @@ function evaluateGlobalGates(
   );
   if (disallowedLocationTerritories.length > 0 && !locationIncludesAuthorizedRegion) {
     const territory = disallowedLocationTerritories[0] ?? "UNKNOWN";
-    return makeReject([GATE_JOB_LOCATION_MISMATCH], [`Job location is outside the authorized region: ${territory}`], {
+    return makeReject([GATE_JOB_LOCATION_MISMATCH], [`Job location is outside the authorized region: ${territory}. Posting evidence: "${String(job.location || "").trim()}"`], {
       location_restriction: territory,
     });
   }
@@ -1597,7 +1684,9 @@ function evaluateGlobalGates(
   const pureGovKw = ["zero hands-on", "zero technical work", "steering committees", "vendor steering", "political change management"];
   for (const kw of pureGovKw) {
     if (d.includes(kw) || t.includes(kw)) {
-      return makeReject(["GATE_PURE_GOVERNANCE_ZERO_BUILD"], findEvidence(d, [kw]));
+      // A keyword only in the title quotes the title (posting text); one in the description quotes the description.
+      const governanceEvidence = d.includes(kw) ? findEvidence(d, [kw]) : [`Job title: "${(job.title || "").trim()}"`];
+      return makeReject(["GATE_PURE_GOVERNANCE_ZERO_BUILD"], governanceEvidence);
     }
   }
 

@@ -35,10 +35,11 @@ export async function countProcessingErrorJobs(db: Queryable, workspaceId: strin
   return Number(rows[0].n);
 }
 
-/** Saved or rated-yes jobs whose latest gate decision is a hard reject (decision level, not only the job row). */
-export async function selectProtectedHardRejectedIds(
+/** Saved or rated-yes jobs whose latest gate decision (per canonical job) is `decision`; decision level, not only the job row. */
+async function selectProtectedIdsWithLatestDecision(
   db: Queryable,
   workspaceId: string,
+  decision: "HARD_REJECT" | "PASS",
   savedSourceNames: readonly string[],
   ratedYesIds: readonly string[],
 ): Promise<string[]> {
@@ -49,15 +50,76 @@ export async function selectProtectedHardRejectedIds(
         ORDER BY canonical_job_id, created_at DESC, id DESC)
      SELECT job.id::text AS id
        FROM canonical_jobs job JOIN latest ON latest.canonical_job_id = job.id
-      WHERE job.workspace_id = $1::uuid AND latest.decision = 'HARD_REJECT'
+      WHERE job.workspace_id = $1::uuid AND latest.decision = $4::text
         AND (job.id = ANY($3::uuid[]) OR EXISTS (
           SELECT 1 FROM job_versions version
             JOIN raw_job_observations observation ON observation.job_version_id = version.id
            WHERE version.canonical_job_id = job.id AND UPPER(observation.source_name) = ANY($2::text[])))
       ORDER BY 1`,
-    [workspaceId, [...savedSourceNames], [...ratedYesIds]],
+    [workspaceId, [...savedSourceNames], [...ratedYesIds], decision],
   );
   return ids(rows);
+}
+
+/** Saved or rated-yes jobs whose latest gate decision is a hard reject (decision level, not only the job row). */
+export const selectProtectedHardRejectedIds = (
+  db: Queryable,
+  workspaceId: string,
+  savedSourceNames: readonly string[],
+  ratedYesIds: readonly string[],
+): Promise<string[]> => selectProtectedIdsWithLatestDecision(db, workspaceId, "HARD_REJECT", savedSourceNames, ratedYesIds);
+
+/** Saved or rated-yes jobs whose latest gate decision is PASS: the stop rule reads which of them later leave PASS. */
+export const selectProtectedPassingIds = (
+  db: Queryable,
+  workspaceId: string,
+  savedSourceNames: readonly string[],
+  ratedYesIds: readonly string[],
+): Promise<string[]> => selectProtectedIdsWithLatestDecision(db, workspaceId, "PASS", savedSourceNames, ratedYesIds);
+
+/**
+ * Live jobs due for the gate version refresh: the latest gate decision of the latest job version carries a gate version older
+ * than `gateVersion` (a stored version that does not parse as a dotted number counts as older), the posting is COMPLETE with source
+ * content, and no gate task is in flight. The same selection as the APPLY_HARD_GATES version seed (stageTaskWorker.ts), without its
+ * per-run cap. A running version that does not parse selects nothing.
+ */
+export async function countJobsDueForGateVersionRefresh(db: Queryable, workspaceId: string, gateVersion: string): Promise<number> {
+  const dotted = /^(gate-)?[0-9]{1,17}([-.][0-9]{1,17})*$/;
+  if (!dotted.test(gateVersion)) return 0;
+  const { rows } = await db.query(
+    `SELECT COUNT(*)::int AS n
+       FROM canonical_jobs c
+       JOIN job_versions jv ON jv.workspace_id = c.workspace_id
+        AND jv.id = COALESCE(c.latest_job_version_id, (
+          SELECT jv2.id FROM job_versions jv2
+           WHERE jv2.workspace_id = c.workspace_id AND jv2.canonical_job_id = c.id
+           ORDER BY jv2.observed_at DESC LIMIT 1))
+       JOIN LATERAL (
+         SELECT gate.gate_version FROM gate_decisions gate
+          WHERE gate.workspace_id = c.workspace_id AND gate.job_version_id = jv.id
+          ORDER BY gate.created_at DESC, gate.id DESC LIMIT 1
+       ) latest_gate ON TRUE
+      WHERE c.workspace_id = $1::uuid AND c.archived_at IS NULL AND c.is_test_fixture IS NOT TRUE
+        AND COALESCE(c.processing_state, c.processing_status) NOT IN ('RAW_STAGED', 'MANUALLY_REMOVED')
+        AND c.description_quality_status = 'COMPLETE'
+        AND EXISTS (
+          SELECT 1 FROM raw_job_observations source_content_observation
+           WHERE source_content_observation.workspace_id = c.workspace_id
+             AND source_content_observation.job_version_id = jv.id
+             AND (source_content_observation.source_name <> 'GMAIL_ALERT'
+                  OR source_content_observation.raw_payload->>'source_content_status' = 'COMPLETE'))
+        AND CASE WHEN latest_gate.gate_version ~ '^(gate-)?[0-9]{1,17}([-.][0-9]{1,17})*$'
+             THEN regexp_split_to_array(regexp_replace(latest_gate.gate_version, '^gate-', ''), '[-.]')::bigint[]
+                  < regexp_split_to_array(regexp_replace($2::text, '^gate-', ''), '[-.]')::bigint[]
+             ELSE TRUE END
+        AND NOT EXISTS (
+          SELECT 1 FROM pipeline_tasks inflight
+           WHERE inflight.workspace_id = c.workspace_id AND inflight.task_type = 'APPLY_HARD_GATES'
+             AND inflight.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'BLOCKED_DEPENDENCY')
+             AND inflight.payload->>'job_version_id' = jv.id::text)`,
+    [workspaceId, gateVersion],
+  );
+  return Number(rows[0].n);
 }
 
 export async function countJobsAmong(db: Queryable, workspaceId: string, jobIds: readonly string[]): Promise<number> {
@@ -93,6 +155,30 @@ export async function countOpenTasksByType(db: Queryable, workspaceId: string): 
   const { rows } = await db.query(
     `SELECT task_type AS key, COUNT(*)::int AS n FROM pipeline_tasks
       WHERE workspace_id = $1::uuid AND status IN ('PENDING', 'RUNNING', 'RETRY_WAIT')
+      GROUP BY 1 ORDER BY 1`,
+    [workspaceId],
+  );
+  return countsBy(rows);
+}
+
+/**
+ * Read only: observations the worker's normalise seed would queue (no job version, status PENDING or empty), by source name, without
+ * those that already have an open NORMALIZE_OBSERVATION task (the open-task count already holds them). Same filter as the seed in
+ * src/tasks/stageTaskWorker.ts.
+ */
+export async function countSeedableObservationsBySource(db: Queryable, workspaceId: string): Promise<Record<string, number>> {
+  const { rows } = await db.query(
+    `SELECT obs.source_name AS key, COUNT(*)::int AS n
+       FROM raw_job_observations obs
+      WHERE obs.workspace_id = $1::uuid
+        AND obs.job_version_id IS NULL
+        AND COALESCE(obs.processing_status, 'PENDING') = 'PENDING'
+        AND NOT EXISTS (
+          SELECT 1 FROM pipeline_tasks task
+           WHERE task.workspace_id = obs.workspace_id
+             AND task.task_type = 'NORMALIZE_OBSERVATION'
+             AND task.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT')
+             AND task.payload->>'observation_id' = obs.id::text)
       GROUP BY 1 ORDER BY 1`,
     [workspaceId],
   );
