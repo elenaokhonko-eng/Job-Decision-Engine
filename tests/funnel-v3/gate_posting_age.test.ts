@@ -31,7 +31,7 @@ const gate = (dates: Record<string, unknown>, disposition: "HARD_REJECT" | "DEFE
 
 describe("posting age is not a gate", () => {
   it("carries the new gate version", () => {
-    expect(GATE_VERSION).toBe("gate-2026-11.12");
+    expect(GATE_VERSION).toBe("gate-2026-12.1");
   });
 
   it.each(["HARD_REJECT", "DEFER", "WARN"] as const)("accepts a stored %s disposition", (disposition) => {

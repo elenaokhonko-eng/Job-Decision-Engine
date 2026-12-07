@@ -25,6 +25,9 @@ export interface GatePolicyFixture {
 const RESEARCH_DUTIES = "Develop machine learning models in Python and PyTorch for clinical data and publish research results.";
 const ENGINEERING_DUTIES = "Build data pipelines and deploy machine learning services in Python on Kubernetes.";
 
+// A listing label alone is not evidence (gate-2026-12.1): the posting text states the on-site requirement.
+const ONSITE_STATEMENT = " This position is fully on-site at the employer's office.";
+
 /** Rule 1: on-site + full-time, with research and user-preferred exceptions. */
 export const ONSITE_FIXTURES = {
   G01: {
@@ -33,7 +36,7 @@ export const ONSITE_FIXTURES = {
     company_name: "Nanyang Technological University Singapore",
     location: "Singapore (On-site)",
     workplace_type: "ONSITE",
-    raw_description: `Full-time. ${RESEARCH_DUTIES}`,
+    raw_description: `Full-time. ${RESEARCH_DUTIES}${ONSITE_STATEMENT}`,
     expectedStatus: "PASS",
     forbiddenCodes: ["UNWORKABLE_LOCATION_MODEL", "GATE_HIGH_OFFICE_DAYS"],
     expectedEvidence: /ON-SITE EXCEPTION \(RESEARCH_ROLE\).*university or research institute/,
@@ -45,7 +48,7 @@ export const ONSITE_FIXTURES = {
     company_name: "Synthetic Robotics Pte Ltd",
     location: "Singapore (On-site)",
     workplace_type: "ONSITE",
-    raw_description: `Full-time. ${RESEARCH_DUTIES}`,
+    raw_description: `Full-time. ${RESEARCH_DUTIES}${ONSITE_STATEMENT}`,
     expectedStatus: "PASS",
     forbiddenCodes: ["UNWORKABLE_LOCATION_MODEL", "GATE_HIGH_OFFICE_DAYS"],
     expectedEvidence: /ON-SITE EXCEPTION \(RESEARCH_ROLE\).*research scientist/,
@@ -57,7 +60,7 @@ export const ONSITE_FIXTURES = {
     company_name: "Synthetic Retail Analytics",
     location: "Singapore (On-site)",
     workplace_type: "ONSITE",
-    raw_description: `Full-time. ${ENGINEERING_DUTIES}`,
+    raw_description: `Full-time. ${ENGINEERING_DUTIES}${ONSITE_STATEMENT}`,
     expectedStatus: "HARD_REJECT",
     expectedCodes: ["UNWORKABLE_LOCATION_MODEL", "GATE_HIGH_OFFICE_DAYS"],
     notes: "data scientist is an industry title, not a research exception",
@@ -68,7 +71,7 @@ export const ONSITE_FIXTURES = {
     company_name: "Tan Tock Seng Hospital",
     location: "Singapore (On-site)",
     workplace_type: "ONSITE",
-    raw_description: `One-year contract. ${RESEARCH_DUTIES}`,
+    raw_description: `One-year contract. ${RESEARCH_DUTIES}${ONSITE_STATEMENT}`,
     expectedStatus: "PASS",
     expectedEvidence: /ON-SITE EXCEPTION \(RESEARCH_ROLE\).*health research body/,
     notes: "hospital research unit (AI lab)",
@@ -79,7 +82,7 @@ export const ONSITE_FIXTURES = {
     company_name: "Tan Tock Seng Hospital",
     location: "Singapore (On-site)",
     workplace_type: "ONSITE",
-    raw_description: "Full-time. Build Python dashboards and SQL data pipelines for building maintenance schedules.",
+    raw_description: `Full-time. Build Python dashboards and SQL data pipelines for building maintenance schedules.${ONSITE_STATEMENT}`,
     expectedStatus: "HARD_REJECT",
     expectedCodes: ["UNWORKABLE_LOCATION_MODEL", "GATE_HIGH_OFFICE_DAYS"],
     notes: "a hospital role outside a research unit keeps the global rule",
@@ -90,7 +93,7 @@ export const ONSITE_FIXTURES = {
     company_name: "Northwind Markets Singapore",
     location: "Singapore (On-site)",
     workplace_type: "ONSITE",
-    raw_description: `Full-time. ${ENGINEERING_DUTIES}`,
+    raw_description: `Full-time. ${ENGINEERING_DUTIES}${ONSITE_STATEMENT}`,
     expectedStatus: "HARD_REJECT",
     expectedCodes: ["UNWORKABLE_LOCATION_MODEL", "GATE_HIGH_OFFICE_DAYS"],
     notes: "commercial on-site with no preference list: global rule rejects (the same job passes when the employer is listed)",
@@ -101,7 +104,7 @@ export const ONSITE_FIXTURES = {
     company_name: "AcmeBankChase",
     location: "Singapore (On-site)",
     workplace_type: "ONSITE",
-    raw_description: `Full-time. ${ENGINEERING_DUTIES}`,
+    raw_description: `Full-time. ${ENGINEERING_DUTIES}${ONSITE_STATEMENT}`,
     expectedStatus: "PASS",
     expectedEvidence: /ON-SITE EXCEPTION \(PREFERRED_EMPLOYER\)/,
     notes: "listed name 'AcmeBank' matches the employer as a name prefix",

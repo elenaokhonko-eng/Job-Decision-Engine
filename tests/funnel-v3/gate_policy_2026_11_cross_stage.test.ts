@@ -101,7 +101,7 @@ describe("Gate policy 2026-11 — user decisions", () => {
       id: "scientist",
       title: "Scientist, Computational Biology",
       company_name: company,
-      raw_description: `Full-time. ${ENGINEERING}`,
+      raw_description: `Full-time. ${ENGINEERING} This position is fully on-site at the employer's office.`,
       location: "Singapore (On-site)",
       workplace_type: "ONSITE",
       employment_type: "PERMANENT",
