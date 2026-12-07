@@ -97,6 +97,43 @@ export class WorkdaySourceError extends Error {
   }
 }
 
+/** The longest redirect target (origin + pathname) put in an error; a longer one is cut and marked with "…". */
+export const WORKDAY_REDIRECT_TARGET_MAX = 200;
+
+/**
+ * Where a redirect points, as origin + pathname only (no query, fragment or credentials), printable ASCII, at most
+ * WORKDAY_REDIRECT_TARGET_MAX characters, and whether it stays on the tenant origin. A non-http target is named by its
+ * scheme only. Never followed.
+ */
+export function describeWorkdayRedirect(location: string | null, requestUrl: string): string {
+  if (!location || !location.trim()) return "no Location header";
+  let target: URL;
+  try {
+    target = new URL(location.trim(), requestUrl);
+  } catch {
+    return "Location header unparsable";
+  }
+  if (target.protocol !== "https:" && target.protocol !== "http:") {
+    return `Location ${target.protocol.replace(/[^a-z0-9+.:-]/gi, "").slice(0, 20)} (non-http, not recorded)`;
+  }
+  const request = new URL(requestUrl);
+  const place = target.origin === request.origin
+    ? "same-host"
+    : target.host === request.host ? "same-host, scheme changed" : "off-host";
+  const described = `${target.origin}${target.pathname}`.replace(/[^ -~]/g, "");
+  const capped = described.length > WORKDAY_REDIRECT_TARGET_MAX ? `${described.slice(0, WORKDAY_REDIRECT_TARGET_MAX)}…` : described;
+  return `Location ${capped} (${place})`;
+}
+
+/** Allow-listed edge-identifying response headers: `server` and the first token of `www-authenticate`. Never cookies. */
+export function describeWorkdayRefusalHeaders(headers: Headers): string {
+  const clean = (value: string | null, max: number) => (value ? value.replace(/[^ -~]/g, "").trim().slice(0, max) : "");
+  const server = clean(headers.get("server"), 60);
+  const scheme = clean(headers.get("www-authenticate"), 200).split(/[\s,]/)[0]?.slice(0, 30) ?? "";
+  const parts = [server ? `server=${server}` : "", scheme ? `www-authenticate=${scheme}` : ""].filter(Boolean);
+  return parts.length > 0 ? ` [${parts.join("; ")}]` : "";
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   // Workday's public CXS JSON is narrowed at the external API boundary.
@@ -278,11 +315,11 @@ export class WorkdayAdapter extends BaseSourceAdapter {
     const status = response.status;
     if (status === 403 || status === 429) {
       await response.body?.cancel();
-      throw new WorkdaySourceError(`Workday ${label} blocked or rate limited (HTTP ${status}).`, true, true);
+      throw new WorkdaySourceError(`Workday ${label} blocked or rate limited (HTTP ${status})${describeWorkdayRefusalHeaders(response.headers)}.`, true, true);
     }
     if (status >= 300 && status < 400) {
       await response.body?.cancel();
-      throw new WorkdaySourceError(`Workday ${label} redirected (HTTP ${status}); treated as a bot challenge.`, true, true);
+      throw new WorkdaySourceError(`Workday ${label} redirected (HTTP ${status}) to ${describeWorkdayRedirect(response.headers.get("location"), parsed.toString())}; not followed, treated as a bot challenge.`, true, true);
     }
     if (status === 404 || status === 410) {
       await response.body?.cancel();
@@ -290,7 +327,7 @@ export class WorkdayAdapter extends BaseSourceAdapter {
     }
     if (!response.ok) {
       await response.body?.cancel();
-      throw new WorkdaySourceError(`Workday ${label} failed with HTTP ${status}.`, status >= 500, false);
+      throw new WorkdaySourceError(`Workday ${label} failed with HTTP ${status}${describeWorkdayRefusalHeaders(response.headers)}.`, status >= 500, false);
     }
     const contentType = response.headers.get("content-type") ?? "";
     const bodyText = await this.readResponseText(response, this.limits.maxResponseBytes);
