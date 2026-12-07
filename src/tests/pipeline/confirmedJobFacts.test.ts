@@ -387,7 +387,9 @@ describe("confirmed facts that fill an unknown", () => {
 
   it("lets a confirmed on-site role without an exception hard-reject with user-confirmed evidence", () => {
     const merged = applyConfirmedFactsToGateInput(gateInput(), [], [ONSITE], POLICY);
-    expect(globalGate(merged).status).toBe("HARD_REJECT");
+    // The global gate reads the posting text, which is silent on the work mode: a confirmed fact is not a posting quote, so the
+    // rejection comes from the persisted (confirmed) requirement below.
+    expect(globalGate(merged).status).toBe("NEEDS_VERIFICATION");
     const persisted = applyPersistedRequirementGates(
       { title: TITLE, company_name: "Synthetic Fixture Co", workplace_type: merged.workplaceType ?? undefined, description: DESCRIPTION },
       merged.requirements,
@@ -395,7 +397,7 @@ describe("confirmed facts that fill an unknown", () => {
     );
     expect(persisted.status).toBe("HARD_REJECT");
     expect(persisted.evidence_quotes).toContain("User-confirmed (source: hiring manager): work mode is on-site only");
-    const combined = withConfirmedFactEvidence(globalGate(merged), merged);
+    const combined = withConfirmedFactEvidence(persisted, merged);
     expect(combined.evidence_quotes).toContain(confirmedFactEvidenceQuote(ONSITE));
     expect(combined.rejection_codes).toContain("GATE_HIGH_OFFICE_DAYS");
     expect(combined.workability_facts.confirmed_fact_ids).toEqual([ONSITE.id]);

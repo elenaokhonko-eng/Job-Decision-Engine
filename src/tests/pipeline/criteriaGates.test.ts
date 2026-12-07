@@ -169,12 +169,12 @@ describe("Criteria Hard Gates & Workability Unit Tests", () => {
   });
 
   describe("Structured Workability & Contract Evaluation", () => {
-    it("hard rejects structured ONSITE workplace_type", () => {
+    it("hard rejects structured ONSITE workplace_type when the posting text says on-site too", () => {
       const job = {
         id: "onsite-job",
         title: "Senior AI Engineer",
         company_name: "Office Co",
-        raw_description: "Build deep learning models.",
+        raw_description: "Build deep learning models. This is a fully on-site role at our office.",
         location: "Singapore",
         workplace_type: "ONSITE",
         employment_type: "PERMANENT"

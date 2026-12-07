@@ -3,7 +3,7 @@ cases:
   - case_id: onsite_plus_degree_is_ineligible
     job:
       title: "Senior Machine Learning Engineer"
-      description: "Bachelor's degree or equivalent experience required."
+      description: "Bachelor's degree or equivalent experience required. This is a fully on-site role."
       location: "Singapore"
       workplace_type: "ONSITE"
       employment_type: "FULL_TIME"

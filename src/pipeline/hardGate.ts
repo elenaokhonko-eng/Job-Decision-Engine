@@ -12,6 +12,7 @@ import {
   type GateResult,
 } from "../services/criteria.js";
 import { findOnsiteException } from "./onsiteExceptions.js";
+import { enforcePostingQuote } from "./postingQuoteRule.js";
 import {
   GATE_ON_CALL_REQUIRED,
   GATE_SHIFT_WORK_REQUIRED,
@@ -878,8 +879,13 @@ export function evaluateHardGatesForJob(input: {
     workplaceType: job.workplace_type ?? null,
     description,
   }, territoryScope);
+  // Central rule (gate-2026-12.1): a rejection must quote the posting, never the engine's own policy sentence.
+  const postingCorpus = [job.title, job.company_name, job.location, job.source_location_raw, description, requirementHints].filter(Boolean).join("\n");
   return withConfirmedFactEvidence(
-    combineGateResults([globalGateResult, persistedGateResult, exactProfileGateResult, remoteTerritoryGateResult]),
+    enforcePostingQuote(
+      combineGateResults([globalGateResult, persistedGateResult, exactProfileGateResult, remoteTerritoryGateResult]),
+      postingCorpus,
+    ),
     confirmed,
   );
 }

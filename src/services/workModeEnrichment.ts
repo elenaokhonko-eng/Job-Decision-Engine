@@ -151,8 +151,9 @@ export function extractWorkModeFromText(text: string): {
     // Header, label and listed values ("Work model: On-site"), with the shared
     // noun exclusion, clause and 1-3 day partial-attendance rules.
     || hasOnsiteWorkModeValue(d)
-    || (officeDaysMatch !== null && Number(officeDaysMatch[1]) >= 4)
-    || (onsiteDays !== null && onsiteDays.officeDaysMin >= 4);
+    // A posting that offers a hybrid model with office days is a hybrid, not on-site: "hybrid work model ... 4 days in the office".
+    || (!/\bhybrid\b/i.test(withoutNonOfferedWorkModes(d)) && officeDaysMatch !== null && Number(officeDaysMatch[1]) >= 4)
+    || (!/\bhybrid\b/i.test(withoutNonOfferedWorkModes(d)) && onsiteDays !== null && onsiteDays.officeDaysMin >= 4);
 
   if (isExplicitOnsite) {
     const officeDays = officeDaysMatch ? Number(officeDaysMatch[1]) : null;

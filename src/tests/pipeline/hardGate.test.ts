@@ -50,7 +50,8 @@ const makeRejectResult = (code: string): criteria.GateResult => ({
   status: 'HARD_REJECT',
   rejection_code: code,
   rejection_codes: [code],
-  evidence_quotes: [`Matched: "${code}"`],
+  // A rejection quotes the posting: the mocked description is "Missing remote keywords".
+  evidence_quotes: ['Posting evidence: "Missing remote keywords"'],
   workability_facts: {
     office_days_min: null,
     office_days_max: null,
