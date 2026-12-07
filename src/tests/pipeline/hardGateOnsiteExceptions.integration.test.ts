@@ -56,6 +56,7 @@ const DESCRIPTION = [
   "Strong knowledge of SQL, distributed data processing, and evaluation methods for large language models.",
   "Experience building observability for model performance and reliability is valued.",
   "Qualifications: any route that taught you statistics and careful programming is welcome.",
+  "This position is fully on-site at the employer's office.",
 ].join(" ");
 
 function item(id: string, title: string, companyName: string) {
