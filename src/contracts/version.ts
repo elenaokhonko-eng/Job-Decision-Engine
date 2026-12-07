@@ -41,6 +41,12 @@ export type SchemaVersion = z.infer<typeof SchemaVersionSchema>;
 // "consumer lending" in a title still is.
 // 2026-11.12: owner decision 2026-11-27: a stale posting is not a non-negotiable. The gate never rejects or holds a
 // job for its posting age, whatever the freshness preference says (GATE_STALE_POSTING is no longer emitted).
-export const GATE_VERSION = "gate-2026-11.12" as const;
+// 2026-12.1: a listing label is not evidence (owner rule, copy rehearsal 2026-12-06). "(On-site)" in the listing location or a
+// structured workplace type, with posting text that is silent on the work mode, is GATE_UNKNOWN_WORK_MODE (NEEDS_VERIFICATION)
+// and the evidence names the label. A HARD_REJECT must hold a quote the posting itself contains (postingQuoteRule.ts); a rule
+// that has only the engine's policy sentence becomes NEEDS_VERIFICATION. Null office days never give GATE_HIGH_OFFICE_DAYS.
+// Hybrid with N stated office days is HYBRID with N days (no UNWORKABLE_LOCATION_MODEL). "Remote globally" opens the location
+// rule beyond the US. No new reason code: GATE_UNKNOWN_WORK_MODE and NEEDS_VERIFICATION_LOCATION_DETAIL are reused.
+export const GATE_VERSION = "gate-2026-12.1" as const;
 export const PROFILE_SCHEMA_VERSION = SCHEMA_VERSION;
 

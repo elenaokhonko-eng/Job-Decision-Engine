@@ -459,6 +459,15 @@ A job with an unknown workability fact (work mode, hiring territory, office days
 3. A question is raised to the owner only when the job ranks in the top 20.
 4. A job that is unresolved for 28 days and never reaches the top 20 is archived as not confirmable. This is reversible and is not a rejection.
 
+#### What counts as evidence in the hard gate (gate-2026-12.1)
+
+- **A listing label is not evidence.** A label such as "(On-site)" in the listing location, or a structured `workplace_type` of `ONSITE`, with posting text that does not state a work mode, gives `NEEDS_VERIFICATION` with `GATE_UNKNOWN_WORK_MODE`. The evidence names the label and says the text does not state a work mode. No new reason code was added (`src/contracts` is unchanged apart from `GATE_VERSION`).
+- **A rejection quotes the posting.** Where the gate result is built (`evaluateHardGatesForJob`, `src/pipeline/postingQuoteRule.ts`), a `HARD_REJECT` whose evidence holds no quote the posting record contains (text, title, company, location, requirement hints, or an employer-confirmed fact) becomes `NEEDS_VERIFICATION`: `GATE_UNKNOWN_WORK_MODE` for the work-mode codes, `NEEDS_VERIFICATION_LOCATION_DETAIL` for `GATE_JOB_LOCATION_MISMATCH`. The engine's own policy sentence stays in the evidence as what the rule found, not as a quote.
+- **Null office days never reject.** `GATE_HIGH_OFFICE_DAYS` needs office days the posting states. The `ONSITE` default of four days is not a stated count.
+- **Hybrid with N stated office days** is `HYBRID` with N days. It is rejected only for `GATE_HIGH_OFFICE_DAYS`, with that sentence as the quote and without `UNWORKABLE_LOCATION_MODEL`.
+- **"Remote globally"** (or "Remote worldwide") in the posting opens the location rule beyond the US, so a posting that hires people based in Singapore passes even when the listing location says "United States (Remote)". A location rejection quotes the posting's location statement.
+- **A `GATE_VERSION` bump** makes the version-refresh re-gate pick up every job whose stored gate result carries an older version. Unchanged outcomes are only stamped; changed ones are reset to be gated again. The re-gate requests no posting page (`pageReadHosts` is empty outside the approved page-read pass).
+
 ### Awaiting content
 
 A live job that is not hard-rejected and whose posting text has not reached the completeness rule (`description_quality_status` is not `COMPLETE`, or the only evidence is a bare Gmail alert) has no gate result, lane or recommendation in any list. It waits as "awaiting content" until its posting is fetched. The view `v_job_content_state` states the rule once; `v_canonical_shortlist_scoped` and everything built on it exclude waiting jobs, and `v_job_awaiting_content_scoped` lists them with the state of their fetch task. Stored decisions are kept, so a job returns to the lists when its content is complete. `scripts/check_integrity.ts` fails when a waiting job still carries a gate decision, lane or recommendation.
