@@ -1370,14 +1370,6 @@ export async function runHardGates(
           await rollbackJob();
           continue;
         }
-        // The gate's own update above writes ASSUMED_HYBRID on a pass; with the page not read that value is not stored either.
-        if (workModeFetchSkipped && !preview && String(rawJobAdapter.workplace_type) === "ASSUMED_HYBRID") {
-          await client.query(
-            `UPDATE canonical_jobs SET workplace_type = $3
-              WHERE workspace_id = $1 AND id = $2 AND workplace_type = 'ASSUMED_HYBRID'`,
-            [ctx.workspaceId, job.id, job.workplace_type ?? null],
-          );
-        }
 
         // Validate the complete audit envelope before writing the immutable row.
         const persistedGateDecision = PersistedGateDecisionSchema.parse({
