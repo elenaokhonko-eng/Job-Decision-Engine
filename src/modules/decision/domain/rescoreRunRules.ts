@@ -9,6 +9,8 @@ export interface RescoreState {
   readonly processingError: number;
   /** Saved or rated-yes jobs whose latest gate decision is a hard reject. */
   readonly protectedRejected: readonly string[];
+  /** Saved or rated-yes jobs whose latest gate decision is PASS. */
+  readonly protectedPassing: readonly string[];
   readonly scored: readonly string[];
   readonly withoutScoreRejected: readonly string[];
   /** Total of each must-be-zero check. */
@@ -29,7 +31,7 @@ export const PROVIDER_FAILURE_SHARE_LIMIT = 0.05;
 
 /**
  * Reasons to stop, comparing the state now with the state before the run (`base`) and before the last pass (`prev`).
- * `allowedRejects` are the saved or rated-yes jobs the owner accepts as newly rejected.
+ * `allowedRejects` are the saved or rated-yes jobs the owner accepts as newly rejected or no longer passing.
  */
 export function stopReasons(
   base: RescoreState,
@@ -45,6 +47,12 @@ export function stopReasons(
   const oldRejected = new Set(base.protectedRejected);
   const rejected = now.protectedRejected.filter((id) => !oldRejected.has(id) && !allowedRejects.has(id));
   if (rejected.length) reasons.push(`saved or rated-yes job(s) newly rejected without approval: ${rejected.join(",")}`);
+  // A saved or rated-yes job that was PASS and no longer is (NEEDS_VERIFICATION or HARD_REJECT) stops the run unless the owner allowed it.
+  // A newly rejected job is already reported above.
+  const stillPassing = new Set(now.protectedPassing);
+  const alreadyReported = new Set(rejected);
+  const leftPass = base.protectedPassing.filter((id) => !stillPassing.has(id) && !allowedRejects.has(id) && !alreadyReported.has(id));
+  if (leftPass.length) reasons.push(`saved or rated-yes job(s) left PASS without approval: ${leftPass.join(",")}`);
   const scored = new Set(now.scored);
   const exempt = new Set(now.withoutScoreRejected);
   const lost = prev.scored.filter((id) => !scored.has(id) && !exempt.has(id));

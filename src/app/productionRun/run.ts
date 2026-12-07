@@ -27,6 +27,7 @@ import {
 import { withReadOnlySession } from "../../platform/persistence/index.js";
 import { selectDatabaseTime, type DecisionQueryable } from "../../platform/persistence/decision/index.js";
 import { requireApprovedReplayTarget } from "../../reporting/replayGuard.js";
+import { GATE_VERSION } from "../../contracts/version.js";
 import { assertPageReadApproval, parseRunArguments, readIdList, type PageReadApproval, type RunArguments } from "./arguments.js";
 import { assertCheckoutAtCommit, assertNoEnvFiles, assertPrivateFolder, CHECKOUT_ROOT, ProductionRunRefusal } from "./checkout.js";
 import {
@@ -34,6 +35,7 @@ import {
   migrationFailures,
   pageReadHostCounts,
   readGatePageReads,
+  readJobsDueForGateVersionRefresh,
   readSeedableObservations,
   seedableObservationsLine,
   readLowAttemptTasks,
@@ -261,6 +263,7 @@ async function execute(
     const snapshot = await readStateSnapshot(db, context.workspaceId, { ratedYesIds, attemptsSince });
     const pageReads = await readGatePageReads(db, context);
     const seedable = await readSeedableObservations(db, context.workspaceId);
+    const versionDue = await readJobsDueForGateVersionRefresh(db, context.workspaceId);
     const ratedFound = await countRatedYesFound(db, context.workspaceId, ratedYesIds);
     const gateTasks = await readOpenGateTasks(db, context.workspaceId, pageReads.all);
     // Only when a page read is planned: every open task of the run's stages that a stop could leave with too few attempts.
@@ -270,7 +273,7 @@ async function execute(
           .filter((task) => !(task.task_type === "APPLY_HARD_GATES" && task.canonical_job_id !== null && gateJobs.has(task.canonical_job_id)))
       : [];
     const runningBatches = await readRunningEmbeddingBatches(db, context.workspaceId);
-    return { failures: preflight.failures, context, snapshot, attemptsSince, pageReads, seedable, ratedFound, facts: preflight.facts, gateTasks, lowTasks, runningBatches };
+    return { failures: preflight.failures, context, snapshot, attemptsSince, pageReads, seedable, versionDue, ratedFound, facts: preflight.facts, gateTasks, lowTasks, runningBatches };
   });
 
   log(`mode=${args.apply ? "APPLY" : "PLAN"} target=${args.target} commit=${args.commit} stages=${taskTypes.join(",")}`);
@@ -280,6 +283,7 @@ async function execute(
     log(`rated-yes ids=${ratedYesIds.length} found=${start.ratedFound} allowed to be newly rejected=${allowedRejects.size}`);
     log(countsLine(state));
     log(seedableObservationsLine(start.seedable!, args.includeNormalize));
+    log(`live jobs due for the gate version refresh (gate version older than ${GATE_VERSION}, complete posting)=${start.versionDue}`);
     log(`zero checks not zero=${JSON.stringify(nonZero(state.zero))}`);
     log(`dead letters=${state.deadLetterIds.length} processing errors=${state.processingError} saved or rated-yes already rejected=${state.protectedRejected.length}`);
     log(`passing the gate with no match or decision and no open task=${leftBehind.length}`);

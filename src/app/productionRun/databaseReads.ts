@@ -9,6 +9,7 @@ import { getEmbeddingSpaceRegistryConfiguration } from "../../embeddings/spaceRe
 import type { RescoreState } from "../../modules/decision/index.js";
 import {
   countJobsAmong,
+  countJobsDueForGateVersionRefresh,
   countMatcherProfileFacts,
   countOpenTasksByType,
   countSeedableObservationsBySource,
@@ -21,6 +22,7 @@ import {
   selectDeadLetterTaskIds,
   selectGatePageReadCandidates,
   selectLeftBehindJobIds,
+  selectProtectedPassingIds,
   selectOpenGateTasks,
   selectOpenTasksWithFewAttemptsLeft,
   selectDatabaseNow,
@@ -141,6 +143,7 @@ export async function readStateSnapshot(db: DecisionQueryable, workspaceId: stri
     deadLetterIds: await selectDeadLetterTaskIds(db, workspaceId),
     processingError: await countProcessingErrorJobs(db, workspaceId),
     protectedRejected: await selectProtectedHardRejectedIds(db, workspaceId, OWNER_SAVED_SOURCE_NAMES, request.ratedYesIds),
+    protectedPassing: await selectProtectedPassingIds(db, workspaceId, OWNER_SAVED_SOURCE_NAMES, request.ratedYesIds),
     scored: scores.scored,
     withoutScoreRejected: scores.withoutScoreRejected,
     zero: Object.fromEntries(checks.map((check) => [check.name, check.total])),
@@ -170,6 +173,10 @@ export function seedableObservationsLine(counts: Readonly<Record<string, number>
 }
 
 export const countRatedYesFound = countJobsAmong;
+
+/** Read only: live jobs the gate version refresh would re-gate now (older gate version, complete posting, no gate task in flight). */
+export const readJobsDueForGateVersionRefresh = (db: DecisionQueryable, workspaceId: string): Promise<number> =>
+  countJobsDueForGateVersionRefresh(db, workspaceId, GATE_VERSION);
 
 const requestablePage = (link: string): boolean => {
   try {

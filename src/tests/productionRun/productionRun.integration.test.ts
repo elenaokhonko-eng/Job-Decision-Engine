@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import pg from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
+import { GATE_VERSION } from "../../contracts/version.js";
 import { runProductionRun, type RunDependencies } from "../../app/productionRun/run.js";
 import { claimPipelineTasks } from "../../tasks/pipelineTasks.js";
 import { KNOWN_PRODUCTION_BRANCH_ID } from "../../db/migrationTarget.js";
@@ -408,6 +409,66 @@ describe.skipIf(skipReal)("production run on a database", () => {
       }
     }, 180_000);
 
+    it("stops when a saved or rated-yes job that passed leaves PASS for needs-verification, unless the private file allows it", async () => {
+      const passing = () => gate(saved, "PASS");
+      await stops(`left PASS without approval: ${saved.canonicalJobId}`, () => gate(saved, "NEEDS_VERIFICATION"), removeGates, { before: passing });
+      // To a hard reject it stops as well (reported as newly rejected, once).
+      const toReject = await stops(`newly rejected without approval: ${saved.canonicalJobId}`, () => gate(saved, "HARD_REJECT"), removeGates, { before: passing });
+      expect(report(toReject).reasons.join(" | ")).not.toContain("left PASS");
+      // A job that is not saved or rated-yes may leave PASS.
+      const plainPass = await run([...argv(), ...applying(logDir())], { afterWorker: async (pass) => { if (pass === 1) await gate(plain, "NEEDS_VERIFICATION"); } });
+      expect(plainPass.code, plainPass.text).toBe(0);
+      await removeGates();
+      // The private allow file accepts the move; it is still reported through the state.
+      const dir = logDir();
+      try {
+        await passing();
+        const allowed = write("allow-pass.txt", `${saved.canonicalJobId}\n`);
+        const result = await run([...argv([`--allow-reject-file=${allowed}`]), ...applying(dir)], {
+          afterWorker: async (pass) => { if (pass === 1) await gate(saved, "NEEDS_VERIFICATION"); },
+        });
+        expect(result.code, result.text).toBe(0);
+        expect(report(dir).reasons).toEqual([]);
+      } finally {
+        await removeGates();
+      }
+    }, 240_000);
+
+    it("the plan prints the count of live jobs due for the gate version refresh, and writes nothing", async () => {
+      const dueLine = /live jobs due for the gate version refresh \(gate version older than [^)]*\)=(\d+)/;
+      const countIn = (text: string) => Number(text.match(dueLine)?.[1] ?? "missing");
+      const before = countIn((await run(argv())).text);
+      expect(before).not.toBeNaN();
+      const job = await s().seedRoutableJob("version-due");
+      await sql(`UPDATE canonical_jobs SET description_quality_status = 'COMPLETE' WHERE id = $1`, [job.canonicalJobId]);
+      await sql(
+        `INSERT INTO raw_job_observations (id, workspace_id, source_name, source_external_id, source_url, retrieved_at,
+           company_name, title, description_raw, raw_payload, raw_payload_hash, processing_status, job_version_id)
+         VALUES ($1, $2, 'SYNTHETIC_BOARD', $3, 'https://example.test/due', NOW(), 'Synthetic', 'Synthetic', 'Synthetic',
+           '{}'::jsonb, $4, 'PROCESSED', $5)`,
+        [randomUUID(), s().ctx.workspaceId, `due-${randomUUID()}`, createHash("sha256").update(job.canonicalJobId).digest("hex"), job.jobVersionId]);
+      try {
+        // Gated under an older version: due. Under the current version: not due.
+        const decision = await sql(
+          `INSERT INTO gate_decisions (canonical_job_id, job_version_id, decision, workspace_id, gate_version) VALUES ($1, $2, 'PASS', $3, 'gate-2026-11.7') RETURNING id`,
+          [job.canonicalJobId, job.jobVersionId, s().ctx.workspaceId]);
+        const snapshotBefore = await snapshot();
+        const due = await run(argv());
+        expect(due.code, due.text).toBe(0);
+        expect(countIn(due.text)).toBe(before + 1);
+        expect(await snapshot()).toEqual(snapshotBefore);
+        await sql(`UPDATE gate_decisions SET gate_version = $2 WHERE id = $1`, [decision[0].id, GATE_VERSION]);
+        expect(countIn((await run(argv())).text)).toBe(before);
+        // An incomplete posting is not due.
+        await sql(`UPDATE gate_decisions SET gate_version = 'gate-2026-11.7' WHERE id = $1`, [decision[0].id]);
+        await sql(`UPDATE canonical_jobs SET description_quality_status = 'INCOMPLETE' WHERE id = $1`, [job.canonicalJobId]);
+        expect(countIn((await run(argv())).text)).toBe(before);
+      } finally {
+        await sql(`DELETE FROM gate_decisions WHERE canonical_job_id = $1`, [job.canonicalJobId]);
+        await sql(`UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED' WHERE id = $1`, [job.canonicalJobId]);
+      }
+    }, 180_000);
+
     it("stops when a requirement score is lost without a hard reject", async () => {
       const set = (score: number | null) => sql(`UPDATE canonical_jobs SET recommendation_requirement_score = $2 WHERE id = $1`, [plain.canonicalJobId, score]);
       await stops(`requirement score lost without a hard reject: 1, first ${plain.canonicalJobId}`, () => set(null), () => set(null), { before: () => set(0.5) });
@@ -679,6 +740,7 @@ describe.skipIf(skipReal)("production run on a database", () => {
       fs.rmSync(callsFile, { force: true });
       const dir = logDir();
       const result = await run([...argv(), ...applying(dir)], { workerPreloads: [provider(false)] });
+      expect(result.code, result.text).toBe(0);
       expect(fs.readFileSync(path.join(dir, "pass_1.log"), "utf8")).not.toContain("NETWORK BLOCKED");
       expect(report(dir).reasons.join()).not.toContain("a request other than the embedding request was blocked");
       expect(fs.existsSync(callsFile) ? fs.readFileSync(callsFile, "utf8") : "").not.toContain("jobs.example.test");
@@ -1052,6 +1114,7 @@ describe.skipIf(skipReal)("production run on a database", () => {
             },
           );
           const logs = passLogs(dir).map((name) => fs.readFileSync(path.join(dir, name), "utf8").slice(-1500)).join("\n");
+          expect(result.code, `${result.text}\n${logs}`).toBe(0);
           expect(`${result.text}\n${logs}`).not.toContain("NETWORK BLOCKED");
           const done = report(dir);
           expect(done.reasons.join("|")).not.toContain("page read outside the page-read pass");
