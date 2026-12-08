@@ -20,6 +20,28 @@ dotenv.config({ path: '.env.local' });
 
 const defaultPool = new pg.Pool(pgPoolConfig(process.env.DATABASE_URL));
 
+/** A write of the persistence loop waits at most this long for a row lock held by another session. */
+export const EMBEDDING_PERSISTENCE_LOCK_TIMEOUT_MS = 20_000;
+/** One statement of the persistence loop (a single vector insert or status update) runs at most this long. */
+export const EMBEDDING_PERSISTENCE_STATEMENT_TIMEOUT_MS = 60_000;
+
+/** lock_not_available (lock_timeout) and query_canceled (statement_timeout): the database did not answer in time. */
+function isPersistenceTimeout(error: unknown): boolean {
+  const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
+  return code === '55P03' || code === '57014';
+}
+
+/**
+ * Persisting a provider result waited past its limit. An operational failure: the batch is marked
+ * FAILED, the remaining items stay PENDING (they were never tried), and the task retries by its own rules.
+ */
+export class EmbeddingPersistenceStalledError extends Error {
+  constructor(message: string, readonly batchId: string, readonly cause?: unknown) {
+    super(message);
+    this.name = 'EmbeddingPersistenceStalledError';
+  }
+}
+
 export interface EmbeddingBatchSummary {
   batchId: string | null;
   batchIds?: string[];
@@ -173,7 +195,7 @@ export async function runEmbeddingBatch(
   fallbackFromBatchId?: string,
   rerunOfBatchId?: string,
   clientOrPool?: pg.Pool | pg.PoolClient,
-  options?: { context?: WorkspaceContext },
+  options?: { context?: WorkspaceContext; persistenceLockTimeoutMs?: number; persistenceStatementTimeoutMs?: number },
   excludeInputIds: string[] = []
 ): Promise<EmbeddingBatchSummary> {
   const pool = clientOrPool || defaultPool;
@@ -183,6 +205,7 @@ export async function runEmbeddingBatch(
   const client = ownsClient ? await pool.connect() : pool;
 
   const errors: string[] = [];
+  let priorTimeouts: { lock: string; statement: string } | null = null;
 
   try {
     const spaceRes = await client.query<SpaceRow>(
@@ -291,6 +314,19 @@ export async function runEmbeddingBatch(
 
     let batchId: string;
 
+    // The batch and item writes below, and the persistence loop after the provider calls, run on this session. A lock held by another
+    // session (or a stalled statement) would otherwise wait forever; with the limits it fails as an
+    // operational error. The caller's own settings are restored afterwards.
+    const lockTimeoutMs = options?.persistenceLockTimeoutMs ?? EMBEDDING_PERSISTENCE_LOCK_TIMEOUT_MS;
+    const statementTimeoutMs = options?.persistenceStatementTimeoutMs ?? EMBEDDING_PERSISTENCE_STATEMENT_TIMEOUT_MS;
+    const prior = await client.query<{ lock: string; statement: string }>(
+      `SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement`
+    );
+    priorTimeouts = prior.rows[0];
+    await client.query(
+      `SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)`,
+      [`${lockTimeoutMs}ms`, `${statementTimeoutMs}ms`]
+    );
     // Keep the transaction window small: do not hold a DB transaction while waiting on
     // external embedding providers, otherwise a single SQL error will abort the entire
     // transaction and prevent fallback writes.
@@ -343,6 +379,7 @@ export async function runEmbeddingBatch(
       throw error;
     }
 
+    let persistenceStall: { error: unknown; inputId: string } | null = null;
     let succeeded = 0;
     let failed = 0;
     const failedInputIds: string[] = [];
@@ -541,8 +578,13 @@ export async function runEmbeddingBatch(
              WHERE workspace_id = $1 AND embedding_batch_id = $2 AND embedding_input_id = $3`,
             [workspaceId, batchId, input.id, message]
           );
+          if (isPersistenceTimeout(error)) {
+            persistenceStall = { error, inputId: input.id };
+            break;
+          }
         }
       }
+      if (persistenceStall) break;
     }
 
     await client.query(
@@ -564,6 +606,16 @@ export async function runEmbeddingBatch(
         workspaceId,
       ]
     );
+
+    if (persistenceStall) {
+      const stall = persistenceStall as { error: unknown; inputId: string };
+      throw new EmbeddingPersistenceStalledError(
+        `Embedding batch ${batchId} stopped: a database write for input ${stall.inputId} did not finish in time (${describeEmbeddingError(stall.error)}). ` +
+          `${succeeded} item(s) stored, ${inputRes.rows.length - succeeded - failed} not tried; the batch is FAILED and the task will retry.`,
+        batchId,
+        stall.error
+      );
+    }
 
     let publicationComplete = false;
     if (failed === 0 && succeeded === inputRes.rows.length) {
@@ -625,6 +677,12 @@ export async function runEmbeddingBatch(
   } catch (error) {
     throw error;
   } finally {
+    if (priorTimeouts) {
+      await client.query(
+        `SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)`,
+        [priorTimeouts.lock, priorTimeouts.statement]
+      );
+    }
     if (ownsClient && typeof client.release === 'function') {
       client.release();
     }
