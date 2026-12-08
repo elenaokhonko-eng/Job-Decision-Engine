@@ -270,10 +270,14 @@ export function applyPersistedRequirementGates(
     description: job.description,
     travel_pct: job.travel_pct,
   }, stage3Preferences?.mobility);
-  if (mobility.is_hard_reject) {
-    return makeReject(
-      [mobility.rejection_code || 'UNWORKABLE_LOCATION_MODEL'],
-      [job.description || mobility.evidence]
+  if (mobility.is_hard_reject && mobility.evidence_quote) {
+    // gate-2026-12.2: the evidence is the one posting sentence that triggered the rejection, never the whole description.
+    return makeReject([mobility.rejection_code || 'UNWORKABLE_LOCATION_MODEL'], [mobility.evidence_quote]);
+  }
+  if (mobility.needs_verification) {
+    return makeVerification(
+      [mobility.evidence_quote ? 'NEEDS_VERIFICATION_LOCATION_DETAIL' : 'NEEDS_VERIFICATION_HIRING_TERRITORY', 'NEEDS_VERIFICATION'],
+      [mobility.evidence_quote ?? mobility.evidence],
     );
   }
 

@@ -794,6 +794,18 @@ function plainClauses(value: unknown): string[] {
 }
 
 /**
+ * True when one sentence or list item of the description opens the role globally ("remote globally", "work from anywhere",
+ * "open to candidates worldwide", "we hire globally"). A negation that governs the global wording cancels it; a sentence limited
+ * to the United States does not count. Used by the residency rule of the mobility check (stage3PolicyEngine.ts).
+ */
+export function postingOpensRoleGlobally(description: unknown): boolean {
+  return plainClauses(description).some((clause) =>
+    GLOBAL_OPENING.test(clause)
+    && !US_LIMITED_SCOPE.test(clause)
+    && !negationGoverns(clause, (part) => GLOBAL_OPENING.test(part)));
+}
+
+/**
  * True when the description, anywhere in it, opens the role to applicants worldwide or in
  * an authorized region (Singapore, Southeast Asia, APAC) or Asia. Each sentence or list item
  * is read on its own, so an opening in the next sentence still counts.
