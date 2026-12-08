@@ -45,3 +45,10 @@ export function routableWorkabilityVerificationSql(alias = "c"): string {
     AND ${codes} && ARRAY[${required}]::text[]
   )`;
 }
+
+/**
+ * Job states that only a job past the gate can hold (lane routed, matched, queued or evaluated). A job in one of them whose
+ * current version's latest gate result is HARD_REJECT, or NEEDS_VERIFICATION with a result that is not routable, contradicts its
+ * gate: routing is superseded for it. Routable NEEDS_VERIFICATION is not a contradiction; it continues through routing and matching.
+ */
+export const STATES_PAST_GATE = ["LANE_ROUTED", "MATCHED", "QUEUED_FOR_AI", "EVALUATING", "AI_EVALUATED", "EVALUATED"] as const;

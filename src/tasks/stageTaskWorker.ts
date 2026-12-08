@@ -57,7 +57,7 @@ import { isCurrentCanonicalJobVersion } from "./canonicalJobVersion.js";
 import { createTaskIntentV2, TaskIntentV2Schema } from "./taskIntent.js";
 import { runAvailabilityRecheck, seedAvailabilityRechecks, type AvailabilityRecheckDependencies } from "./availabilityRecheck.js";
 import { archivedJobForPipelineTask } from "./jobArchiveGuard.js";
-import { forcedTaskRerouteIntent, forcedTaskReroutePayload } from "./forcedTaskReroute.js";
+import { forcedTaskRerouteIntent, forcedTaskReroutePayload, isPlainGateVersionRefresh } from "./forcedTaskReroute.js";
 import { planPipelineStageRound } from "./pipelineStageScheduler.js";
 import {
   KeyedMutex,
@@ -69,7 +69,7 @@ import { DECIDER_VERSION } from "../pipeline/deciderVersion.js";
 import { OUTCOME_CONFLICT_REPAIR_ACTION, applyLiveJobScope, deciderSeedableSql, scopeSeedQuery, seedPastQueuedWork, withSeedLimit } from "./seedQueryScope.js";
 import { decidableJobVersionSql } from "./completedWithoutResult.js";
 import { syncRematchWaits } from "../modules/decision/index.js";
-import { RECHECK_LINK_NOT_READ, decisionNotStampable, matchNotApplicable } from "./designedNoOps.js";
+import { GATE_REFRESH_SUPERSEDED_VERSION, RECHECK_LINK_NOT_READ, decisionNotStampable, matchNotApplicable } from "./designedNoOps.js";
 import { deciderVersionReassessmentReason, deciderVersionRefreshSql } from "../pipeline/deciderVersion.js";
 import {
   pipelineTaskStageVersion,
@@ -3991,6 +3991,12 @@ async function executeStageTask(
 
     if (currentState.latestJobVersionId && currentState.latestJobVersionId !== jobVersionId) {
       if (!reprocess) return;
+      if (isPlainGateVersionRefresh(task)) {
+        // An ENSURE_CURRENT refresh is not a forced task: the job has a newer version, which the version seed keeps current.
+        // Record the designed no-op; nothing is rerouted, written or cleared, and the job keeps its state.
+        onDesignedNoOp(GATE_REFRESH_SUPERSEDED_VERSION);
+        return;
+      }
       const canonicalJobId = currentState.canonicalJobId ?? optionalStringPayload(task, "canonical_job_id");
       if (!canonicalJobId) throw new Error(`Forced hard-gate task ${task.taskKey} has no canonical job identity.`);
       const payload = forcedTaskReroutePayload(task, canonicalJobId, currentState.latestJobVersionId);
