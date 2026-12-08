@@ -64,6 +64,9 @@ import {
   extractTokenUsage,
   FETCH_TIMEOUT_CAUSE_CODES,
   finiteUsageNumber,
+  EMBEDDING_REQUEST_MAX_RETRIES,
+  embeddingRequestTimeoutMs,
+  runWithRequestTimeout,
   geminiResponseSchema,
   openAiStrictSchema,
   summarizeSuccessfulUsage,
@@ -222,15 +225,6 @@ function recordProviderAttempt(options: any, attempt: ModelProviderAttemptTeleme
 
 function estimateCostUsd(provider: string, model: string, usage: ModelCallUsage | null): number | null {
   return estimateCostUsdFromPricing(provider, model, usage, process.env.MODEL_PRICING_JSON);
-}
-
-function embeddingRequestTimeoutMs(): number {
-  const parsed = Number.parseInt(
-    String(process.env.EMBEDDING_REQUEST_TIMEOUT_MS || process.env.MODEL_REQUEST_TIMEOUT_MS || "30000"),
-    10
-  );
-  if (!Number.isFinite(parsed)) return 30000;
-  return Math.max(5000, Math.min(120000, parsed));
 }
 
 function isRetryableModelRequestError(error: any): boolean {
@@ -1568,7 +1562,7 @@ async function embedGeminiRequest(texts: string[], model: string): Promise<numbe
     : undefined;
   const deadlineAt = Date.now() + pipelineCallDeadlineMs();
   const limiter = getModelLimiter(normalizedModel);
-  const maxRetries = modelRequestMaxRetries();
+  const maxRetries = Math.min(modelRequestMaxRetries(), EMBEDDING_REQUEST_MAX_RETRIES + 1);
   const maxRateLimitAttempts = rateLimitMaxAttempts();
   let otherFailures = 0;
   let rateLimitFailures = 0;
@@ -1583,15 +1577,17 @@ async function embedGeminiRequest(texts: string[], model: string): Promise<numbe
     const permit = await limiter.acquire(estimateTokens(...texts), deadlineAt);
     const callTimeoutMs = Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now()));
     try {
-      const response = await ai.models.embedContent({
-        model: normalizedModel,
-        contents: texts.length === 1 ? texts[0] : texts,
-        config: {
-          ...(outputDimensionality ? { outputDimensionality } : {}),
-          abortSignal: AbortSignal.timeout(callTimeoutMs),
-          httpOptions: { timeout: callTimeoutMs },
-        },
-      });
+      const response = await runWithRequestTimeout(`Gemini embedding ${normalizedModel} request`, callTimeoutMs, (abortSignal) =>
+        ai.models.embedContent({
+          model: normalizedModel,
+          contents: texts.length === 1 ? texts[0] : texts,
+          config: {
+            ...(outputDimensionality ? { outputDimensionality } : {}),
+            abortSignal,
+            httpOptions: { timeout: callTimeoutMs },
+          },
+        })
+      );
       permit.release();
       recordProviderCall({ provider: "gemini", model: normalizedModel, outcome: "OK", retry: attempt > 1 });
       const embeddings = response.embeddings ?? [];
