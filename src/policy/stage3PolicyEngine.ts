@@ -367,21 +367,26 @@ export function evaluateMobilityMatch(
     !(isBasedInMention && jobLocatedInHomeBase)
   );
 
-  if (explicitlyIneligibleForHomeBase || residencyMismatch) {
-    const fields = [input.description, input.location];
+  // An explicit requirement counts wherever it appears in the posting, also after an earlier "based in" line (which never rejects).
+  const residencyFields = [input.description, input.location];
+  const explicitSentence = quotableSentence(residencyFields, EXPLICIT_RESIDENCY_REQUIREMENT);
+  // The explicit sentence must itself exclude the home base: "must reside in Singapore" beside an unrelated "based in" line does not.
+  const explicitNamesHomeBase = explicitSentence !== null && homeBaseLower !== ''
+    && (new RegExp(`\\b${escapeRegExp(homeBaseLower)}\\b`, 'i').test(explicitSentence)
+      || extractTerritories(explicitSentence).some((territory) => isTerritoryAuthorized(territory, [homeBase as string])));
+  const explicitExcludesHomeBase = policy.requires_residency_in_home_base === true
+    && homeBaseLower !== '' && explicitSentence !== null && !explicitNamesHomeBase;
+
+  if (explicitlyIneligibleForHomeBase || residencyMismatch || explicitExcludesHomeBase) {
+    const fields = residencyFields;
     const exclusionSentence = explicitlyIneligibleForHomeBase
       ? quotableSentence(fields, new RegExp(`\\b(?:not eligible for|excludes|does not hire|cannot employ)\\b[^.!?]{0,100}\\b${escapeRegExp(homeBaseLower)}\\b`, 'i'))
       : null;
     // Rule (gate-2026-12.2): "based in X" / "residents of X" alone never rejects, on any posting. Only an explicit requirement
     // rejects ("must reside in", "must live in", "must be based in", "must be located in", "required to reside / live / be based /
     // be located in", "only residents of", "residents of X only"), with that one sentence as the evidence.
-    const explicitSentence = quotableSentence(fields, EXPLICIT_RESIDENCY_REQUIREMENT);
     const residencySentence = explicitSentence ?? quotableSentence(fields, RESIDENCY_PHRASE);
     const quote = exclusionSentence ?? residencySentence;
-    // The explicit sentence must itself exclude the home base: "must reside in Singapore" beside an unrelated "based in" line does not.
-    const explicitNamesHomeBase = explicitSentence !== null && homeBaseLower !== ''
-      && (new RegExp(`\b${escapeRegExp(homeBaseLower)}\b`, 'i').test(explicitSentence)
-        || extractTerritories(explicitSentence).some((territory) => isTerritoryAuthorized(territory, [homeBase as string])));
     const rejectable = exclusionSentence !== null || (explicitSentence !== null && !explicitNamesHomeBase);
     const holdEvidence = quote === null
       ? 'A residency restriction was detected but no single posting sentence states it; verification needed.'

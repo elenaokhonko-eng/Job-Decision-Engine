@@ -120,6 +120,37 @@ describe("gate-2026-12.2: a residency rejection quotes its one sentence", () => 
     expect(gate(`${FILLER} Our office is based in Germany. Candidates must reside in Singapore.`).status).not.toBe("HARD_REJECT");
   });
 
+  it("a plain based-in sentence first and an explicit requirement later rejects, quoting the second sentence only", () => {
+    const sentence = "Candidates must reside in Germany.";
+    const text = `${FILLER} Our office is based in Germany. ${sentence}`;
+    const r = gate(text);
+    expect(r.status).toBe("HARD_REJECT");
+    expect(r.evidence_quotes).toEqual([sentence]);
+  });
+
+  it("the same with a global opening also rejects, quoting the second sentence only", () => {
+    const sentence = "Candidates must reside in Germany.";
+    const r = gate(`${FILLER} This role is remote globally. Our office is based in Germany. ${sentence}`);
+    expect(r.status).toBe("HARD_REJECT");
+    expect(r.evidence_quotes).toEqual([sentence]);
+  });
+
+  it("an explicit requirement for another country rejects even when an earlier based-in line names the home base", () => {
+    const sentence = "Candidates must reside in Germany.";
+    const r = gate(`${FILLER} Our office is based in Singapore. ${sentence}`);
+    expect(r.status).toBe("HARD_REJECT");
+    expect(r.evidence_quotes).toEqual([sentence]);
+  });
+
+  it("a residency sentence only in the location field: explicit rejects, plain based-in holds", () => {
+    const rejected = gate(FILLER, "Must reside in Germany");
+    expect(rejected.status).toBe("HARD_REJECT");
+    expect(rejected.evidence_quotes).toEqual(["Must reside in Germany"]);
+    const held = gate(FILLER, "Based in Germany");
+    expect(held.status).toBe("NEEDS_VERIFICATION");
+    expect(held.rejection_codes).toContain("NEEDS_VERIFICATION_LOCATION_DETAIL");
+  });
+
   describe("a hold by the mobility check does not skip later deterministic rejections", () => {
     const excluding = { ...prefs, watchlist: { excluded_employers: ["Blocked Corp"] } };
     const global = `${FILLER} This role is remote globally. Our team is based in Germany.`;
