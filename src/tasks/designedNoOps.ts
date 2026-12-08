@@ -27,6 +27,12 @@ export function decisionNotStampable(reason: DecisionNotStampableReason): string
   return `${DECISION_NOT_STAMPABLE_PREFIX}${reason}`;
 }
 
+/**
+ * A gate-version refresh (ENSURE_CURRENT) whose job version was superseded by a newer one before it ran. Nothing is written or
+ * cleared; the seed keeps the newer version's gate version current. Not an error and not a forced re-route.
+ */
+export const GATE_REFRESH_SUPERSEDED_VERSION = "SUPERSEDED_BY_NEWER_JOB_VERSION";
+
 /** A MATCH task that has no match to perform for the job's state; the suffix is that state or reason. */
 export const MATCH_NOT_APPLICABLE_PREFIX = "MATCH_NOT_APPLICABLE:";
 
@@ -46,6 +52,7 @@ export const DESIGNED_COMPLETION_REPAIR_ACTION_PREFIXES: readonly string[] = [
   DECISION_NOT_STAMPABLE_PREFIX,
   MATCH_NOT_APPLICABLE_PREFIX,
   "SUPERSEDED_BY_GATE_OUTCOME",
+  GATE_REFRESH_SUPERSEDED_VERSION,
   "OUTCOME_CONFLICT_ON_TERMINAL_JOB",
   "SKIPPED_ARCHIVED_JOB",
   RECHECK_LINK_NOT_READ,
