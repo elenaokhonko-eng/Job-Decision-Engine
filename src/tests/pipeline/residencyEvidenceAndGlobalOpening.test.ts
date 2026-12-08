@@ -251,6 +251,52 @@ describe("gate-2026-12.2: a residency rejection quotes its one sentence", () => 
     expect(gate(`${FILLER} Candidates must be located in Germany.`, "Remote").status).toBe("HARD_REJECT");
   });
 
+  describe("a place list is classified part by part", () => {
+    const containing = [
+      "Must be located in the Middle East or Asia.",
+      "Must be located in Europe or Asia.",
+      "Must live in the Americas or Asia.",
+      "Must be located in Oceania or Asia.",
+      "Must be located in Asia or Europe.",
+      "Must reside in Germany or Asia.",
+      "Must reside in Germany and Singapore.",
+      "Must reside in Europe, the Middle East and APAC.",
+      "Must reside in either Germany or Southeast Asia.",
+      "Must reside in Germany / Asia-Pacific.",
+      "Must reside in France or the ASEAN region.",
+      "Must reside in Asia.",
+    ];
+    it.each(containing)("%s never rejects", (sentence) => {
+      const r = gate(`${FILLER} ${sentence}`);
+      expect(r.status).not.toBe("HARD_REJECT");
+      expect(r.rejection_codes).not.toContain("UNWORKABLE_LOCATION_MODEL");
+    });
+
+    it("a part that cannot be classified holds with the quoted sentence", () => {
+      const sentence = "Must reside in Germany or Narnia.";
+      const r = gate(`${FILLER} ${sentence}`);
+      expect(r.status).toBe("NEEDS_VERIFICATION");
+      expect(r.rejection_codes).toContain("NEEDS_VERIFICATION_LOCATION_DETAIL");
+      expect(r.evidence_quotes).toEqual([sentence]);
+    });
+
+    it("a list of places that all exclude the home base rejects", () => {
+      for (const sentence of ["Must reside in Germany or France.", "Must reside in Latin America or Europe.", "Must reside in Germany and have the right to work there."]) {
+        const r = gate(`${FILLER} ${sentence}`);
+        expect(r.status, sentence).toBe("HARD_REJECT");
+        expect(r.evidence_quotes).toEqual([sentence]);
+      }
+    });
+
+    it("guard: none of these passed on main and none is rejected now", () => {
+      // origin/main (f7cf11ec) is_hard_reject was false for each (a "must be located in" / "must live in" phrase was not read at all).
+      for (const sentence of containing.filter((line) => /located in|live in/.test(line))) {
+        const now = evaluateMobilityMatch({ workplace_type: "REMOTE", location: "Remote", description: `Remote role. ${sentence}` }, mobility);
+        expect(now.is_hard_reject, sentence).toBe(false);
+      }
+    });
+  });
+
   describe("a hold by the mobility check does not skip later deterministic rejections", () => {
     const excluding = { ...prefs, watchlist: { excluded_employers: ["Blocked Corp"] } };
     const global = `${FILLER} This role is remote globally. Our team is based in Germany.`;

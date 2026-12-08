@@ -307,8 +307,37 @@ function isNegatedRequirement(sentence: string, match: RegExpExecArray): boolean
 }
 /** Regions the territory table does not know; none of them contains a Singapore-like home base. */
 const OTHER_NAMED_REGION = /\b(?:latin america|latam|south america|central america|middle east|mena|emea|north america|the americas|oceania|sub-saharan africa|africa|europe)\b/i;
-function sentenceNamesPlace(sentence: string): boolean {
-  return extractTerritories(sentence).length > 0 || OTHER_NAMED_REGION.test(sentence);
+/** A bare "Asia" / "Asian" names the Asia-Pacific region, which the territory table knows. */
+function normalizePlacePart(part: string): string {
+  return /\basian?\b/i.test(part) && !/\b(?:pacific|south[\s-]?east)\b/i.test(part) ? part.replace(/\basian?\b/gi, 'Asia Pacific') : part;
+}
+
+type PlaceVerdict = 'EXCLUDES_HOME_BASE' | 'NAMES_HOME_BASE' | 'UNCLASSIFIED';
+
+/**
+ * The places an explicit requirement sentence lists ("Germany or Asia", "Europe, the Middle East and Asia", "either X or Y"), each
+ * classified. EXCLUDES_HOME_BASE only when every part is a known territory or region and none is or contains the home base; any part
+ * that is or contains the home base gives NAMES_HOME_BASE whatever else is listed; any part that cannot be classified gives UNCLASSIFIED.
+ */
+function classifyRequirementPlaces(sentence: string, match: RegExpExecArray, homeBase: string): PlaceVerdict {
+  const homeLower = homeBase.toLowerCase();
+  const rest = sentence.slice(match.index + match[0].length).replace(/[.;!?\s]+$/, '').replace(/\s+only$/i, '');
+  // The place list ends where a continuation starts ("... and have the right to work", "for tax reasons", "to be eligible").
+  const list = rest.split(/\s+(?:(?:and|or|but)\s+(?:be|have|hold|possess|work|keep|remain|are|is|will|can|must|also|maintain|need|should|may|do|stay|live|reside)\b|for\b|to\b|because\b|with\b|who\b|which\b|so\b|in order\b)/i)[0] ?? rest;
+  const parts = list
+    .split(/\s*(?:,|\/|&|\b(?:or|and|either|nor)\b)\s*/i)
+    .map((part) => part.replace(/^\s*(?:the|in|of)\s+/i, '').trim())
+    .filter(Boolean);
+  if (parts.length === 0) return 'UNCLASSIFIED';
+  let allKnown = true;
+  for (const part of parts) {
+    const territories = extractTerritories(normalizePlacePart(part));
+    const containsHome = new RegExp(`\b${escapeRegExp(homeLower)}\b`, 'i').test(part)
+      || territories.some((territory) => isTerritoryAuthorized(territory, [homeBase]));
+    if (containsHome) return 'NAMES_HOME_BASE';
+    if (territories.length === 0 && !OTHER_NAMED_REGION.test(part)) allKnown = false;
+  }
+  return allKnown ? 'EXCLUDES_HOME_BASE' : 'UNCLASSIFIED';
 }
 
 /** The first sentence of the posting fields that matches the pattern, verbatim and bounded; null when none can be quoted. */
@@ -383,21 +412,20 @@ export function evaluateMobilityMatch(
   );
 
   // An explicit requirement counts wherever it appears in the posting, also after an earlier "based in" line (which never rejects).
-  // A negated sentence ("not required to live in Germany") is no requirement. It rejects only when it names at least one place and
-  // none of them is, or contains, the home base: "must live in a time zone close to UTC" names no place and is held.
+  // A negated sentence ("not required to live in Germany") is no requirement. Each explicit sentence's place list is classified
+  // (classifyRequirementPlaces): it rejects only when every listed place is known and none is or contains the home base; a place that
+  // is or contains the home base prevents any rejection; an unclassifiable place ("a time zone close to UTC", "Narnia") is held.
   const residencyFields = [input.description, input.location];
-  const namesHomeBase = (sentence: string): boolean => homeBaseLower !== ''
-    && (new RegExp(`\\b${escapeRegExp(homeBaseLower)}\\b`, 'i').test(sentence)
-      || extractTerritories(sentence).some((territory) => isTerritoryAuthorized(territory, [homeBase as string])));
-  const requirementHeldBySentence = (sentence: string): boolean => homeBaseLower !== '' && (
-    namesHomeBase(sentence)
-    // The posting contradicts itself ("must be based in Germany" on a job located in the home base): held, not rejected.
-    || (jobLocatedInHomeBase && /\bbased\s+in\b/i.test(sentence)));
-  const anyRequirementHeld = quotableSentence(residencyFields, EXPLICIT_RESIDENCY_REQUIREMENT,
-    (sentence, match) => !isNegatedRequirement(sentence, match) && requirementHeldBySentence(sentence)) !== null;
+  const verdictOf = (sentence: string, match: RegExpExecArray): PlaceVerdict | 'NEGATED' =>
+    isNegatedRequirement(sentence, match) ? 'NEGATED' : classifyRequirementPlaces(sentence, match, homeBase ?? '');
+  const anyRequirementHeld = homeBaseLower !== '' && quotableSentence(residencyFields, EXPLICIT_RESIDENCY_REQUIREMENT,
+    (sentence, match) => {
+      const verdict = verdictOf(sentence, match);
+      // "must be based in Germany" on a job located in the home base contradicts itself: held, not rejected.
+      return verdict === 'NAMES_HOME_BASE' || (verdict !== 'NEGATED' && jobLocatedInHomeBase && /\bbased\s+in\b/i.test(sentence));
+    }) !== null;
   const rejectingSentence = homeBaseLower !== '' && !anyRequirementHeld
-    ? quotableSentence(residencyFields, EXPLICIT_RESIDENCY_REQUIREMENT,
-      (sentence, match) => !isNegatedRequirement(sentence, match) && sentenceNamesPlace(sentence))
+    ? quotableSentence(residencyFields, EXPLICIT_RESIDENCY_REQUIREMENT, (sentence, match) => verdictOf(sentence, match) === 'EXCLUDES_HOME_BASE')
     : null;
   const explicitSentence = rejectingSentence
     ?? quotableSentence(residencyFields, EXPLICIT_RESIDENCY_REQUIREMENT, (sentence, match) => !isNegatedRequirement(sentence, match));
