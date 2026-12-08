@@ -71,3 +71,22 @@ export function forcedTaskRerouteIntent(task: ClaimedPipelineTask): ForcedTaskRe
     mode: "FORCE_RECOMPUTE",
   };
 }
+
+/**
+ * An APPLY_HARD_GATES gate-version refresh (`version_refresh: true`, ENSURE_CURRENT) that carries no explicit rerun request.
+ * Its job is "make sure the gate version is current for this job version": once that version is superseded by a newer one, the
+ * newer version is the one the seed keeps current, so the task has nothing to reroute. A task with any explicit rerun flag, a
+ * verification revision or a FORCE_RECOMPUTE intent is never a plain refresh and stays on the forced reroute path.
+ */
+export function isPlainGateVersionRefresh(task: ClaimedPipelineTask): boolean {
+  if (task.taskType !== "APPLY_HARD_GATES") return false;
+  const parsedPayload = z.record(z.string(), z.unknown()).safeParse(task.payload);
+  if (!parsedPayload.success) return false;
+  const record = parsedPayload.data;
+  if (record.version_refresh !== true) return false;
+  if (record.force_policy_recalculation === true || record.reprocess === true || record.reprocess_existing_state === true) return false;
+  if (nonEmptyString(record.verification_answer_revision_id) !== null) return false;
+  if (record.task_intent === undefined) return true;
+  const intent = TaskIntentV2Schema.safeParse(record.task_intent);
+  return intent.success && intent.data.mode === "ENSURE_CURRENT";
+}
