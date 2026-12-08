@@ -251,7 +251,16 @@ describe("Gate policy 2026-11 — rule 3: territory false positives", () => {
       location: "Kuala Lumpur (Hybrid)",
       description: "The role is based in Malaysia for the whole contract.",
     }, mobility);
-    expect(foreign.is_hard_reject).toBe(true);
+    // gate-2026-12.2: "based in X" alone never rejects; the location-field rule handles a job located outside the home base.
+    expect(foreign.is_hard_reject).toBe(false);
+    expect(foreign.needs_verification).toBe(true);
+    const required = evaluateMobilityMatch({
+      workplace_type: "REMOTE",
+      location: "Kuala Lumpur (Remote)",
+      description: "Candidates must reside in Malaysia.",
+    }, mobility);
+    expect(required.is_hard_reject).toBe(true);
+    expect(required.evidence_quote).toBe("Candidates must reside in Malaysia.");
   });
 });
 

@@ -31,7 +31,7 @@ import {
   parseFreshnessBasis,
   type ApproximateDateUnit,
 } from '../contracts/postingFacts.js';
-import { extractTerritories, isTerritoryAuthorized, postingOpensRoleGlobally } from '../pipeline/workabilityPolicy.js';
+import { extractTerritories, isTerritoryAuthorized } from '../pipeline/workabilityPolicy.js';
 
 // ============================================================================
 // 1. Freshness Evaluation
@@ -297,8 +297,8 @@ export interface MobilityEvaluationResult {
 export const MOBILITY_QUOTE_MAX_LENGTH = 300;
 const MIN_MOBILITY_QUOTE_LENGTH = 6;
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const RESIDENCY_PHRASE = /\b(?:must reside in|residents? of|based in)\s+(?:the\s+)?[a-z]/i;
-const EXPLICIT_RESIDENCY_REQUIREMENT = /\b(?:must\s+(?:reside|live)\s+in|must\s+be\s+(?:based|located|resident)\s+in|only\s+(?:residents?\s+of|candidates?\s+(?:based|living|residing)\s+in)|residents?\s+of\s+[^.;!?\n]{1,80}\s+only)\b/i;
+const RESIDENCY_PHRASE = /\b(?:must\s+(?:reside|live)\s+in|must\s+be\s+(?:located|resident)\s+in|required\s+to\s+(?:reside|live|be\s+located)\s+in|residents?\s+of|based\s+in)\s+(?:the\s+)?[a-z]/i;
+const EXPLICIT_RESIDENCY_REQUIREMENT = /\b(?:must\s+(?:reside|live)\s+in|must\s+be\s+(?:based|located|resident)\s+in|required\s+to\s+(?:reside|live|be\s+based|be\s+located)\s+in|only\s+(?:residents?\s+of|candidates?\s+(?:based|living|residing|located)\s+in)|residents?\s+of\s+[^.;!?\n]{1,80}\s+only)\b/i;
 
 /** The first sentence of the posting fields that matches the pattern, verbatim and bounded; null when none can be quoted. */
 function quotableSentence(fields: readonly (string | null | undefined)[], pattern: RegExp): string | null {
@@ -343,12 +343,12 @@ export function evaluateMobilityMatch(
   const explicitlyIneligibleForHomeBase = homeBase
     ? new RegExp(`\\b(?:not eligible for|excludes|does not hire|cannot employ)\\b[^.!?]{0,100}\\b${escapeRegExp(homeBaseLower)}\\b`, 'i').test(text)
     : false;
-  const requiredResidency = text.match(/\b(?:must reside in|residents? of|based in)\s+(?:the\s+)?([a-z][a-z -]{1,40})/i);
+  const requiredResidency = text.match(/\b(?:must\s+(?:reside|live)\s+in|must\s+be\s+(?:located|resident)\s+in|required\s+to\s+(?:reside|live|be\s+located)\s+in|residents?\s+of|based\s+in)\s+(?:the\s+)?([a-z][a-z -]{1,40})/i);
   const residencyTerritory = requiredResidency?.[1]?.trim().replace(/\s+(?:only|and|with|for|to|who).*$/i, '') || null;
   // "Based in Australia/Singapore/Japan" is a list of alternatives: the whole clause
   // counts, not only its first place name. A job whose own location is the home
   // base is not blocked by a "based in" mention elsewhere in its description.
-  const residencyClause = text.match(/\b(?:must reside in|residents? of|based in)\s+(?:the\s+)?([^.;!?\n]{1,160})/i)?.[1] ?? '';
+  const residencyClause = text.match(/\b(?:must\s+(?:reside|live)\s+in|must\s+be\s+(?:located|resident)\s+in|required\s+to\s+(?:reside|live|be\s+located)\s+in|residents?\s+of|based\s+in)\s+(?:the\s+)?([^.;!?\n]{1,160})/i)?.[1] ?? '';
   // A region that contains the home base counts as naming it ("based in Southeast Asia",
   // "residents of APAC" include Singapore), as in the gate's territory rules.
   const clauseNamesHomeBase = homeBaseLower !== ''
@@ -372,16 +372,20 @@ export function evaluateMobilityMatch(
     const exclusionSentence = explicitlyIneligibleForHomeBase
       ? quotableSentence(fields, new RegExp(`\\b(?:not eligible for|excludes|does not hire|cannot employ)\\b[^.!?]{0,100}\\b${escapeRegExp(homeBaseLower)}\\b`, 'i'))
       : null;
-    const residencySentence = quotableSentence(fields, RESIDENCY_PHRASE);
-    // Rule (gate-2026-12.2): a posting that opens the role globally is not rejected by a "based in" / "residents of" line;
-    // only an explicit requirement ("must reside in", "must be based in", "only residents of") rejects, with that sentence.
-    const opensGlobally = postingOpensRoleGlobally(input.description);
-    const explicitRequirement = residencySentence !== null && EXPLICIT_RESIDENCY_REQUIREMENT.test(residencySentence);
+    // Rule (gate-2026-12.2): "based in X" / "residents of X" alone never rejects, on any posting. Only an explicit requirement
+    // rejects ("must reside in", "must live in", "must be based in", "must be located in", "required to reside / live / be based /
+    // be located in", "only residents of", "residents of X only"), with that one sentence as the evidence.
+    const explicitSentence = quotableSentence(fields, EXPLICIT_RESIDENCY_REQUIREMENT);
+    const residencySentence = explicitSentence ?? quotableSentence(fields, RESIDENCY_PHRASE);
     const quote = exclusionSentence ?? residencySentence;
-    const rejectable = quote !== null && (exclusionSentence !== null || !opensGlobally || explicitRequirement);
+    // The explicit sentence must itself exclude the home base: "must reside in Singapore" beside an unrelated "based in" line does not.
+    const explicitNamesHomeBase = explicitSentence !== null && homeBaseLower !== ''
+      && (new RegExp(`\b${escapeRegExp(homeBaseLower)}\b`, 'i').test(explicitSentence)
+        || extractTerritories(explicitSentence).some((territory) => isTerritoryAuthorized(territory, [homeBase as string])));
+    const rejectable = exclusionSentence !== null || (explicitSentence !== null && !explicitNamesHomeBase);
     const holdEvidence = quote === null
       ? 'A residency restriction was detected but no single posting sentence states it; verification needed.'
-      : 'The posting opens the role globally and only mentions where the team or office is based; verification needed.';
+      : 'The posting only mentions where the team, office or headquarters is based; that is not a residency requirement; verification needed.';
     return {
       remote_from_home_base: false,
       remote_from_home_base_status: rejectable ? 'UNSUPPORTED' : 'UNKNOWN',

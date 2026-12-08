@@ -1,23 +1,23 @@
 import { describe, it, expect } from "vitest";
 import { applyPersistedRequirementGates } from "../../pipeline/hardGate.js";
 import { evaluateMobilityMatch, MOBILITY_QUOTE_MAX_LENGTH } from "../../policy/stage3PolicyEngine.js";
-import { MobilityPreferencesSchema } from "../../policy/stage3Contracts.js";
+import { CompensationPolicySchema, MobilityPreferencesSchema } from "../../policy/stage3Contracts.js";
 import { evidenceIsPostingQuote } from "../../pipeline/postingQuoteRule.js";
 import { isRoutableWorkabilityVerification } from "../../pipeline/verificationRouting.js";
 import { GATE_VERSION } from "../../contracts/version.js";
 
 // Invented text only (gate-2026-12.2).
 const mobility = MobilityPreferencesSchema.parse({ employment_home_base: "SINGAPORE", requires_residency_in_home_base: true });
-const prefs = { mobility } as never;
+const prefs = { mobility } as Record<string, unknown>;
 const FILLER = "Build data pipelines and evaluation tooling for an analytics platform.";
 
-function gate(description: string, location = "Remote") {
+function gate(description: string, location = "Remote", extra: Record<string, unknown> = {}, preferences: unknown = prefs) {
   return applyPersistedRequirementGates(
-    { title: "Data Engineer", company_name: "Example Co", location, workplace_type: "FULLY_REMOTE", description },
+    { title: "Data Engineer", company_name: "Example Co", location, workplace_type: "FULLY_REMOTE", description, ...extra },
     [],
     undefined,
     null,
-    prefs,
+    preferences as never,
   );
 }
 
@@ -88,5 +88,61 @@ describe("gate-2026-12.2: a residency rejection quotes its one sentence", () => 
     expect(quote).not.toBe(text);
     expect(quote).toContain("must reside in Germany");
     expect(evidenceIsPostingQuote(quote, text)).toBe(true);
+  });
+
+  it("'based in' alone on a non-global posting never rejects", () => {
+    const r = gate(`${FILLER} Our headquarters is based in Germany.`);
+    expect(r.status).toBe("NEEDS_VERIFICATION");
+    expect(r.rejection_codes).toContain("NEEDS_VERIFICATION_LOCATION_DETAIL");
+    expect(r.rejection_codes).not.toContain("UNWORKABLE_LOCATION_MODEL");
+    expect(r.evidence_quotes).toEqual(["Our headquarters is based in Germany."]);
+  });
+
+  it("'residents of' without 'only' does not reject either", () => {
+    expect(gate(`${FILLER} We welcome residents of Germany.`).status).toBe("NEEDS_VERIFICATION");
+  });
+
+  it("explicit equivalents reject with their sentence", () => {
+    for (const sentence of [
+      "You must live in Canada.",
+      "Applicants must be located in Canada.",
+      "Staff are required to reside in Canada.",
+      "Only residents of Canada may apply.",
+      "Candidates must be based in Canada.",
+    ]) {
+      const r = gate(`${FILLER} ${sentence}`);
+      expect(r.status, sentence).toBe("HARD_REJECT");
+      expect(r.evidence_quotes).toEqual([sentence]);
+    }
+  });
+
+  it("an unrelated based-in line does not make an explicit requirement for the home base reject", () => {
+    expect(gate(`${FILLER} Our office is based in Germany. Candidates must reside in Singapore.`).status).not.toBe("HARD_REJECT");
+  });
+
+  describe("a hold by the mobility check does not skip later deterministic rejections", () => {
+    const excluding = { ...prefs, watchlist: { excluded_employers: ["Blocked Corp"] } };
+    const global = `${FILLER} This role is remote globally. Our team is based in Germany.`;
+
+    it("global opening plus based-in plus an excluded employer is HARD_REJECT with the employer code", () => {
+      const r = gate(global, "Remote", { company_name: "Blocked Corp" }, excluding);
+      expect(r.status).toBe("HARD_REJECT");
+      expect(r.rejection_codes).toEqual(["GATE_EXCLUDED_EMPLOYER"]);
+    });
+
+    it("the same posting without the excluded employer is NEEDS_VERIFICATION", () => {
+      const r = gate(global, "Remote", { company_name: "Fine Co" }, excluding);
+      expect(r.status).toBe("NEEDS_VERIFICATION");
+      expect(r.rejection_codes).toContain("NEEDS_VERIFICATION_LOCATION_DETAIL");
+    });
+
+    it("based-in alone on a non-global posting plus a compensation below the floor is HARD_REJECT", () => {
+      const compensation = CompensationPolicySchema.parse({ target_salary_basis: "GROSS", commercial_min_annual_sgd: 240000, commercial_target_annual_sgd: 250000, disposition_below_floor: "HARD_REJECT" });
+      const r = gate(`${FILLER} Our team is based in Germany.`, "Remote", {
+        salary_min: null, salary_max: 200000, opportunity_category: "COMMERCIAL", salary_currency: "SGD", salary_period: "ANNUAL", salary_basis: "GROSS", component_type: "BASE_CASH",
+      }, { mobility, compensation });
+      expect(r.status).toBe("HARD_REJECT");
+      expect(r.rejection_codes).toContain("COMPENSATION_BELOW_USER_FLOOR");
+    });
   });
 });

@@ -275,10 +275,13 @@ export function applyPersistedRequirementGates(
     return makeReject([mobility.rejection_code || 'UNWORKABLE_LOCATION_MODEL'], [mobility.evidence_quote]);
   }
   if (mobility.needs_verification) {
-    return makeVerification(
-      [mobility.evidence_quote ? 'NEEDS_VERIFICATION_LOCATION_DETAIL' : 'NEEDS_VERIFICATION_HIRING_TERRITORY', 'NEEDS_VERIFICATION'],
-      [mobility.evidence_quote ?? mobility.evidence],
-    );
+    // Held, not returned: a later deterministic rejection (employer exclusion, compensation floor, persisted requirements) still wins.
+    // The later work-mode / office-day / travel checks assign pendingVerification too and overwrite this one: they carry a more
+    // specific open fact than a "based in" mention. Otherwise this hold is what is returned at the end.
+    pendingVerification = {
+      codes: [mobility.evidence_quote ? 'NEEDS_VERIFICATION_LOCATION_DETAIL' : 'NEEDS_VERIFICATION_HIRING_TERRITORY', 'NEEDS_VERIFICATION'],
+      evidence: [mobility.evidence_quote ?? mobility.evidence],
+    };
   }
 
   // Stage 3: employer exclusions apply only when explicitly present in the active user preference.
