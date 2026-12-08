@@ -313,6 +313,15 @@ describe("gate-2026-12.2: a residency rejection quotes its one sentence", () => 
     expect(evalWith("Remote role. Must live in Zanzibar or Germany.").is_hard_reject).toBe(false);
     expect(evalWith("Remote role. Must live in Germany or France.").is_hard_reject).toBe(true);
     expect(evalWith("Remote role. Must live in Germany or Zanzibarland.").is_hard_reject).toBe(false);
+    // N1: fails on a broken word boundary (the second sentence is then not recognised as naming the home base, so the first rejects).
+    expect(evalWith("Remote role. Must live in Germany. Alternatively must live in Zanzibar.").is_hard_reject).toBe(false);
+    expect(evalWith("Remote role. Must live in Germany. Alternatively must live in Zanzibarland.").is_hard_reject).toBe(true);
+    const atlantis = MobilityPreferencesSchema.parse({ employment_home_base: "ATLANTIS", requires_residency_in_home_base: true });
+    const atlantisResult = evaluateMobilityMatch(
+      { workplace_type: "REMOTE", location: "Remote", description: "Must live in Germany. Must live in Atlantis." },
+      atlantis,
+    );
+    expect(atlantisResult.is_hard_reject).toBe(false);
   });
 
   describe("hostile input stays linear (100 KB, real time)", () => {

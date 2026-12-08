@@ -322,7 +322,7 @@ type PlaceVerdict = 'EXCLUDES_HOME_BASE' | 'NAMES_HOME_BASE' | 'UNCLASSIFIED';
  * that is or contains the home base gives NAMES_HOME_BASE whatever else is listed; any part that cannot be classified gives UNCLASSIFIED.
  */
 function classifyRequirementPlaces(sentence: string, match: RegExpExecArray, homeBase: string): PlaceVerdict {
-  const homeWord = new RegExp(`\b${escapeRegExp(homeBase.toLowerCase())}\b`, 'i');
+  const homeWord = new RegExp(`\\b${escapeRegExp(homeBase.toLowerCase())}\\b`, 'i');
   const containsHomeBase = (part: string, territories: readonly string[]): boolean =>
     homeWord.test(part) || territories.some((territory) => isTerritoryAuthorized(territory, [homeBase]));
   // Bound the input before any regex: a window past the phrase, whitespace runs collapsed, then capped (linear time on hostile text).
