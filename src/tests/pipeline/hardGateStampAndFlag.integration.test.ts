@@ -6,6 +6,7 @@ import { GATE_VERSION } from "../../contracts/version.js";
 import { runMigrations } from "../../db/migrate.js";
 import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
 import { runHardGates, flagNeedsVerification, FLAGGABLE_REASON_CODES } from "../../pipeline/hardGate.js";
+import { jobsPastGateWithParkedOrRejectedResult } from "../../tasks/integrityZeroChecks.js";
 import { enqueuePipelineTask } from "../../tasks/pipelineTasks.js";
 import { runPipelineStageTaskWorker } from "../../tasks/stageTaskWorker.js";
 import { aggregateVerificationQuestions, getPendingVerificationQuestions } from "../../services/verificationQuestionService.js";
@@ -170,6 +171,66 @@ describe.skipIf(skipReal)("hard gate: version-refresh stamp and flagNeedsVerific
         expect(after[column], column).toEqual(before[column]);
       }
       expect(after.latest_deterministic_decision_id).toEqual(before.latest_deterministic_decision_id);
+    });
+  });
+
+  describe("state of a job past the gate after a version-refresh re-gate", () => {
+    const stateOf = async (jobId: string) =>
+      (await db().query(`SELECT processing_state, latest_match_run_id FROM canonical_jobs WHERE id = $1`, [jobId])).rows[0] as
+        { processing_state: string; latest_match_run_id: string | null };
+    const zeroCount = async (jobId: string) => {
+      const check = await jobsPastGateWithParkedOrRejectedResult(db(), ctx().workspaceId);
+      return check.sample.includes(jobId) ? check.total : 0;
+    };
+    async function gatedAndMatched(): Promise<string> {
+      const { jobId } = await seedJob("RAW_STAGED", { gateDecision: null });
+      await runHardGates(db(), { context: ctx(), canonicalJobIds: [jobId] });
+      await db().query(`UPDATE canonical_jobs SET processing_state = 'MATCHED', processing_status = 'MATCHED' WHERE id = $1`, [jobId]);
+      return jobId;
+    }
+
+    it("PASS to routable NEEDS_VERIFICATION after MATCHED: the gate's own state write moves it to NEEDS_VERIFICATION, zero check 0", async () => {
+      const jobId = await gatedAndMatched();
+      await db().query(`UPDATE canonical_jobs SET workplace_type = 'UNKNOWN', location = 'Asia', description_quality_status = 'COMPLETE' WHERE id = $1`, [jobId]);
+      await db().query(`UPDATE job_versions SET description_text = 'About the role: build machine learning systems. Responsibilities: ship models.' WHERE canonical_job_id = $1`, [jobId]);
+      await runHardGates(db(), { context: ctx(), canonicalJobIds: [jobId], reprocess: true, versionRefresh: true });
+      const rows = await auditRows(jobId);
+      const after = await stateOf(jobId);
+      expect(rows.at(-1)!.decision).toBe("NEEDS_VERIFICATION");
+      expect(after.processing_state).toBe("NEEDS_VERIFICATION");
+      expect(await zeroCount(jobId)).toBe(0);
+    });
+
+    it("an unchanged HARD_REJECT on a job a late path left MATCHED: the zero check counts it, and the next version refresh brings it to HARD_REJECTED", async () => {
+      const jobId = await gatedAndMatched();
+      await db().query(`UPDATE canonical_jobs SET workplace_type = 'ONSITE', location = 'London' WHERE id = $1`, [jobId]);
+      await runHardGates(db(), { context: ctx(), canonicalJobIds: [jobId], reprocess: true, versionRefresh: true });
+      expect((await stateOf(jobId)).processing_state).toBe("HARD_REJECTED");
+      // A late stage write puts the state back past the gate; the stored result is still HARD_REJECT.
+      await db().query(`UPDATE canonical_jobs SET processing_state = 'MATCHED', processing_status = 'MATCHED' WHERE id = $1`, [jobId]);
+      expect(await zeroCount(jobId)).toBeGreaterThan(0);
+
+      const summary = await runHardGates(db(), { context: ctx(), canonicalJobIds: [jobId], reprocess: true, versionRefresh: true });
+      expect(summary.stamped).toBe(1);
+      expect((await stateOf(jobId)).processing_state).toBe("HARD_REJECTED");
+      expect(await zeroCount(jobId)).toBe(0);
+    });
+
+    it("an unchanged routable NEEDS_VERIFICATION keeps a MATCHED job MATCHED (routable verification continues through matching) and is not counted", async () => {
+      const jobId = await gatedAndMatched();
+      await db().query(`UPDATE gate_decisions SET decision = 'NEEDS_VERIFICATION', rejection_codes = '["GATE_UNKNOWN_WORK_MODE","NEEDS_VERIFICATION"]'::jsonb WHERE canonical_job_id = $1`, [jobId]);
+      await db().query(`UPDATE canonical_jobs SET gate_decision = 'NEEDS_VERIFICATION', rejection_reason = 'GATE_UNKNOWN_WORK_MODE, NEEDS_VERIFICATION' WHERE id = $1`, [jobId]);
+      expect(await zeroCount(jobId)).toBe(0);
+      const check = await jobsPastGateWithParkedOrRejectedResult(db(), ctx().workspaceId);
+      expect(check.sample).not.toContain(jobId);
+    });
+
+    it("a parked (not routable) NEEDS_VERIFICATION on a MATCHED job is counted", async () => {
+      const jobId = await gatedAndMatched();
+      await db().query(`UPDATE gate_decisions SET decision = 'NEEDS_VERIFICATION', rejection_codes = '["GATE_CONTRACT_ROLE","NEEDS_VERIFICATION"]'::jsonb WHERE canonical_job_id = $1`, [jobId]);
+      const check = await jobsPastGateWithParkedOrRejectedResult(db(), ctx().workspaceId);
+      expect(check.sample).toContain(jobId);
+      expect(check.detail?.NEEDS_VERIFICATION).toBeGreaterThan(0);
     });
   });
 

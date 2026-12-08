@@ -26,6 +26,7 @@ import {
   decisionRequiresMatchSql,
   supersededProfileMatchSql,
 } from "./stageTaskWorker.js";
+import { ROUTABLE_WORKABILITY_VERIFICATION_CODES, STATES_PAST_GATE } from "../pipeline/verificationRouting.js";
 import { findTasksCompletedWithoutResult } from "./completedWithoutResult.js";
 
 type Queryable = Pick<pg.PoolClient, "query">;
@@ -230,6 +231,41 @@ export async function terminalOutcomeConflicts(db: Queryable, workspaceId: strin
     [workspaceId, DECIDER_VERSION],
   );
   return result("terminal_outcome_conflict", rows.map((row) => row.id));
+}
+
+/**
+ * A live job whose stored state is past the gate (lane routed, matched, queued or evaluated) while the latest gate decision of its
+ * CURRENT version is HARD_REJECT, or NEEDS_VERIFICATION with a result that is not routable. Routable verification (an open work
+ * mode, territory, location, office-day or travel fact) is not counted: it continues through routing and matching by design, so
+ * MATCHED with that gate result is correct. A job whose gate row is a posting/availability flag (facts_conflict) keeps its state by
+ * design and is not counted. The next gate version refresh of the job (stamp) brings the state back; nothing is cleared.
+ */
+export async function jobsPastGateWithParkedOrRejectedResult(db: Queryable, workspaceId: string): Promise<ZeroCheckResult> {
+  const routable = ROUTABLE_WORKABILITY_VERIFICATION_CODES.map((code) => `'${code}'`).join(", ");
+  const required = ["GATE_UNKNOWN_WORK_MODE", "NEEDS_VERIFICATION_HIRING_TERRITORY", "NEEDS_VERIFICATION_LOCATION_DETAIL",
+    "NEEDS_VERIFICATION_OFFICE_DAYS", "NEEDS_VERIFICATION_TRAVEL"].map((code) => `'${code}'`).join(", ");
+  const { rows } = await db.query<{ id: string; decision: string }>(
+    `SELECT c.id::text AS id, g.decision
+       FROM canonical_jobs c
+       JOIN LATERAL (
+         SELECT decision,
+                ARRAY(SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof(rejection_codes) = 'array' THEN rejection_codes ELSE '[]'::jsonb END)) AS codes
+           FROM gate_decisions
+          WHERE workspace_id = c.workspace_id AND job_version_id = c.latest_job_version_id
+          ORDER BY created_at DESC, id DESC LIMIT 1) g ON TRUE
+      WHERE c.workspace_id = $1::uuid AND c.archived_at IS NULL AND NOT c.is_test_fixture
+        AND COALESCE(c.processing_state, c.processing_status) = ANY($2::text[])
+        AND COALESCE(c.workability_facts->'facts_conflict', 'null'::jsonb) = 'null'::jsonb
+        AND (g.decision = 'HARD_REJECT'
+             OR (g.decision = 'NEEDS_VERIFICATION'
+                 AND NOT (g.codes <@ ARRAY[${routable}]::text[]
+                          AND g.codes && ARRAY[${required}]::text[])))
+      ORDER BY c.id`,
+    [workspaceId, [...STATES_PAST_GATE]],
+  );
+  const detail: Record<string, number> = {};
+  for (const row of rows) detail[row.decision] = (detail[row.decision] ?? 0) + 1;
+  return result("job_past_gate_with_parked_or_rejected_result", rows.map((row) => row.id), detail);
 }
 
 export interface ReportedDecisionCounts {
@@ -516,6 +552,7 @@ export async function runZeroChecks(
     await completedTasksWithoutResult(db, workspaceId),
     await routableVerificationJobsStranded(db, workspaceId),
     await protectedJobsAutoArchived(db, workspaceId),
+    await jobsPastGateWithParkedOrRejectedResult(db, workspaceId),
     ...postOnly,
   ];
 }
