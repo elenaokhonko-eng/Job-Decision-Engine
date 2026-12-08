@@ -384,6 +384,50 @@ describe("gate-2026-12.2: a residency rejection quotes its one sentence", () => 
     });
   });
 
+  describe("caps, window and list-end words each matter", () => {
+    it("a home base named in the first of two sentences holds even though the second excludes it (unknown home base)", () => {
+      const zanzibar = MobilityPreferencesSchema.parse({ employment_home_base: "ZANZIBAR", requires_residency_in_home_base: true });
+      const r = evaluateMobilityMatch(
+        { workplace_type: "REMOTE", location: "Remote", description: "Must live in Zanzibar. Must live in Germany." },
+        zanzibar,
+      );
+      expect(r.is_hard_reject).toBe(false);
+    });
+
+    it("101 distinct explicit sentences hold; 50 of them reject", () => {
+      const many = (n: number) => Array.from({ length: n }, (_, i) => `Must reside in Germany for team ${i}.`).join(" ");
+      expect(gate(`${FILLER} ${many(101)}`).status).toBe("NEEDS_VERIFICATION");
+      expect(gate(`${FILLER} ${many(50)}`).status).toBe("HARD_REJECT");
+    });
+
+    it("a place list longer than the 300-character window holds; the same list within it rejects", () => {
+      const place = "Germany (including every federal state)";
+      const list = (n: number) => `Must reside in ${Array.from({ length: n }, () => place).join(", ")}.`;
+      expect(list(9).length).toBeGreaterThan(300);
+      expect(list(3).length).toBeLessThan(300);
+      expect(gate(`${FILLER} ${list(9)}`).status).toBe("NEEDS_VERIFICATION");
+      expect(gate(`${FILLER} ${list(3)}`).status).toBe("HARD_REJECT");
+    });
+
+    it("a continuation word after the 300-character window does not end the list: the sentence holds", () => {
+      const long = `Must reside in Germany ${"really ".repeat(50)}for tax reasons.`;
+      expect(long.indexOf("for tax")).toBeGreaterThan(300);
+      expect(gate(`${FILLER} ${long}`).status).toBe("NEEDS_VERIFICATION");
+      expect(gate(`${FILLER} Must reside in Germany for tax reasons.`).status).toBe("HARD_REJECT");
+    });
+
+    it.each([
+      ["who", "Must reside in Germany who accept tax, legal and payroll checks."],
+      ["which", "Must reside in Germany which covers tax, legal and payroll."],
+      ["so", "Must reside in Germany so tax, legal and payroll stay simple."],
+      ["in order", "Must reside in Germany in order that tax, legal and payroll stay simple."],
+    ])("the list ends at '%s': %s rejects, quoting the sentence", (_end, sentence) => {
+      const r = gate(`${FILLER} ${sentence}`);
+      expect(r.status).toBe("HARD_REJECT");
+      expect(r.evidence_quotes).toEqual([sentence]);
+    });
+  });
+
   describe("a hold by the mobility check does not skip later deterministic rejections", () => {
     const excluding = { ...prefs, watchlist: { excluded_employers: ["Blocked Corp"] } };
     const global = `${FILLER} This role is remote globally. Our team is based in Germany.`;
