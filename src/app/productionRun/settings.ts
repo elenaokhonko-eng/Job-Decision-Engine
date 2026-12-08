@@ -2,7 +2,26 @@
  * The fixed settings of the production run: the stages, limits and switches of the rehearsal of 29 November 2026
  * (embeddings only, quoted extraction off, AI held). Nothing here is taken from the caller's environment.
  */
+import { isPooledPostgresConnectionString } from "../../db/pgSsl.js";
+import { ProductionRunRefusal } from "./checkout.js";
 import { PAGE_HOSTS_ENV, PAGE_REQUEST_CAP_ENV } from "./networkGuardRules.js";
+
+/**
+ * A database session of the run that is left idle inside a transaction is ended by the server after this long. The longest
+ * legitimate idle time is the hard gate's per-job transaction around a posting-page read (about 15 s, at most about 35 s with the
+ * guard's body check); a provider call never runs inside a transaction. 120 s is above that and under the 5 minute ceiling.
+ */
+export const RUN_IDLE_IN_TRANSACTION_TIMEOUT_MS = 120_000;
+/** A statement of the run's sessions waits at most this long for a row lock another session holds. */
+export const RUN_LOCK_TIMEOUT_MS = 20_000;
+
+/** The libpq `options` value that sets both limits for a session at connection time (read by node-pg from PGOPTIONS). */
+export function runSessionOptions(
+  idleInTransactionTimeoutMs: number = RUN_IDLE_IN_TRANSACTION_TIMEOUT_MS,
+  lockTimeoutMs: number = RUN_LOCK_TIMEOUT_MS,
+): string {
+  return `-c idle_in_transaction_session_timeout=${idleInTransactionTimeoutMs} -c lock_timeout=${lockTimeoutMs}`;
+}
 
 export const BASE_TASK_TYPES = [
   "EXTRACT_DETERMINISTIC_REQUIREMENTS",
@@ -39,6 +58,9 @@ export const PIPELINE_SETTINGS: Readonly<Record<string, string>> = {
   REQUIREMENTS_ENABLE_QUOTED: "false",
   MODEL_REQUEST_MAX_RETRIES: "3",
   MODEL_REQUEST_TIMEOUT_MS: "60000",
+  // Every session the run opens (the worker's lanes and this command's own reads) gets the limits above. node-pg reads
+  // PGOPTIONS as the connection's startup options. It is the one PG variable the run sets itself; the caller's are removed.
+  PGOPTIONS: runSessionOptions(),
 };
 
 const WORKER_SETTINGS: Readonly<Record<string, string>> = {
@@ -82,6 +104,10 @@ export interface WorkerEnvironmentInput {
 }
 
 export function workerEnvironment(input: WorkerEnvironmentInput): Record<string, string> {
+  // A pooled (proxy) endpoint refuses startup options, so the limits could not be applied there: refuse instead of running without them.
+  if (isPooledPostgresConnectionString(input.databaseUrl)) {
+    throw new ProductionRunRefusal("The run's database address is a pooled endpoint, which does not accept the session limits. Use the direct address.");
+  }
   const inherited = Object.entries(input.callerEnv)
     .filter((entry): entry is [string, string] => SYSTEM_VARIABLES.has(entry[0].toUpperCase()) && entry[1] !== undefined);
   return {
