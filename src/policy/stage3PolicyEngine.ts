@@ -312,31 +312,46 @@ function normalizePlacePart(part: string): string {
   return /\basian?\b/i.test(part) && !/\b(?:pacific|south[\s-]?east)\b/i.test(part) ? part.replace(/\basian?\b/gi, 'Asia Pacific') : part;
 }
 
+const MAX_PLACE_PARTS = 20;
+const MAX_CLASSIFIED_SENTENCES = 100;
 type PlaceVerdict = 'EXCLUDES_HOME_BASE' | 'NAMES_HOME_BASE' | 'UNCLASSIFIED';
 
 /**
- * The places an explicit requirement sentence lists ("Germany or Asia", "Europe, the Middle East and Asia", "either X or Y"), each
+ * The places an explicit requirement sentence lists ("Germany or Asia", "Europe, the Middle East and Asia"), each
  * classified. EXCLUDES_HOME_BASE only when every part is a known territory or region and none is or contains the home base; any part
  * that is or contains the home base gives NAMES_HOME_BASE whatever else is listed; any part that cannot be classified gives UNCLASSIFIED.
  */
 function classifyRequirementPlaces(sentence: string, match: RegExpExecArray, homeBase: string): PlaceVerdict {
-  const homeLower = homeBase.toLowerCase();
-  const rest = sentence.slice(match.index + match[0].length).replace(/[.;!?\s]+$/, '').replace(/\s+only$/i, '');
+  const homeWord = new RegExp(`\b${escapeRegExp(homeBase.toLowerCase())}\b`, 'i');
+  const containsHomeBase = (part: string, territories: readonly string[]): boolean =>
+    homeWord.test(part) || territories.some((territory) => isTerritoryAuthorized(territory, [homeBase]));
+  // Bound the input before any regex: a window past the phrase, whitespace runs collapsed, then capped (linear time on hostile text).
+  const window = sentence.slice(match.index + match[0].length, match.index + match[0].length + 4 * MOBILITY_QUOTE_MAX_LENGTH).replace(/\s+/g, ' ');
+  const truncated = window.length > MOBILITY_QUOTE_MAX_LENGTH;
+  let rest = window.slice(0, MOBILITY_QUOTE_MAX_LENGTH).trimEnd();
+  while (rest.length > 0 && '.;!?'.includes(rest[rest.length - 1] as string)) rest = rest.slice(0, -1).trimEnd();
+  rest = rest.replace(/ only$/i, '');
+  // A later clause of the same sentence ("...; Singapore also fine") that names the home base makes the result at least a hold.
+  const clauses = rest.split(';');
+  for (const clause of clauses.slice(1)) {
+    if (containsHomeBase(clause, extractTerritories(normalizePlacePart(clause)))) return 'NAMES_HOME_BASE';
+  }
   // The place list ends where a continuation starts ("... and have the right to work", "for tax reasons", "to be eligible").
-  const list = rest.split(/\s+(?:(?:and|or|but)\s+(?:be|have|hold|possess|work|keep|remain|are|is|will|can|must|also|maintain|need|should|may|do|stay|live|reside)\b|for\b|to\b|because\b|with\b|who\b|which\b|so\b|in order\b)/i)[0] ?? rest;
+  const first = clauses[0] ?? '';
+  const list = first.split(/ (?:(?:and|or|but) (?:be|have|hold|possess|work|keep|remain|are|is|will|can|must|also|maintain|need|should|may|do|stay|live|reside)\b|for\b|to\b|because\b|with\b|who\b|which\b|so\b|in order\b)/i)[0] ?? first;
   const parts = list
-    .split(/\s*(?:,|\/|&|\b(?:or|and|either|nor)\b)\s*/i)
-    .map((part) => part.replace(/^\s*(?:the|in|of)\s+/i, '').trim())
+    .split(/,|\/|&|\b(?:or|and)\b/i)
+    .map((part) => part.trim().replace(/^(?:the|in|of) /i, '').trim())
     .filter(Boolean);
-  if (parts.length === 0) return 'UNCLASSIFIED';
+  if (parts.length === 0 || parts.length > MAX_PLACE_PARTS) return 'UNCLASSIFIED';
   let allKnown = true;
   for (const part of parts) {
     const territories = extractTerritories(normalizePlacePart(part));
-    const containsHome = new RegExp(`\b${escapeRegExp(homeLower)}\b`, 'i').test(part)
-      || territories.some((territory) => isTerritoryAuthorized(territory, [homeBase]));
-    if (containsHome) return 'NAMES_HOME_BASE';
+    if (containsHomeBase(part, territories)) return 'NAMES_HOME_BASE';
     if (territories.length === 0 && !OTHER_NAMED_REGION.test(part)) allKnown = false;
   }
+  // A list longer than the window may continue past it: unknown, so held.
+  if (truncated && list.length === first.length && clauses.length === 1) return 'UNCLASSIFIED';
   return allKnown ? 'EXCLUDES_HOME_BASE' : 'UNCLASSIFIED';
 }
 
@@ -347,7 +362,7 @@ function quotableSentence(
   accept: (sentence: string, match: RegExpExecArray) => boolean = () => true,
 ): string | null {
   for (const field of fields) {
-    const sentences = String(field ?? '').split(/(?<=[.!?;])\s+|[\r\n]+/);
+    const sentences = String(field ?? '').split(/(?<=[.!?])\s+|[\r\n]+/);
     for (const raw of sentences) {
       const match = pattern.exec(raw);
       if (!match || !accept(raw, match)) continue;
@@ -416,8 +431,17 @@ export function evaluateMobilityMatch(
   // (classifyRequirementPlaces): it rejects only when every listed place is known and none is or contains the home base; a place that
   // is or contains the home base prevents any rejection; an unclassifiable place ("a time zone close to UTC", "Narnia") is held.
   const residencyFields = [input.description, input.location];
-  const verdictOf = (sentence: string, match: RegExpExecArray): PlaceVerdict | 'NEGATED' =>
-    isNegatedRequirement(sentence, match) ? 'NEGATED' : classifyRequirementPlaces(sentence, match, homeBase ?? '');
+  // Each distinct sentence is classified once; past MAX_CLASSIFIED_SENTENCES distinct explicit sentences the result is a hold, never a rejection.
+  const verdictCache = new Map<string, PlaceVerdict | 'NEGATED'>();
+  const verdictOf = (sentence: string, match: RegExpExecArray): PlaceVerdict | 'NEGATED' => {
+    const cached = verdictCache.get(sentence);
+    if (cached !== undefined) return cached;
+    const verdict: PlaceVerdict | 'NEGATED' = verdictCache.size >= MAX_CLASSIFIED_SENTENCES
+      ? 'NAMES_HOME_BASE'
+      : isNegatedRequirement(sentence, match) ? 'NEGATED' : classifyRequirementPlaces(sentence, match, homeBase ?? '');
+    if (verdictCache.size < MAX_CLASSIFIED_SENTENCES) verdictCache.set(sentence, verdict);
+    return verdict;
+  };
   const anyRequirementHeld = homeBaseLower !== '' && quotableSentence(residencyFields, EXPLICIT_RESIDENCY_REQUIREMENT,
     (sentence, match) => {
       const verdict = verdictOf(sentence, match);

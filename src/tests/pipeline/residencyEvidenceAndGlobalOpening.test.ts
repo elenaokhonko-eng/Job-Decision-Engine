@@ -297,6 +297,84 @@ describe("gate-2026-12.2: a residency rejection quotes its one sentence", () => 
     });
   });
 
+  it("a later clause of the same sentence that names the home base is at least a hold", () => {
+    for (const text of [
+      `${FILLER} Must live in Germany; Singapore also fine.`,
+      `${FILLER} Must live in Germany for tax reasons; Singapore also fine.`,
+    ]) {
+      const r = gate(text);
+      expect(r.status, text).not.toBe("HARD_REJECT");
+    }
+  });
+
+  it("a home base the territory table does not know is matched as a whole word", () => {
+    const unknown = MobilityPreferencesSchema.parse({ employment_home_base: "ZANZIBAR", requires_residency_in_home_base: true });
+    const evalWith = (description: string) => evaluateMobilityMatch({ workplace_type: "REMOTE", location: "Remote", description }, unknown);
+    expect(evalWith("Remote role. Must live in Zanzibar or Germany.").is_hard_reject).toBe(false);
+    expect(evalWith("Remote role. Must live in Germany or France.").is_hard_reject).toBe(true);
+    expect(evalWith("Remote role. Must live in Germany or Zanzibarland.").is_hard_reject).toBe(false);
+  });
+
+  describe("hostile input stays linear (100 KB, real time)", () => {
+    const BIG = 100_000;
+    const timed = (description: string): number => {
+      const start = performance.now();
+      evaluateMobilityMatch({ workplace_type: "REMOTE", location: "Remote", description }, mobility);
+      return performance.now() - start;
+    };
+    const cases: Array<[string, string]> = [
+      ["a whitespace run after a place", `Must live in Germany${" ".repeat(BIG)}x`],
+      ["a whitespace run and a second place", `Must live in Germany${" ".repeat(BIG)}, France`],
+      ["an 'a/' run", `Must live in ${"a/".repeat(BIG / 2)}`],
+      ["a long place list", `Must live in ${Array.from({ length: BIG / 8 }, (_, i) => `Place${i}`).join(", ")}.`],
+      ["repeated sentences", "Must live in Germany. ".repeat(BIG / 22)],
+      ["repeated based-in lines", "Our office is based in Germany; ".repeat(BIG / 32)],
+      ["a whitespace run before the phrase", `${" ".repeat(BIG)}Must reside in Germany.`],
+      ["a long run of 'residents of'", "residents of ".repeat(BIG / 13)],
+    ];
+    it.each(cases)("%s finishes under 200 ms", (_name, description) => {
+      expect(timed(description)).toBeLessThan(200);
+    });
+    it("a part list above 20 parts holds", () => {
+      const r = gate(`${FILLER} Must live in ${Array.from({ length: 30 }, () => "Germany").join(", ")}.`);
+      expect(r.status).not.toBe("HARD_REJECT");
+    });
+  });
+
+  describe("each place-list delimiter and list end matters", () => {
+    it.each([
+      "Must reside in Germany/Narnia.",
+      "Must reside in Germany, Narnia.",
+      "Must reside in Germany & Narnia.",
+      "Must reside in Germany and Narnia.",
+      "Must reside in Germany or Narnia.",
+    ])("%s holds because the second place cannot be classified", (sentence) => {
+      expect(gate(`${FILLER} ${sentence}`).status).toBe("NEEDS_VERIFICATION");
+    });
+
+    it("a home-base place after '/' is not rejected", () => {
+      expect(gate(`${FILLER} Must live in Germany/Singapore.`).status).not.toBe("HARD_REJECT");
+      expect(gate(`${FILLER} Must live in Germany/Asia.`).status).not.toBe("HARD_REJECT");
+    });
+
+    it("a bare 'Asia' contains the home base (the territory table does not know it), also beside an excluding sentence", () => {
+      const r = gate(`${FILLER} Must reside in Germany. Alternatively must reside in Asia.`);
+      expect(r.status).not.toBe("HARD_REJECT");
+    });
+
+    it.each([
+      ["for", "Must reside in Germany for tax, legal and payroll reasons."],
+      ["to", "Must reside in Germany to support our team, partners and clients."],
+      ["because", "Must reside in Germany because of tax, legal and payroll rules."],
+      ["with", "Must reside in Germany with a valid permit, a lease and insurance."],
+      ["a verb continuation", "Must reside in Germany and have the right to work, a permit and insurance."],
+    ])("the list ends at '%s': %s rejects, quoting the sentence", (_end, sentence) => {
+      const r = gate(`${FILLER} ${sentence}`);
+      expect(r.status).toBe("HARD_REJECT");
+      expect(r.evidence_quotes).toEqual([sentence]);
+    });
+  });
+
   describe("a hold by the mobility check does not skip later deterministic rejections", () => {
     const excluding = { ...prefs, watchlist: { excluded_employers: ["Blocked Corp"] } };
     const global = `${FILLER} This role is remote globally. Our team is based in Germany.`;
