@@ -300,13 +300,28 @@ const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\
 const RESIDENCY_PHRASE = /\b(?:must\s+(?:reside|live)\s+in|must\s+be\s+(?:located|resident)\s+in|required\s+to\s+(?:reside|live|be\s+located)\s+in|residents?\s+of|based\s+in)\s+(?:the\s+)?[a-z]/i;
 const EXPLICIT_RESIDENCY_REQUIREMENT = /\b(?:must\s+(?:reside|live)\s+in|must\s+be\s+(?:based|located|resident)\s+in|required\s+to\s+(?:reside|live|be\s+based|be\s+located)\s+in|only\s+(?:residents?\s+of|candidates?\s+(?:based|living|residing|located)\s+in)|residents?\s+of\s+[^.;!?\n]{1,80}\s+only)\b/i;
 
+/** A negation before the requirement phrase cancels it: "not required to live in", "no need to be located in", "need not", "do not have to". */
+const NEGATED_REQUIREMENT = /\b(?:not|no|never|without|need\s+not|neither|nor)\b|n['’]t\b/i;
+function isNegatedRequirement(sentence: string, match: RegExpExecArray): boolean {
+  return NEGATED_REQUIREMENT.test(sentence.slice(0, match.index + match[0].length));
+}
+/** Regions the territory table does not know; none of them contains a Singapore-like home base. */
+const OTHER_NAMED_REGION = /\b(?:latin america|latam|south america|central america|middle east|mena|emea|north america|the americas|oceania|sub-saharan africa|africa|europe)\b/i;
+function sentenceNamesPlace(sentence: string): boolean {
+  return extractTerritories(sentence).length > 0 || OTHER_NAMED_REGION.test(sentence);
+}
+
 /** The first sentence of the posting fields that matches the pattern, verbatim and bounded; null when none can be quoted. */
-function quotableSentence(fields: readonly (string | null | undefined)[], pattern: RegExp): string | null {
+function quotableSentence(
+  fields: readonly (string | null | undefined)[],
+  pattern: RegExp,
+  accept: (sentence: string, match: RegExpExecArray) => boolean = () => true,
+): string | null {
   for (const field of fields) {
     const sentences = String(field ?? '').split(/(?<=[.!?;])\s+|[\r\n]+/);
     for (const raw of sentences) {
       const match = pattern.exec(raw);
-      if (!match) continue;
+      if (!match || !accept(raw, match)) continue;
       let sentence = raw.trim();
       if (sentence.length > MOBILITY_QUOTE_MAX_LENGTH) {
         const from = Math.max(0, match.index - 40);
@@ -368,14 +383,25 @@ export function evaluateMobilityMatch(
   );
 
   // An explicit requirement counts wherever it appears in the posting, also after an earlier "based in" line (which never rejects).
+  // A negated sentence ("not required to live in Germany") is no requirement. It rejects only when it names at least one place and
+  // none of them is, or contains, the home base: "must live in a time zone close to UTC" names no place and is held.
   const residencyFields = [input.description, input.location];
-  const explicitSentence = quotableSentence(residencyFields, EXPLICIT_RESIDENCY_REQUIREMENT);
-  // The explicit sentence must itself exclude the home base: "must reside in Singapore" beside an unrelated "based in" line does not.
-  const explicitNamesHomeBase = explicitSentence !== null && homeBaseLower !== ''
-    && (new RegExp(`\\b${escapeRegExp(homeBaseLower)}\\b`, 'i').test(explicitSentence)
-      || extractTerritories(explicitSentence).some((territory) => isTerritoryAuthorized(territory, [homeBase as string])));
-  const explicitExcludesHomeBase = policy.requires_residency_in_home_base === true
-    && homeBaseLower !== '' && explicitSentence !== null && !explicitNamesHomeBase;
+  const namesHomeBase = (sentence: string): boolean => homeBaseLower !== ''
+    && (new RegExp(`\\b${escapeRegExp(homeBaseLower)}\\b`, 'i').test(sentence)
+      || extractTerritories(sentence).some((territory) => isTerritoryAuthorized(territory, [homeBase as string])));
+  const requirementHeldBySentence = (sentence: string): boolean => homeBaseLower !== '' && (
+    namesHomeBase(sentence)
+    // The posting contradicts itself ("must be based in Germany" on a job located in the home base): held, not rejected.
+    || (jobLocatedInHomeBase && /\bbased\s+in\b/i.test(sentence)));
+  const anyRequirementHeld = quotableSentence(residencyFields, EXPLICIT_RESIDENCY_REQUIREMENT,
+    (sentence, match) => !isNegatedRequirement(sentence, match) && requirementHeldBySentence(sentence)) !== null;
+  const rejectingSentence = homeBaseLower !== '' && !anyRequirementHeld
+    ? quotableSentence(residencyFields, EXPLICIT_RESIDENCY_REQUIREMENT,
+      (sentence, match) => !isNegatedRequirement(sentence, match) && sentenceNamesPlace(sentence))
+    : null;
+  const explicitSentence = rejectingSentence
+    ?? quotableSentence(residencyFields, EXPLICIT_RESIDENCY_REQUIREMENT, (sentence, match) => !isNegatedRequirement(sentence, match));
+  const explicitExcludesHomeBase = policy.requires_residency_in_home_base === true && rejectingSentence !== null;
 
   if (explicitlyIneligibleForHomeBase || residencyMismatch || explicitExcludesHomeBase) {
     const fields = residencyFields;
@@ -387,7 +413,7 @@ export function evaluateMobilityMatch(
     // be located in", "only residents of", "residents of X only"), with that one sentence as the evidence.
     const residencySentence = explicitSentence ?? quotableSentence(fields, RESIDENCY_PHRASE);
     const quote = exclusionSentence ?? residencySentence;
-    const rejectable = exclusionSentence !== null || (explicitSentence !== null && !explicitNamesHomeBase);
+    const rejectable = exclusionSentence !== null || rejectingSentence !== null && policy.requires_residency_in_home_base === true;
     const holdEvidence = quote === null
       ? 'A residency restriction was detected but no single posting sentence states it; verification needed.'
       : 'The posting only mentions where the team, office or headquarters is based; that is not a residency requirement; verification needed.';

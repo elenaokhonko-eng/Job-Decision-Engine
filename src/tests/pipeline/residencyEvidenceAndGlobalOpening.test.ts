@@ -151,6 +151,106 @@ describe("gate-2026-12.2: a residency rejection quotes its one sentence", () => 
     expect(held.rejection_codes).toContain("NEEDS_VERIFICATION_LOCATION_DETAIL");
   });
 
+  it("an explicit sentence that names no territory holds instead of rejecting", () => {
+    for (const sentence of ["Candidates must live in a time zone close to the team.", "You must be located in a hub city."]) {
+      const r = gate(`${FILLER} ${sentence}`);
+      expect(r.status, sentence).toBe("NEEDS_VERIFICATION");
+      expect(r.rejection_codes).toContain("NEEDS_VERIFICATION_LOCATION_DETAIL");
+    }
+  });
+
+  it("an explicit sentence naming a territory that excludes the home base rejects; a region containing it does not", () => {
+    const sentence = "You must be located in Germany.";
+    const r = gate(`${FILLER} ${sentence}`);
+    expect(r.status).toBe("HARD_REJECT");
+    expect(r.evidence_quotes).toEqual([sentence]);
+    expect(gate(`${FILLER} Candidates must reside in Southeast Asia.`).status).not.toBe("HARD_REJECT");
+  });
+
+  it("negated and place-less explicit sentences never reject; a based-in requirement on a job located in the home base holds", () => {
+    const held: [string, string][] = [
+      ["You are not required to live in Germany.", "Remote"],
+      ["Candidates are not required to be located in the US.", "Remote"],
+      ["Candidates must live in a timezone close to UTC.", "Remote"],
+      ["Must live in a place with reliable internet access.", "Remote"],
+      ["Must be located in a time zone between UTC-3 and UTC+3.", "Remote"],
+      ["Must be based in Germany.", "Singapore"],
+    ];
+    for (const [sentence, location] of held) {
+      const r = gate(`${FILLER} ${sentence}`, location);
+      expect(r.status, sentence).not.toBe("HARD_REJECT");
+    }
+    // A sentence that names no place is held with the quoted sentence, as location detail.
+    const noPlace = gate(`${FILLER} Must live in a place with reliable internet access.`);
+    expect(noPlace.status).toBe("NEEDS_VERIFICATION");
+    expect(noPlace.rejection_codes).toContain("NEEDS_VERIFICATION_LOCATION_DETAIL");
+    expect(noPlace.evidence_quotes).toEqual(["Must live in a place with reliable internet access."]);
+    // A region the territory table does not know still rejects when it cannot contain the home base.
+    expect(gate(`${FILLER} Candidates must reside in Latin America.`).status).toBe("HARD_REJECT");
+  });
+
+  it("guard: no sentence that main passed is rejected now, except the owner's new explicit equivalents naming a place", () => {
+    // is_hard_reject of origin/main (f7cf11ec) for "Remote role. <sentence>", home base Singapore, requires_residency_in_home_base.
+    const mainResult: Array<{ sentence: string; location: string; main: boolean }> = [
+      { sentence: "You are not required to live in Germany.", location: "Remote", main: false },
+      { sentence: "Candidates are not required to be located in the US.", location: "Remote", main: false },
+      { sentence: "Candidates must live in a timezone close to UTC.", location: "Remote", main: false },
+      { sentence: "Must live in a place with reliable internet access.", location: "Remote", main: false },
+      { sentence: "Must be located in a time zone between UTC-3 and UTC+3.", location: "Remote", main: false },
+      { sentence: "Must be based in Germany.", location: "Singapore", main: false },
+      { sentence: "Candidates must live in a time zone close to the team.", location: "Remote", main: false },
+      { sentence: "You must be located in a hub city.", location: "Remote", main: false },
+      { sentence: "Our office is based in Germany.", location: "Remote", main: true },
+      { sentence: "We welcome residents of Germany.", location: "Remote", main: true },
+      { sentence: "Candidates must reside in Southeast Asia.", location: "Remote", main: false },
+      { sentence: "Candidates must reside in Latin America.", location: "Remote", main: true },
+      { sentence: "Candidates must reside in Singapore.", location: "Remote", main: false },
+      { sentence: "We do not require you to reside in Germany.", location: "Remote", main: false },
+      { sentence: "You must be located in Germany.", location: "Remote", main: false },
+    ];
+    const newExplicitEquivalents = new Set(["You must be located in Germany."]);
+    for (const row of mainResult) {
+      const now = evaluateMobilityMatch(
+        { workplace_type: "REMOTE", location: row.location, description: `Remote role. ${row.sentence}` },
+        mobility,
+      ).is_hard_reject;
+      if (!row.main && now) expect(newExplicitEquivalents.has(row.sentence), row.sentence).toBe(true);
+    }
+  });
+
+  it("every explicit sentence is read: one naming the home base holds, in either order", () => {
+    for (const text of [
+      `${FILLER} Must reside in Canada. Alternatively must reside in Singapore.`,
+      `${FILLER} Must reside in Singapore. Alternatively must reside in Canada.`,
+      `${FILLER} Must reside in Canada. Alternatively must reside in Southeast Asia.`,
+    ]) {
+      const r = gate(text);
+      // Never a rejection. (Singapore named first is an alternative that fits, so the job may pass; named later it is held.)
+      expect(r.status, text).not.toBe("HARD_REJECT");
+      expect(r.rejection_codes).not.toContain("UNWORKABLE_LOCATION_MODEL");
+    }
+  });
+
+  it("two excluding sentences reject, quoting the first one only", () => {
+    const first = "Must reside in Canada.";
+    const r = gate(`${FILLER} ${first} Alternatively must reside in Germany.`);
+    expect(r.status).toBe("HARD_REJECT");
+    expect(r.evidence_quotes).toEqual([first]);
+  });
+
+  it("a negated sentence beside an excluding one: only the excluding one counts", () => {
+    const sentence = "Must reside in Canada.";
+    const r = gate(`${FILLER} You are not required to live in Singapore. ${sentence}`);
+    expect(r.status).toBe("HARD_REJECT");
+    expect(r.evidence_quotes).toEqual([sentence]);
+  });
+
+  it("the location field is searched for an explicit requirement and for the home base", () => {
+    expect(gate(FILLER, "Required to reside in Canada").status).toBe("HARD_REJECT");
+    expect(gate(`${FILLER} Must reside in Canada.`, "Must reside in Singapore").status).toBe("NEEDS_VERIFICATION");
+    expect(gate(`${FILLER} Candidates must be located in Germany.`, "Remote").status).toBe("HARD_REJECT");
+  });
+
   describe("a hold by the mobility check does not skip later deterministic rejections", () => {
     const excluding = { ...prefs, watchlist: { excluded_employers: ["Blocked Corp"] } };
     const global = `${FILLER} This role is remote globally. Our team is based in Germany.`;
