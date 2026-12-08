@@ -216,6 +216,7 @@ Matching needs a shared vocabulary: a requirement is about a concept, and a prof
 | Advice only | An evaluation is stored in `ai_evaluations` and never changes a gate, a score or an outcome | Holds. The legacy evaluator (`runAgent`, its database tool, `eval:golden` and `eval:run`) is deleted |
 | Cleaned input | Posting text is cleaned and delimited before any model sees it | The posting is placed in the same message as the instructions, with no cleaning step |
 | Bounded spend | Lane budgets and deferrals are recorded per run | In place: `ai_evaluation_budget_runs`, `evaluation_budget_deferrals` |
+| Embedding writes end | A database write of an embedding batch that waits on a lock or runs long fails as an operational error instead of hanging the pass | In place in `runEmbeddingBatch` (`src/embeddings/batchCoordinator.ts`). From batch creation to the end of the batch the session has `lock_timeout` 20 s and `statement_timeout` 60 s (`EMBEDDING_PERSISTENCE_LOCK_TIMEOUT_MS`, `EMBEDDING_PERSISTENCE_STATEMENT_TIMEOUT_MS`; the caller's settings are restored). On a timeout (`55P03`, `57014`) in the persistence loop the item is `FAILED`, the loop stops, untried items stay `PENDING`, the batch is `FAILED` and `EmbeddingPersistenceStalledError` is thrown, so the task retries or dead-letters by its own rules; no fallback provider runs and nothing becomes a career rejection. A connection that dies without notice is not covered (no client-side `query_timeout` or keep-alive in `pgPoolConfig`) |
 
 ## 9. Pipeline stages
 
