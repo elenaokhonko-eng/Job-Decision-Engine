@@ -287,6 +287,97 @@ export interface MobilityEvaluationResult {
   is_hard_reject: boolean;
   rejection_code?: string;
   evidence: string;
+  /** The one posting sentence that triggered a residency rejection or hold (at most MOBILITY_QUOTE_MAX_LENGTH characters, verbatim). */
+  evidence_quote?: string | null;
+  /** True when a residency sentence was found but may not be quoted or is not an explicit requirement: the job needs verification, not a rejection. */
+  needs_verification?: boolean;
+}
+
+/** The longest posting sentence a residency rejection may store. The whole description is never evidence. */
+export const MOBILITY_QUOTE_MAX_LENGTH = 300;
+const MIN_MOBILITY_QUOTE_LENGTH = 6;
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const RESIDENCY_PHRASE = /\b(?:must\s+(?:reside|live)\s+in|must\s+be\s+(?:located|resident)\s+in|required\s+to\s+(?:reside|live|be\s+located)\s+in|residents?\s+of|based\s+in)\s+(?:the\s+)?[a-z]/i;
+const EXPLICIT_RESIDENCY_REQUIREMENT = /\b(?:must\s+(?:reside|live)\s+in|must\s+be\s+(?:based|located|resident)\s+in|required\s+to\s+(?:reside|live|be\s+based|be\s+located)\s+in|only\s+(?:residents?\s+of|candidates?\s+(?:based|living|residing|located)\s+in)|residents?\s+of\s+[^.;!?\n]{1,80}\s+only)\b/i;
+
+/** A negation before the requirement phrase cancels it: "not required to live in", "no need to be located in", "need not", "do not have to". */
+const NEGATED_REQUIREMENT = /\b(?:not|no|never|without|need\s+not|neither|nor)\b|n['’]t\b/i;
+function isNegatedRequirement(sentence: string, match: RegExpExecArray): boolean {
+  return NEGATED_REQUIREMENT.test(sentence.slice(0, match.index + match[0].length));
+}
+/** Regions the territory table does not know; none of them contains a Singapore-like home base. */
+const OTHER_NAMED_REGION = /\b(?:latin america|latam|south america|central america|middle east|mena|emea|north america|the americas|oceania|sub-saharan africa|africa|europe)\b/i;
+/** A bare "Asia" / "Asian" names the Asia-Pacific region, which the territory table knows. */
+function normalizePlacePart(part: string): string {
+  return /\basian?\b/i.test(part) && !/\b(?:pacific|south[\s-]?east)\b/i.test(part) ? part.replace(/\basian?\b/gi, 'Asia Pacific') : part;
+}
+
+const MAX_PLACE_PARTS = 20;
+const MAX_CLASSIFIED_SENTENCES = 100;
+type PlaceVerdict = 'EXCLUDES_HOME_BASE' | 'NAMES_HOME_BASE' | 'UNCLASSIFIED';
+
+/**
+ * The places an explicit requirement sentence lists ("Germany or Asia", "Europe, the Middle East and Asia"), each
+ * classified. EXCLUDES_HOME_BASE only when every part is a known territory or region and none is or contains the home base; any part
+ * that is or contains the home base gives NAMES_HOME_BASE whatever else is listed; any part that cannot be classified gives UNCLASSIFIED.
+ */
+function classifyRequirementPlaces(sentence: string, match: RegExpExecArray, homeBase: string): PlaceVerdict {
+  const homeWord = new RegExp(`\\b${escapeRegExp(homeBase.toLowerCase())}\\b`, 'i');
+  const containsHomeBase = (part: string, territories: readonly string[]): boolean =>
+    homeWord.test(part) || territories.some((territory) => isTerritoryAuthorized(territory, [homeBase]));
+  // Bound the input before any regex: a window past the phrase, whitespace runs collapsed, then capped (linear time on hostile text).
+  const window = sentence.slice(match.index + match[0].length, match.index + match[0].length + 4 * MOBILITY_QUOTE_MAX_LENGTH).replace(/\s+/g, ' ');
+  const truncated = window.length > MOBILITY_QUOTE_MAX_LENGTH;
+  let rest = window.slice(0, MOBILITY_QUOTE_MAX_LENGTH).trimEnd();
+  while (rest.length > 0 && '.;!?'.includes(rest[rest.length - 1] as string)) rest = rest.slice(0, -1).trimEnd();
+  rest = rest.replace(/ only$/i, '');
+  // A later clause of the same sentence ("...; Singapore also fine") that names the home base makes the result at least a hold.
+  const clauses = rest.split(';');
+  for (const clause of clauses.slice(1)) {
+    if (containsHomeBase(clause, extractTerritories(normalizePlacePart(clause)))) return 'NAMES_HOME_BASE';
+  }
+  // The place list ends where a continuation starts ("... and have the right to work", "for tax reasons", "to be eligible").
+  const first = clauses[0] ?? '';
+  const list = first.split(/ (?:(?:and|or|but) (?:be|have|hold|possess|work|keep|remain|are|is|will|can|must|also|maintain|need|should|may|do|stay|live|reside)\b|for\b|to\b|because\b|with\b|who\b|which\b|so\b|in order\b)/i)[0] ?? first;
+  const parts = list
+    .split(/,|\/|&|\b(?:or|and)\b/i)
+    .map((part) => part.trim().replace(/^(?:the|in|of) /i, '').trim())
+    .filter(Boolean);
+  if (parts.length === 0 || parts.length > MAX_PLACE_PARTS) return 'UNCLASSIFIED';
+  let allKnown = true;
+  for (const part of parts) {
+    const territories = extractTerritories(normalizePlacePart(part));
+    if (containsHomeBase(part, territories)) return 'NAMES_HOME_BASE';
+    if (territories.length === 0 && !OTHER_NAMED_REGION.test(part)) allKnown = false;
+  }
+  // A list longer than the window may continue past it: unknown, so held.
+  if (truncated && list.length === first.length && clauses.length === 1) return 'UNCLASSIFIED';
+  return allKnown ? 'EXCLUDES_HOME_BASE' : 'UNCLASSIFIED';
+}
+
+/** The first sentence of the posting fields that matches the pattern, verbatim and bounded; null when none can be quoted. */
+function quotableSentence(
+  fields: readonly (string | null | undefined)[],
+  pattern: RegExp,
+  accept: (sentence: string, match: RegExpExecArray) => boolean = () => true,
+): string | null {
+  for (const field of fields) {
+    const sentences = String(field ?? '').split(/(?<=[.!?])\s+|[\r\n]+/);
+    for (const raw of sentences) {
+      const match = pattern.exec(raw);
+      if (!match || !accept(raw, match)) continue;
+      let sentence = raw.trim();
+      if (sentence.length > MOBILITY_QUOTE_MAX_LENGTH) {
+        const from = Math.max(0, match.index - 40);
+        const window = raw.slice(from, from + MOBILITY_QUOTE_MAX_LENGTH);
+        const lastSpace = window.lastIndexOf(' ');
+        sentence = (lastSpace > 0 ? window.slice(0, lastSpace) : window).trim();
+        if (from > 0) sentence = sentence.replace(/^\S+\s+/, '');
+      }
+      if (sentence.replace(/\s+/g, ' ').length >= MIN_MOBILITY_QUOTE_LENGTH) return sentence;
+    }
+  }
+  return null;
 }
 
 export function evaluateMobilityMatch(
@@ -308,16 +399,15 @@ export function evaluateMobilityMatch(
 
   const homeBase = policy.employment_home_base?.trim() || null;
   const homeBaseLower = homeBase?.toLowerCase() || '';
-  const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const explicitlyIneligibleForHomeBase = homeBase
     ? new RegExp(`\\b(?:not eligible for|excludes|does not hire|cannot employ)\\b[^.!?]{0,100}\\b${escapeRegExp(homeBaseLower)}\\b`, 'i').test(text)
     : false;
-  const requiredResidency = text.match(/\b(?:must reside in|residents? of|based in)\s+(?:the\s+)?([a-z][a-z -]{1,40})/i);
+  const requiredResidency = text.match(/\b(?:must\s+(?:reside|live)\s+in|must\s+be\s+(?:located|resident)\s+in|required\s+to\s+(?:reside|live|be\s+located)\s+in|residents?\s+of|based\s+in)\s+(?:the\s+)?([a-z][a-z -]{1,40})/i);
   const residencyTerritory = requiredResidency?.[1]?.trim().replace(/\s+(?:only|and|with|for|to|who).*$/i, '') || null;
   // "Based in Australia/Singapore/Japan" is a list of alternatives: the whole clause
   // counts, not only its first place name. A job whose own location is the home
   // base is not blocked by a "based in" mention elsewhere in its description.
-  const residencyClause = text.match(/\b(?:must reside in|residents? of|based in)\s+(?:the\s+)?([^.;!?\n]{1,160})/i)?.[1] ?? '';
+  const residencyClause = text.match(/\b(?:must\s+(?:reside|live)\s+in|must\s+be\s+(?:located|resident)\s+in|required\s+to\s+(?:reside|live|be\s+located)\s+in|residents?\s+of|based\s+in)\s+(?:the\s+)?([^.;!?\n]{1,160})/i)?.[1] ?? '';
   // A region that contains the home base counts as naming it ("based in Southeast Asia",
   // "residents of APAC" include Singapore), as in the gate's territory rules.
   const clauseNamesHomeBase = homeBaseLower !== ''
@@ -336,24 +426,70 @@ export function evaluateMobilityMatch(
     !(isBasedInMention && jobLocatedInHomeBase)
   );
 
-  if (explicitlyIneligibleForHomeBase || residencyMismatch) {
+  // An explicit requirement counts wherever it appears in the posting, also after an earlier "based in" line (which never rejects).
+  // A negated sentence ("not required to live in Germany") is no requirement. Each explicit sentence's place list is classified
+  // (classifyRequirementPlaces): it rejects only when every listed place is known and none is or contains the home base; a place that
+  // is or contains the home base prevents any rejection; an unclassifiable place ("a time zone close to UTC", "Narnia") is held.
+  const residencyFields = [input.description, input.location];
+  // Each distinct sentence is classified once; past MAX_CLASSIFIED_SENTENCES distinct explicit sentences the result is a hold, never a rejection.
+  const verdictCache = new Map<string, PlaceVerdict | 'NEGATED'>();
+  const verdictOf = (sentence: string, match: RegExpExecArray): PlaceVerdict | 'NEGATED' => {
+    const cached = verdictCache.get(sentence);
+    if (cached !== undefined) return cached;
+    const verdict: PlaceVerdict | 'NEGATED' = verdictCache.size >= MAX_CLASSIFIED_SENTENCES
+      ? 'NAMES_HOME_BASE'
+      : isNegatedRequirement(sentence, match) ? 'NEGATED' : classifyRequirementPlaces(sentence, match, homeBase ?? '');
+    if (verdictCache.size < MAX_CLASSIFIED_SENTENCES) verdictCache.set(sentence, verdict);
+    return verdict;
+  };
+  const anyRequirementHeld = homeBaseLower !== '' && quotableSentence(residencyFields, EXPLICIT_RESIDENCY_REQUIREMENT,
+    (sentence, match) => {
+      const verdict = verdictOf(sentence, match);
+      // "must be based in Germany" on a job located in the home base contradicts itself: held, not rejected.
+      return verdict === 'NAMES_HOME_BASE' || (verdict !== 'NEGATED' && jobLocatedInHomeBase && /\bbased\s+in\b/i.test(sentence));
+    }) !== null;
+  const rejectingSentence = homeBaseLower !== '' && !anyRequirementHeld
+    ? quotableSentence(residencyFields, EXPLICIT_RESIDENCY_REQUIREMENT, (sentence, match) => verdictOf(sentence, match) === 'EXCLUDES_HOME_BASE')
+    : null;
+  const explicitSentence = rejectingSentence
+    ?? quotableSentence(residencyFields, EXPLICIT_RESIDENCY_REQUIREMENT, (sentence, match) => !isNegatedRequirement(sentence, match));
+  const explicitExcludesHomeBase = policy.requires_residency_in_home_base === true && rejectingSentence !== null;
+
+  if (explicitlyIneligibleForHomeBase || residencyMismatch || explicitExcludesHomeBase) {
+    const fields = residencyFields;
+    const exclusionSentence = explicitlyIneligibleForHomeBase
+      ? quotableSentence(fields, new RegExp(`\\b(?:not eligible for|excludes|does not hire|cannot employ)\\b[^.!?]{0,100}\\b${escapeRegExp(homeBaseLower)}\\b`, 'i'))
+      : null;
+    // Rule (gate-2026-12.2): "based in X" / "residents of X" alone never rejects, on any posting. Only an explicit requirement
+    // rejects ("must reside in", "must live in", "must be based in", "must be located in", "required to reside / live / be based /
+    // be located in", "only residents of", "residents of X only"), with that one sentence as the evidence.
+    const residencySentence = explicitSentence ?? quotableSentence(fields, RESIDENCY_PHRASE);
+    const quote = exclusionSentence ?? residencySentence;
+    const rejectable = exclusionSentence !== null || rejectingSentence !== null && policy.requires_residency_in_home_base === true;
+    const holdEvidence = quote === null
+      ? 'A residency restriction was detected but no single posting sentence states it; verification needed.'
+      : 'The posting only mentions where the team, office or headquarters is based; that is not a residency requirement; verification needed.';
     return {
       remote_from_home_base: false,
-      remote_from_home_base_status: 'UNSUPPORTED',
+      remote_from_home_base_status: rejectable ? 'UNSUPPORTED' : 'UNKNOWN',
       temporary_abroad_allowed: false,
       temporary_work_abroad_status: 'UNKNOWN',
       work_from_anywhere: false,
-      work_from_anywhere_status: 'UNSUPPORTED',
-      remote_from_home_base_score: 0,
+      work_from_anywhere_status: rejectable ? 'UNSUPPORTED' : 'UNKNOWN',
+      remote_from_home_base_score: rejectable ? 0 : null,
       temporary_abroad_score: null,
-      country_flexibility_score: 0,
+      country_flexibility_score: rejectable ? 0 : null,
       office_requirement_score: null,
       timezone_compatibility_score: null,
-      remote_freedom_score: 0,
+      remote_freedom_score: rejectable ? 0 : 50,
       is_workable: false,
-      is_hard_reject: true,
-      rejection_code: 'UNWORKABLE_LOCATION_MODEL',
-      evidence: `Job specifies a geographic hiring restriction incompatible with the configured home base${homeBase ? ` (${homeBase})` : ''}.`,
+      is_hard_reject: rejectable,
+      needs_verification: !rejectable,
+      ...(rejectable ? { rejection_code: 'UNWORKABLE_LOCATION_MODEL' } : {}),
+      evidence_quote: quote,
+      evidence: rejectable
+        ? `Job specifies a geographic hiring restriction incompatible with the configured home base${homeBase ? ` (${homeBase})` : ''}.`
+        : holdEvidence,
     };
   }
 

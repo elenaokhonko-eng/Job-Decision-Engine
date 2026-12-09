@@ -47,6 +47,10 @@ export type SchemaVersion = z.infer<typeof SchemaVersionSchema>;
 // that has only the engine's policy sentence becomes NEEDS_VERIFICATION. Null office days never give GATE_HIGH_OFFICE_DAYS.
 // Hybrid with N stated office days is HYBRID with N days (no UNWORKABLE_LOCATION_MODEL). "Remote globally" opens the location
 // rule beyond the US. No new reason code: GATE_UNKNOWN_WORK_MODE and NEEDS_VERIFICATION_LOCATION_DETAIL are reused.
-export const GATE_VERSION = "gate-2026-12.1" as const;
+// 2026-12.2: a residency rejection quotes its one sentence, never the whole posting (stage3PolicyEngine.ts evaluateMobilityMatch
+// returns evidence_quote; hardGate.ts stores it). "Based in X" alone never rejects, on any posting: NEEDS_VERIFICATION_LOCATION_DETAIL.
+// Only an explicit requirement ("must reside in", "must be based in", "only residents of", ...) rejects. No quotable sentence:
+// NEEDS_VERIFICATION_HIRING_TERRITORY. The hold does not skip later deterministic rejections.
+export const GATE_VERSION = "gate-2026-12.2" as const;
 export const PROFILE_SCHEMA_VERSION = SCHEMA_VERSION;
 
