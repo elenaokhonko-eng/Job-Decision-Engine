@@ -163,9 +163,11 @@ describe("worker settings", () => {
 
   it("passes on only system variables of the caller", () => {
     expect(env.Path).toBe("x");
-    for (const name of ["NODE_OPTIONS", "OPENAI_API_KEY", "SEARCHAPI_API_KEY", "WORKSPACE_KEY", "SCORING_POLICY", ...LIBPQ]) {
+    for (const name of ["NODE_OPTIONS", "OPENAI_API_KEY", "SEARCHAPI_API_KEY", "WORKSPACE_KEY", "SCORING_POLICY", ...LIBPQ.filter((name) => name !== "PGOPTIONS")]) {
       expect(env, name).not.toHaveProperty(name);
     }
+    // PGOPTIONS is the run's own constant, never the caller's value.
+    expect(env.PGOPTIONS).toBe("-c idle_in_transaction_session_timeout=120000 -c lock_timeout=20000");
     expect(env.GEMINI_API_KEY).toBe("key");
   });
 
@@ -175,6 +177,7 @@ describe("worker settings", () => {
     expect(mine.SCORING_POLICY).toBeUndefined();
     expect(mine.DATABASE_URL).toBeUndefined();
     expect(mine.PGHOST).toBeUndefined();
+    expect(mine.PGOPTIONS).toBe("-c idle_in_transaction_session_timeout=120000 -c lock_timeout=20000");
     expect(mine.PATH).toBe("p");
     expect(mine.EMBEDDING_PRIMARY_DIMENSIONS).toBe("768");
     restore();

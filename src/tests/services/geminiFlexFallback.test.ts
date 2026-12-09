@@ -218,13 +218,13 @@ describe('Flex request timeouts', () => {
     const { generateEmbeddingsWithProviderAndModel } = await import('../../services/agent.js');
 
     await generateEmbeddingsWithProviderAndModel(['a'], 'gemini', 'gemini-embedding-001');
-    process.env.MODEL_REQUEST_TIMEOUT_MS = '60000';
+    process.env.MODEL_REQUEST_TIMEOUT_MS = '20000';
     await generateEmbeddingsWithProviderAndModel(['b'], 'gemini', 'gemini-embedding-001');
     process.env.EMBEDDING_REQUEST_TIMEOUT_MS = '45000';
     await generateEmbeddingsWithProviderAndModel(['c'], 'gemini', 'gemini-embedding-001');
 
     const embeddingOptions = geminiMock.embedContent.mock.calls.map(([request]) => request.config.httpOptions);
-    expect(embeddingOptions).toEqual([{ timeout: 30_000 }, { timeout: 60_000 }, { timeout: 45_000 }]);
+    expect(embeddingOptions).toEqual([{ timeout: 60_000 }, { timeout: 20_000 }, { timeout: 45_000 }]);
     expect(dispatcherMock.ensureFetchDispatcherTimeouts).not.toHaveBeenCalled();
   });
 });

@@ -49,6 +49,60 @@ export class ModelCallDeadlineError extends Error {
   }
 }
 
+/** An embedding provider request with no answer is aborted after this long (EMBEDDING_REQUEST_TIMEOUT_MS overrides, 5 to 120 s). */
+export const EMBEDDING_REQUEST_TIMEOUT_DEFAULT_MS = 60_000;
+/** Retries after a timeout or server error on one embedding request (so at most 3 attempts). 429 keeps its own attempt cap. */
+export const EMBEDDING_REQUEST_MAX_RETRIES = 2;
+
+/** Time limit of one embedding request: EMBEDDING_REQUEST_TIMEOUT_MS, else MODEL_REQUEST_TIMEOUT_MS, else 60 s; clamped to 5 to 120 s. */
+export function embeddingRequestTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number.parseInt(
+    String(env.EMBEDDING_REQUEST_TIMEOUT_MS || env.MODEL_REQUEST_TIMEOUT_MS || EMBEDDING_REQUEST_TIMEOUT_DEFAULT_MS),
+    10,
+  );
+  if (!Number.isFinite(parsed)) return EMBEDDING_REQUEST_TIMEOUT_DEFAULT_MS;
+  return Math.max(5000, Math.min(120000, parsed));
+}
+
+/** A provider request that got no answer within its time limit. Retryable: the classifier reads the name. */
+export class ProviderRequestTimeoutError extends Error {
+  constructor(message: string, readonly timeoutMs: number) {
+    super(message);
+    this.name = "TimeoutError";
+  }
+}
+
+/**
+ * Runs one provider request with a hard time limit. The request gets a signal that aborts at
+ * `timeoutMs`; the returned promise also rejects with ProviderRequestTimeoutError at that moment,
+ * so a client that ignores the signal and never settles cannot hold the caller. The timer is
+ * always cleared. Nothing is fabricated: a timeout is an error the caller must handle.
+ */
+export async function runWithRequestTimeout<T>(
+  label: string,
+  timeoutMs: number,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new ProviderRequestTimeoutError(`${label} timed out after ${timeoutMs} ms with no answer.`, timeoutMs);
+      // Reject first so that this error, not the client's abort error, is what the caller sees.
+      reject(error);
+      controller.abort(error);
+    }, timeoutMs);
+  });
+  try {
+    const pending = run(controller.signal);
+    // If the timeout wins, the late outcome of the abandoned request must not become an unhandled rejection.
+    pending.catch(() => undefined);
+    return await Promise.race([pending, timedOut]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** True for a failure caused by rate limiting rather than by the request or the job. */
 export function isRateLimitedFailure(error: unknown): boolean {
   if (error instanceof ModelRateLimitedError) return true;

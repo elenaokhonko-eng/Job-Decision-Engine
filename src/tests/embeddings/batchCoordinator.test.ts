@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runEmbeddingBatch, runEmbeddingBatchWithFallback } from '../../embeddings/batchCoordinator.js';
 import * as agent from '../../services/agent.js';
+import * as resilience from '../../platform/llm/resilience.js';
 import type { WorkspaceContext } from '../../workspace/context.js';
 import { batchEmbeddingFromPerInput } from '../fixtures/embeddingBatchMock.js';
 
@@ -98,6 +99,56 @@ describe('runEmbeddingBatch', () => {
     expect(
       logSpy.mock.calls.some((call) => String(call[0]).includes('completed processed=2 succeeded=2 failed=0'))
     ).toBe(true);
+  });
+
+  it('fails only the item whose provider request timed out, keeps the successful items and the batch FAILED, never stores a vector for it', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const ids = [
+      '44444444-4444-4444-8444-444444444444',
+      '55555555-5555-4555-8555-555555555555',
+      '66666666-6666-4666-8666-666666666666',
+    ];
+    const query = vi.fn(async (sql: string, _params?: unknown[]) => {
+      if (sql.includes('FROM embedding_spaces')) {
+        return { rows: [{ id: '11111111-1111-4111-8111-111111111111', workspace_id: 'workspace-id-1', provider: 'gemini', model: 'gemini-embedding-001', dimensions: 4 }] };
+      }
+      if (sql.includes('INSERT INTO embedding_batches') && sql.includes('RETURNING id')) {
+        return { rows: [{ id: '33333333-3333-4333-8333-333333333333' }] };
+      }
+      if (sql.includes('INSERT INTO model_route_invocations')) return { rows: [{ id: 'route-invocation-1' }] };
+      if (sql.includes('FROM embedding_inputs ei')) {
+        return { rows: ids.map((id, index) => ({ id, content_text: `text ${index}` })) };
+      }
+      return { rows: [] };
+    });
+    const fakePool = { connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }) } as any;
+
+    vi.spyOn(agent, 'generateEmbeddingsWithProviderAndModel').mockImplementation(async (texts) =>
+      texts.map((text) =>
+        text === 'text 1'
+          ? { ok: false as const, error: new resilience.ProviderRequestTimeoutError('Gemini embedding request timed out after 60000 ms with no answer.', 60_000) }
+          : { ok: true as const, vector: [0.1, 0.2, 0.3, 0.4] }
+      )
+    );
+
+    const result = await runEmbeddingBatch(
+      '11111111-1111-4111-8111-111111111111', 'batch-key-timeout', 'PRIMARY', 50, undefined, undefined, undefined, fakePool, { context }
+    );
+
+    expect(result.succeeded).toBe(2);
+    expect(result.failed).toBe(1);
+    expect(result.failedInputIds).toEqual([ids[1]]);
+    const embeddingWrites = query.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO semantic_embeddings'));
+    expect(embeddingWrites.map(([, params]) => (params as unknown[])[2])).toEqual([ids[0], ids[2]]);
+    const itemUpdates = query.mock.calls.filter(([sql]) => String(sql).includes('UPDATE embedding_batch_items'));
+    expect(itemUpdates.map(([sql, params]) => [String(sql).includes("'FAILED'") ? 'FAILED' : 'COMPLETED', (params as unknown[])[2]])).toEqual([
+      ['COMPLETED', ids[0]],
+      ['FAILED', ids[1]],
+      ['COMPLETED', ids[2]],
+    ]);
+    const batchUpdate = query.mock.calls.find(([sql]) => String(sql).includes('UPDATE embedding_batches'));
+    expect((batchUpdate?.[1] as unknown[])[1]).toBe('FAILED');
   });
 
   it('does not widen an empty scoped input list into an unbounded batch', async () => {

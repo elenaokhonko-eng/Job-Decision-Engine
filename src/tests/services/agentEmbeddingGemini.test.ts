@@ -41,7 +41,6 @@ describe('Gemini embedding timeout', () => {
   });
 
   it('passes abort and HTTP timeout options to embedContent', async () => {
-    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
     geminiMock.embedContent.mockResolvedValue({
       embeddings: [{ values: [0.1, 0.2, 0.3] }],
     });
@@ -59,7 +58,6 @@ describe('Gemini embedding timeout', () => {
     );
 
     expect(vector).toEqual([0.1, 0.2, 0.3]);
-    expect(timeoutSpy).toHaveBeenCalledWith(8000);
     expect(geminiMock.embedContent).toHaveBeenCalledWith(
       expect.objectContaining({
         model: 'gemini-embedding-001',

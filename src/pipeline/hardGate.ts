@@ -1,3 +1,4 @@
+import { isRoutableWorkabilityVerification, STATES_PAST_GATE } from "./verificationRouting.js";
 import crypto from "crypto";
 import pg from "pg";
 import dotenv from "dotenv";
@@ -910,6 +911,16 @@ export function evaluateHardGatesForJob(input: {
  * gate-owned canonical columns from the new result) and workplace_type (the work-mode enrichment writes it before the gate runs,
  * from the posting text; it is not downstream state and is not part of the gate outcome).
  */
+/**
+ * The state an unchanged gate result puts a job past the gate back to: HARD_REJECTED, or NEEDS_VERIFICATION for a result that is not
+ * routable. Null for PASS and for routable verification, which continue through routing and matching (docs/architecture.md section 10).
+ */
+function gateStateForUnchangedResult(status: string, codes: readonly string[]): "HARD_REJECTED" | "NEEDS_VERIFICATION" | null {
+  if (status === "HARD_REJECT") return "HARD_REJECTED";
+  if (status === "NEEDS_VERIFICATION" && !isRoutableWorkabilityVerification(status, codes)) return "NEEDS_VERIFICATION";
+  return null;
+}
+
 type GateRefreshKind = "STAMP" | "CLEAR_FLAG" | "KEEP_FLAG" | "RESET";
 interface GateRefreshClassification {
   kind: GateRefreshKind;
@@ -1325,8 +1336,14 @@ export async function runHardGates(
                     rejection_reason = CASE WHEN rejection_reason IS NULL OR rejection_reason = '' OR rejection_reason = $7 THEN $5 ELSE rejection_reason END,
                     workplace_type = CASE WHEN $8::varchar = 'PASS' AND ($4::jsonb->>'workplace_type') = 'ASSUMED_HYBRID' AND NOT $9::boolean THEN 'ASSUMED_HYBRID' ELSE workplace_type END,
                     gate_decision = CASE WHEN $6::boolean THEN 'PASS' ELSE gate_decision END,
-                    processing_state = CASE WHEN $6::boolean AND COALESCE(processing_state, processing_status) = 'NEEDS_VERIFICATION' THEN 'PREQUALIFIED' ELSE processing_state END,
-                    processing_status = CASE WHEN $6::boolean AND COALESCE(processing_state, processing_status) = 'NEEDS_VERIFICATION' THEN 'PREQUALIFIED' ELSE processing_status END,
+                    -- A stamp keeps the job's state, except that a job past the gate whose unchanged result parks or rejects it (a state
+                    -- left by an older path) is brought back to the gate's state ($10, set only for those). No result is cleared.
+                    processing_state = CASE WHEN $6::boolean AND COALESCE(processing_state, processing_status) = 'NEEDS_VERIFICATION' THEN 'PREQUALIFIED'
+                                            WHEN $10::text IS NOT NULL AND COALESCE(processing_state, processing_status) = ANY($11::text[]) THEN $10::text
+                                            ELSE processing_state END,
+                    processing_status = CASE WHEN $6::boolean AND COALESCE(processing_state, processing_status) = 'NEEDS_VERIFICATION' THEN 'PREQUALIFIED'
+                                             WHEN $10::text IS NOT NULL AND COALESCE(processing_state, processing_status) = ANY($11::text[]) THEN $10::text
+                                             ELSE processing_status END,
                     updated_at = NOW()
               WHERE workspace_id = $1 AND id = $2 AND archived_at IS NULL`,
             [
@@ -1337,6 +1354,10 @@ export async function runHardGates(
               gateResult.status,
               // A page that was not read never leaves an assumed work mode stored on the job.
               workModeFetchSkipped,
+              refresh.kind === "STAMP" && !refresh.storedFacts?.facts_conflict
+                ? gateStateForUnchangedResult(gateResult.status, gateResult.rejection_codes)
+                : null,
+              [...STATES_PAST_GATE],
             ],
           )
           : await client.query(
