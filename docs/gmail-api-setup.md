@@ -24,6 +24,10 @@ Add these repository secrets:
 - `GMAIL_OAUTH_CLIENT_SECRET`
 - `GMAIL_OAUTH_REFRESH_TOKEN`
 
+Gmail switch (repository variable, off by default):
+
+- `GMAIL_INGEST_ENABLED` — set to exactly `true` to let `ingest.yml` run Gmail ingestion, email parsing and the "Reconcile terminal Gmail job alerts" step. Unset, empty or any other value means the Gmail job and that step are skipped; the public source job and the pipeline job still run, and a skipped Gmail job does not fail the run.
+
 Optional repository variables:
 
 - `GMAIL_FOLDER` — source label, default `Jobs-Alerts`.

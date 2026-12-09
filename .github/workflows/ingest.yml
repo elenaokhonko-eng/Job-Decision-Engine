@@ -25,7 +25,9 @@ jobs:
   gmail_ingestion:
     name: Ingest Gmail job alerts
     runs-on: ubuntu-latest
-    if: ${{ github.ref == 'refs/heads/main' && (vars.WORKFLOW_KILL_SWITCH == '' || vars.WORKFLOW_KILL_SWITCH == 'false') && (vars.PILOT_MODE == '' || vars.PILOT_MODE == 'false') }}
+    # Gmail stays off unless the repository variable GMAIL_INGEST_ENABLED is exactly "true".
+    # While it is unset or anything else, this job is skipped (ingest and parse do not run).
+    if: ${{ vars.GMAIL_INGEST_ENABLED == 'true' && github.ref == 'refs/heads/main' && (vars.WORKFLOW_KILL_SWITCH == '' || vars.WORKFLOW_KILL_SWITCH == 'false') && (vars.PILOT_MODE == '' || vars.PILOT_MODE == 'false') }}
     timeout-minutes: 20
     steps:
       - name: Checkout repository code
@@ -286,7 +288,7 @@ jobs:
           EVALUATION_QUEUE_WALL_CLOCK_MS: ${{ vars.INGEST_EVALUATION_QUEUE_WALL_CLOCK_MS || '600000' }}
         run: npx tsx scripts/evaluate_queue.ts
       - name: Reconcile terminal Gmail job alerts
-        if: ${{ always() && steps.database_migrations.outcome == 'success' }}
+        if: ${{ always() && vars.GMAIL_INGEST_ENABLED == 'true' && steps.database_migrations.outcome == 'success' }}
         timeout-minutes: 20
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -333,7 +335,8 @@ jobs:
           path: pipeline-task-reconciliation.json
           if-no-files-found: warn
       - name: Check ingestion completeness
-        if: ${{ always() && (needs.gmail_ingestion.result != 'success' || needs.public_source_ingestion.result != 'success') }}
+        # A skipped Gmail job (GMAIL_INGEST_ENABLED not "true") is the intended default, not an upstream error.
+        if: ${{ always() && ((needs.gmail_ingestion.result != 'success' && needs.gmail_ingestion.result != 'skipped') || needs.public_source_ingestion.result != 'success') }}
         run: |
           echo "::warning::One or more upstream ingestion sources had errors (Gmail: ${{ needs.gmail_ingestion.result }}, Public: ${{ needs.public_source_ingestion.result }}), but pipeline successfully processed all available staged work."
           exit 1
