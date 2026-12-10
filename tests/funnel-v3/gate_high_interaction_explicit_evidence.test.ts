@@ -32,6 +32,14 @@ function gate(title: string, description: string) {
   });
 }
 
+/** gate-2026-12.3: the evidence of a rejection is the one posting sentence, not a rule label and not markup. */
+function expectOneSentenceOfPosting(line: string): void {
+  expect(line).not.toMatch(/^Explicit sales-target duty/);
+  expect(line).not.toMatch(/[<>]/);
+  expect(line.length).toBeLessThanOrEqual(300);
+  expect(line.split(/(?<=[.!?])\s+|[\r\n]+/).filter(Boolean)).toHaveLength(1);
+}
+
 const BASE = "<p>Design and build contract-analysis workflows with Python and LLM APIs for legal teams.</p>";
 
 const BARE_PHRASES: ReadonlyArray<readonly [string, string]> = [
@@ -72,7 +80,7 @@ Own the customer journey for our contract-review solution.`;
     const result = gate("Legal Solutions Lead", `${BASE}${body}`);
     expect(result.status).toBe("HARD_REJECT");
     expect(result.rejection_codes).toContain("GATE_HIGH_INTERACTION");
-    expect(result.evidence_quotes[0]).toMatch(/^Explicit sales-target duty: "/);
+    expectOneSentenceOfPosting(result.evidence_quotes[0] as string);
   });
 
   it("a pre-sales title still hard-rejects", () => {
@@ -88,7 +96,8 @@ Own the customer journey for our contract-review solution.`;
     const result = gate("Legal Solutions Lead", `${BASE}${body}`);
     expect(result.status).toBe("HARD_REJECT");
     expect(result.rejection_codes).toContain("GATE_HIGH_INTERACTION");
-    expect(result.evidence_quotes[0]).toMatch(/^Explicit sales-target duty: ".*sales quota/);
+    expectOneSentenceOfPosting(result.evidence_quotes[0] as string);
+    expect(result.evidence_quotes[0]).toMatch(/sales quota/);
     expect(result.evidence_quotes[0]).not.toMatch(/customer journey/);
   });
 
@@ -119,7 +128,8 @@ describe("commission counts only as pay (owner decision 2026-11-25)", () => {
     const result = gate("Legal Solutions Lead", `${BASE}${body}`);
     expect(result.status).toBe("HARD_REJECT");
     expect(result.rejection_codes).toContain("GATE_HIGH_INTERACTION");
-    expect(result.evidence_quotes[0]).toMatch(/^Explicit sales-target duty: ".*commission/);
+    expectOneSentenceOfPosting(result.evidence_quotes[0] as string);
+    expect(result.evidence_quotes[0]).toMatch(/commission/);
   });
 
   it.each([
@@ -386,8 +396,8 @@ describe("coverage additions (test review of gate-2026-11.8)", () => {
     const result = gate("Senior Database Architect", `${BASE}${body}`);
     expect(result.status).toBe("HARD_REJECT");
     expect(result.rejection_codes).toContain("GATE_HIGH_INTERACTION");
-    expect(result.evidence_quotes[0]).toMatch(/^Explicit sales-target duty: "/);
-    expect(result.evidence_quotes[0]).toMatch(term);
+    expectOneSentenceOfPosting(result.evidence_quotes[0] as string);
+    expect(result.evidence_quotes[0]).toMatch(new RegExp(term.source, "i"));
   });
 
   it.each([
@@ -434,7 +444,7 @@ describe("OTE of other roles, cold-calling clause start, generic eligibility lis
     const result = gate("Senior Database Architect", `${BASE}${body}`);
     expect(result.status).toBe("HARD_REJECT");
     expect(result.rejection_codes).toContain("GATE_HIGH_INTERACTION");
-    expect(result.evidence_quotes[0]).toMatch(/^Explicit sales-target duty: "/);
-    expect(result.evidence_quotes[0]).toMatch(term);
+    expectOneSentenceOfPosting(result.evidence_quotes[0] as string);
+    expect(result.evidence_quotes[0]).toMatch(new RegExp(term.source, "i"));
   });
 });

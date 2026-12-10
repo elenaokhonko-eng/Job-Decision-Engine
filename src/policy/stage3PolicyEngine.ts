@@ -356,7 +356,7 @@ function classifyRequirementPlaces(sentence: string, match: RegExpExecArray, hom
 }
 
 /** The first sentence of the posting fields that matches the pattern, verbatim and bounded; null when none can be quoted. */
-function quotableSentence(
+export function quotableSentence(
   fields: readonly (string | null | undefined)[],
   pattern: RegExp,
   accept: (sentence: string, match: RegExpExecArray) => boolean = () => true,
@@ -894,6 +894,8 @@ export interface EmployerExclusionResult {
   reason?: string;
   matched_employer?: string;
   matched_model?: string;
+  /** The one posting sentence that triggered a staffing-model exclusion (verbatim, at most MOBILITY_QUOTE_MAX_LENGTH characters); null for a name-list match, whose trigger is the employer name. */
+  evidence_quote?: string | null;
 }
 
 export function evaluateEmployerExclusions(
@@ -940,6 +942,7 @@ export function evaluateEmployerExclusions(
       rejection_code: 'GATE_EXCLUDED_EMPLOYER',
       reason: 'Role involves employment through a third-party recruitment/staffing agency rather than direct company employment.',
       matched_model: 'STAFFING_AGENCY_EMPLOYMENT',
+      evidence_quote: quotableSentence([description], /\b(employed by|contracted through|on our agency payroll|placement on behalf of our client)\b/i),
     };
   }
 
@@ -955,6 +958,7 @@ export function evaluateEmployerExclusions(
       rejection_code: 'GATE_EXCLUDED_EMPLOYER',
       reason: 'Role operates on a client-leasing / body-shopping model spreading staff across multiple client engagements.',
       matched_model: 'CLIENT_LEASING_BODYSHOPPING_OUTSOURCING',
+      evidence_quote: quotableSentence([description], /\b(billable client engagements|client billable hours|deployed across multiple client projects)\b/i),
     };
   }
 

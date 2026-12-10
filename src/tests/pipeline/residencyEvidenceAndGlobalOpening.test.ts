@@ -21,9 +21,9 @@ function gate(description: string, location = "Remote", extra: Record<string, un
   );
 }
 
-describe("gate-2026-12.2: a residency rejection quotes its one sentence", () => {
+describe("gate-2026-12.2 (kept in 12.3): a residency rejection quotes its one sentence", () => {
   it("is the current gate version", () => {
-    expect(GATE_VERSION).toBe("gate-2026-12.2");
+    expect(GATE_VERSION).toBe("gate-2026-12.3");
   });
 
   it("global opening plus a based-in sentence gives no rejection", () => {

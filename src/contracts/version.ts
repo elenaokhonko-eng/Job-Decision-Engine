@@ -51,6 +51,11 @@ export type SchemaVersion = z.infer<typeof SchemaVersionSchema>;
 // returns evidence_quote; hardGate.ts stores it). "Based in X" alone never rejects, on any posting: NEEDS_VERIFICATION_LOCATION_DETAIL.
 // Only an explicit requirement ("must reside in", "must be based in", "only residents of", ...) rejects. No quotable sentence:
 // NEEDS_VERIFICATION_HIRING_TERRITORY. The hold does not skip later deterministic rejections.
-export const GATE_VERSION = "gate-2026-12.2" as const;
+// 2026-12.3: every hard rejection stores the one posting sentence that triggered it (gateEvidenceQuote.ts narrowRejectEvidence, run
+// after enforcePostingQuote): original case, at most 300 characters, verbatim. A title, employer-name or location trigger quotes that
+// field line and says so. The employer exclusion and the compensation floor no longer store the whole description. A line the rule
+// generated (a "Travel above N%" label) is dropped, or marked "Rule basis (not a posting sentence)" when no posting line exists.
+// No status, code or fact changes; evidence_quotes stays a flat array.
+export const GATE_VERSION = "gate-2026-12.3" as const;
 export const PROFILE_SCHEMA_VERSION = SCHEMA_VERSION;
 
