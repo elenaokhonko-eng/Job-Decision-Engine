@@ -136,7 +136,7 @@ describe("Bug B: the location header line establishes the job location", () => {
     expect(result.rejection_codes).toEqual(["GATE_JOB_LOCATION_MISMATCH"]);
     expect(result.workability_facts.location_restriction).toBe("CHINA");
     // gate-2026-12.3: the evidence is the posting line that holds the location, not a rule label.
-    expect(result.evidence_quotes.some((line) => line.includes("Job Location: Guangzhou, CHN"))).toBe(true);
+    expect(result.evidence_quotes).toEqual(["Requisition Number: 240117 Job Location: Guangzhou, CHN Global Grade: D Work Type: Hybrid Working Employment Type: Permanent"]);
   });
 
   it.each([

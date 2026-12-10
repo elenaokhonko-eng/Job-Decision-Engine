@@ -21,6 +21,8 @@ export interface GateQuoteFixture {
   readonly expected: { readonly status: "HARD_REJECT" | "NEEDS_VERIFICATION" | "PASS"; readonly codes: readonly string[] };
   /** The evidence lines the rejection must store, in order (a sentence of the description, or a field line). */
   readonly evidence?: readonly string[];
+  /** The trigger term every evidence line must contain (for a sentence longer than 300 characters, the window must still hold it). */
+  readonly trigger?: string;
 }
 
 const FILLER_A = "Build data pipelines and evaluation tooling for an internal analytics platform.";
@@ -53,6 +55,8 @@ function requirement(type: string, quote: string | null, text = "Extracted engin
   };
 }
 
+const LONG_LEAD = "The team keeps a long and detailed rota that is described at length in many words ".repeat(7).trim();
+const LONG_TAIL = " afterwards a lengthy handover note is written for the next person on the rota and filed away with care and".repeat(4).trim() + " so on.";
 const TRAVEL_SENTENCE = "The role needs up to 40% travel to customer sites each quarter.";
 const OFFICE_SENTENCE = "You will be in the office four days a week.";
 const ONCALL_SENTENCE = "Engineers join a regular on-call rotation for production incidents.";
@@ -284,6 +288,7 @@ export const GATE_QUOTE_FIXTURES: readonly GateQuoteFixture[] = [
   },
   {
     name: "outsourcing by employer name (employer line)",
+    // The outsourcing rule is keyed on this employer name (criteria.ts), so the real name is used here and nowhere else.
     job: job({ company_name: "Red Hat Pte Ltd" }),
     expected: { status: "HARD_REJECT", codes: ["GATE_OUTSOURCING"] },
     evidence: ['Employer name: "Red Hat Pte Ltd"'],
@@ -298,6 +303,32 @@ export const GATE_QUOTE_FIXTURES: readonly GateQuoteFixture[] = [
     name: "a very long sentence is quoted as a verbatim window of at most 300 characters",
     job: job({ sentence: `${"The team keeps a long and detailed rota that is described at length in many words ".repeat(5)}and engineers join a regular on-call rotation for production incidents ${"after which a lengthy handover note is written for the next person on the rota ".repeat(4)}and so on.` }),
     expected: { status: "HARD_REJECT", codes: ["GATE_ON_CALL_REQUIRED"] },
+  },
+  {
+    name: "a long sentence: the 60% travel trigger sits past character 500",
+    job: job({ sentence: `${LONG_LEAD} and the role needs up to 60% travel to customer sites each quarter, ${LONG_TAIL}` }),
+    expected: { status: "HARD_REJECT", codes: ["GATE_TRAVEL_ABOVE_LIMIT"] },
+    trigger: "60% travel",
+  },
+  {
+    name: "a long sentence: the residency trigger sits past character 500",
+    job: job({ location: "Remote", sentence: `${LONG_LEAD} and candidates must reside in Germany for tax reasons, ${LONG_TAIL}` }),
+    stage3Preferences: { mobility: { employment_home_base: "SINGAPORE", requires_residency_in_home_base: true } },
+    expected: { status: "HARD_REJECT", codes: ["WORK_AUTHORIZATION_INCOMPATIBLE", "UNWORKABLE_LOCATION_MODEL"] },
+    trigger: "must reside in Germany",
+  },
+  {
+    name: "a long sentence: the on-call trigger sits past character 500",
+    job: job({ sentence: `${LONG_LEAD} and engineers join a regular on-call rotation for production incidents, ${LONG_TAIL}` }),
+    expected: { status: "HARD_REJECT", codes: ["GATE_ON_CALL_REQUIRED"] },
+    trigger: "regular on-call rotation",
+  },
+  {
+    name: "excluded staffing model in an HTML posting: both parts of the rule are shown",
+    job: job({ description: "<p>Build data pipelines for analytics.</p><ul><li>You will be employed by our partner firm and placed with a client.</li><li>Our staffing agency has offices across the region.</li></ul><p>Apply online.</p>" }),
+    stage3Preferences: { watchlist: { excluded_operating_models: ["STAFFING_AGENCY_EMPLOYMENT"] } },
+    expected: { status: "HARD_REJECT", codes: ["GATE_EXCLUDED_EMPLOYER"] },
+    evidence: ["You will be employed by our partner firm and placed with a client.", "Our staffing agency has offices across the region."],
   },
   {
     name: "a posting that passes stays a pass",

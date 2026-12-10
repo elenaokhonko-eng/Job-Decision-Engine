@@ -14,7 +14,7 @@ import {
 } from "../services/criteria.js";
 import { findOnsiteException } from "./onsiteExceptions.js";
 import { enforcePostingQuote } from "./postingQuoteRule.js";
-import { compensationEvidence, employerNameEvidence, narrowRejectEvidence, type EvidenceReplacements } from "./gateEvidenceQuote.js";
+import { compensationEvidence, employerNameEvidence, narrowRejectEvidence, NON_POSTING_BASIS_PREFIX, type EvidenceReplacements } from "./gateEvidenceQuote.js";
 import {
   GATE_ON_CALL_REQUIRED,
   GATE_SHIFT_WORK_REQUIRED,
@@ -301,12 +301,12 @@ export function applyPersistedRequirementGates(
     );
     if (exclusion.is_excluded) {
       const evidenceLine = job.description || exclusion.reason || `Employer name: ${job.company_name}`;
-      // The trigger of a name-list match is the employer name; of a staffing-model match, one description sentence.
-      evidenceReplacements?.set(evidenceLine, [
-        exclusion.matched_model
-          ? exclusion.evidence_quote ?? employerNameEvidence(job.company_name)
-          : employerNameEvidence(job.company_name),
-      ]);
+      // The trigger of a name-list match is the employer name; of a staffing-model match, its posting sentence(s), or a marked basis.
+      evidenceReplacements?.set(evidenceLine, exclusion.matched_model
+        ? (exclusion.evidence_quotes && exclusion.evidence_quotes.length > 0
+          ? exclusion.evidence_quotes
+          : [`${NON_POSTING_BASIS_PREFIX}${exclusion.reason ?? "staffing model excluded"}`])
+        : [employerNameEvidence(job.company_name)]);
       return makeReject(
         [exclusion.rejection_code || 'GATE_EXCLUDED_EMPLOYER'],
         [evidenceLine]

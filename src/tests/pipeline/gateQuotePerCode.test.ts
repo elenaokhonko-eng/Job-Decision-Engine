@@ -49,6 +49,9 @@ describe("gate-2026-12.3: every hard rejection stores its own one-sentence posti
         const posting = [fixture.job.description, ...(fixture.requirements ?? []).map((requirement) => requirement.quote_text ?? "")].join("\n");
         expect(result.evidence_quotes.length).toBeGreaterThan(0);
         if (fixture.evidence) expect(result.evidence_quotes).toEqual(fixture.evidence);
+        if (fixture.trigger) {
+          for (const line of result.evidence_quotes) expect(line).toContain(fixture.trigger);
+        }
         for (const line of result.evidence_quotes) {
           expect(line.length).toBeLessThanOrEqual(MOBILITY_QUOTE_MAX_LENGTH + 40); // field lines add their label
           expect(line).not.toBe(fixture.job.description);
@@ -136,6 +139,32 @@ describe("narrowRejectEvidence", () => {
   it("keeps a line the caller says to keep", () => {
     const kept = "User-confirmed (source: other): travel is 40%";
     expect(narrowRejectEvidence(reject([kept, "up to 40% travel"]), { ...context, keepLines: [kept] }).evidence_quotes).toEqual([kept, "The role needs up to 40% travel to customer sites."]);
+  });
+});
+
+describe("evidence invariants", () => {
+  it("a rejection never ends with empty evidence: the rule's own lines stay when narrowing yields none", () => {
+    const input: GateResult = {
+      passed: false, status: "HARD_REJECT", rejection_code: "GATE_EXCLUDED_EMPLOYER", rejection_codes: ["GATE_EXCLUDED_EMPLOYER"],
+      evidence_quotes: ["whole description"],
+      workability_facts: { office_days_min: null, office_days_max: null, travel_pct_max: null, employment_type: "UNKNOWN", location_restriction: null },
+    };
+    const output = narrowRejectEvidence(input, { title: "T", company: "C", locations: [], description: "", hints: "", replacements: new Map([["whole description", []]]) });
+    expect(output.evidence_quotes).toEqual(["whole description"]);
+  });
+
+  it("splits a 200 KB hostile posting of unterminated tags in linear time", () => {
+    const hostile = `${"<p ".repeat(70_000)}You will join a regular on-call rotation for production incidents.${"<li ".repeat(1000)}`;
+    const input: GateResult = {
+      passed: false, status: "HARD_REJECT", rejection_code: "GATE_ON_CALL_REQUIRED", rejection_codes: ["GATE_ON_CALL_REQUIRED"],
+      evidence_quotes: ['"…join a regular on-call rotation for production incidents.…"'],
+      workability_facts: { office_days_min: null, office_days_max: null, travel_pct_max: null, employment_type: "UNKNOWN", location_restriction: null },
+    };
+    const started = Date.now();
+    const output = narrowRejectEvidence(input, { title: "T", company: "C", locations: [], description: hostile, hints: "" });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(output.status).toBe("HARD_REJECT");
+    expect(output.evidence_quotes.length).toBeGreaterThan(0);
   });
 });
 

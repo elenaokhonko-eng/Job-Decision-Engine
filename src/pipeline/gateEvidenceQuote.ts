@@ -40,7 +40,7 @@ export interface EvidenceNarrowingContext {
 
 // A sentence ends after . ! ? (not after a single capital letter or a common abbreviation: "U.S. ", "Inc. ", "e.g. "), at a line break
 // and at a block-level HTML tag (a posting stored as HTML keeps its list items and paragraphs apart).
-const BLOCK_TAG = String.raw`<\/?(?:p|li|ul|ol|div|br|h[1-6]|tr|td|th|table|section|article|blockquote)\b[^>]*>`;
+const BLOCK_TAG = String.raw`<\/?(?:p|li|ul|ol|div|br|h[1-6]|tr|td|th|table|section|article|blockquote)\b[^>]{0,200}>`;
 const SEPARATOR = new RegExp(
   String.raw`(?<=[.!?])(?<!\b(?:[A-Z]|e\.g|i\.e|vs|Inc|Ltd|Co|Corp|Dr|Mr|Mrs|Ms|St|Jr|Sr)\.)\s+|[\r\n]+|${BLOCK_TAG}`,
   "g",
@@ -84,16 +84,44 @@ function findFragment(text: string, fragment: string, cutStart = false, cutEnd =
   return null;
 }
 
-/** The sentence text of a span; a sentence longer than the limit becomes a verbatim window of it that holds the anchor. */
-function boundedSentence(text: string, span: Span, anchor: number): string {
+/**
+ * The sentence text of a span. A sentence longer than the limit becomes a verbatim window of it that holds the trigger: the whole
+ * matched region when it fits, else the first place the focus pattern matches inside the region (else the region start).
+ */
+function boundedSentence(text: string, span: Span, region: Span, focus: RegExp | null = null): string {
   const sentence = text.slice(span.start, span.end);
-  if (sentence.length <= MOBILITY_QUOTE_MAX_LENGTH) return sentence;
-  const from = Math.max(0, anchor - span.start - 40);
-  const window = sentence.slice(from, from + MOBILITY_QUOTE_MAX_LENGTH);
-  const lastSpace = window.lastIndexOf(" ");
-  let result = (lastSpace > 0 ? window.slice(0, lastSpace) : window).trim();
-  if (from > 0) result = result.replace(/^\S+\s+/, "");
-  return result;
+  const max = MOBILITY_QUOTE_MAX_LENGTH;
+  if (sentence.length <= max) return sentence;
+  let from = Math.max(span.start, region.start);
+  let to = Math.min(span.end, region.end);
+  if (to - from > max - 40) {
+    // The rule's own quote is too long to keep whole (or is cut at 300 characters before the trigger): the window follows the focus.
+    const flags = focus ? focus.flags.replace("g", "") : "";
+    const pattern = focus ? new RegExp(focus.source, flags) : null;
+    const inRegion = pattern ? pattern.exec(text.slice(from, to)) : null;
+    const inSentence = !inRegion && pattern ? pattern.exec(sentence) : null;
+    const at = inRegion ? from + inRegion.index : inSentence ? span.start + inSentence.index : from;
+    const length = (inRegion ?? inSentence)?.[0].length ?? 1;
+    from = at;
+    to = Math.min(span.end, at + length);
+  }
+  const slack = max - (to - from);
+  let start = Math.max(span.start, from - Math.floor(slack / 2));
+  let end = Math.min(span.end, start + max);
+  start = Math.max(span.start, end - max);
+  const raw = text.slice(start, end);
+  // Cut partial words at the ends of the window, keeping the trigger inside.
+  let trimStart = start;
+  let trimEnd = end;
+  if (start > span.start) {
+    const space = raw.search(/\s/);
+    if (space >= 0 && start + space + 1 <= from) trimStart = start + space + 1;
+  }
+  if (end < span.end) {
+    const space = raw.lastIndexOf(" ");
+    if (space > 0 && start + space >= to) trimEnd = start + space;
+  }
+  return text.slice(trimStart, trimEnd).trim();
 }
 
 /**
@@ -103,7 +131,7 @@ function boundedSentence(text: string, span: Span, anchor: number): string {
 function sentencesHolding(text: string, match: Span, focus: RegExp | null): string[] {
   const overlapped = sentenceSpans(text).filter((span) => span.start < match.end && span.end > match.start);
   const bounded = overlapped.map((span) => ({
-    sentence: boundedSentence(text, span, Math.max(match.start, span.start)),
+    sentence: boundedSentence(text, span, match, focus),
     focused: focus ? focus.test(text.slice(span.start, span.end)) : false,
   })).filter((entry) => entry.sentence.length >= MIN_QUOTE_LENGTH);
   return [...bounded.filter((entry) => entry.focused), ...bounded.filter((entry) => !entry.focused)].map((entry) => entry.sentence);
@@ -116,7 +144,7 @@ const FOCUS_BY_CODE: Readonly<Record<string, RegExp>> = {
   GATE_TRAVEL_ABOVE_LIMIT: /\btravel/i,
   GATE_ON_CALL_REQUIRED: /\bon[- ]call|24\/7\b/i,
   GATE_SHIFT_WORK_REQUIRED: /\bshift/i,
-  WORK_AUTHORIZATION_INCOMPATIBLE: /\b(?:authori[sz]|visa|work permit|right to work|citizen|resident|eligible|sponsor|clearance|must be (?:located|based))/i,
+  WORK_AUTHORIZATION_INCOMPATIBLE: /\b(?:authori[sz]|visa|work permit|right to work|citizen|resid(?:e|ent)|eligible|sponsor|clearance|must be (?:located|based))/i,
   GATE_BUILDING_RESEARCH_RATIO: /%/,
   GATE_HIGH_INTERACTION: /%|\b(?:client|customer|stakeholder|sales|quota|commission|cold|interaction|escalation|manage large teams)/i,
   GATE_PURE_GOVERNANCE_ZERO_BUILD: /zero hands-on|zero technical work|steering committees|vendor steering|political change management/i,
@@ -245,6 +273,8 @@ export function narrowRejectEvidence<T extends GateResult>(result: T, context: E
   const evidence = posting.length > 0
     ? [...new Set(posting)]
     : [...new Set(generated.map((line) => (line.startsWith(NON_POSTING_BASIS_PREFIX) ? line : `${NON_POSTING_BASIS_PREFIX}${line}`)))];
+  // A rejection never ends without evidence: when narrowing yields none, the rule's own lines stay.
+  if (evidence.length === 0) return result;
   return { ...result, evidence_quotes: evidence };
 }
 
@@ -287,7 +317,7 @@ export function compensationEvidence(input: {
     for (const span of sentenceSpans(description)) {
       const sentence = description.slice(span.start, span.end);
       if (SALARY_CONTEXT.test(sentence) && patterns.some((pattern) => pattern.test(sentence))) {
-        return [boundedSentence(description, span, span.start)];
+        return [boundedSentence(description, span, { start: span.start, end: span.start })];
       }
     }
   }
