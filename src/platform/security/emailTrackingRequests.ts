@@ -61,10 +61,13 @@ export const EMAIL_TRACKING_DOMAINS: readonly string[] = [
  * A stored link on one of these hosts, for SQL (`column ~* 'pattern'`). The list is our own constant, so it is
  * inlined into queries (jobArchive.ts linkedInJobSql) rather than passed as a parameter.
  */
+const SQL_HOSTS = EMAIL_TRACKING_DOMAINS.map((domain) => domain.replaceAll(".", "[.]")).join("|");
+const SQL_CARRIED_HOSTS = EMAIL_TRACKING_DOMAINS.map((domain) => domain.replaceAll(".", "([.]|%2e)")).join("|");
+// Second alternative: a link carried inside another (a google.com/url or safelinks wrapper, a path or a parameter),
+// like the carried clause of LINKEDIN_LINK_SQL_PATTERN.
 export const EMAIL_TRACKING_LINK_SQL_PATTERN =
-  "^[[:space:]]*https?://([^/?#]*@)?([^/?#]*[.])?("
-  + EMAIL_TRACKING_DOMAINS.map((domain) => domain.replaceAll(".", "[.]")).join("|")
-  + ")[.]*(:[0-9]*)?([/?#]|$)";
+  "^[[:space:]]*https?://([^/?#]*@)?([^/?#]*[.])?(" + SQL_HOSTS + ")[.]*(:[0-9]*)?([/?#]|$)"
+  + "|([=?&#/]|%2f|%3d|%3f|%26)([a-z0-9-]+([.]|%2e))*(" + SQL_CARRIED_HOSTS + ")[.]*(:[0-9]+)?(/|%2f)";
 
 export function isEmailTrackingHostname(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/\.+$/, "");

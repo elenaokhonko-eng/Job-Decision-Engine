@@ -53,6 +53,8 @@ function transport(route: (url: URL) => Reply, extra: Partial<PostingFetcherDepe
 
 beforeEach(() => resetProcessHostBreakerForTests());
 
+const hostnameOf = (url: string): string => new URL(url).hostname;
+
 describe("email click-tracking links are never requested", () => {
   const TRACKING_URLS = [
     "https://0123abcd.r.ap-southeast-1.awstrack.me/L0/https:%2F%2Fcareers.example.test%2Fjobs%2F1001/1/abc/def",
@@ -179,7 +181,9 @@ describe("link rule for availability reads", () => {
     expect(pattern.test("https://awstrack.me")).toBe(true);
     expect(pattern.test("https://cmail7.com/x")).toBe(true);
     expect(pattern.test("https://notawstrack.me/x")).toBe(false);
-    expect(pattern.test("https://careers.example.test/awstrack.me/x")).toBe(false);
+    expect(pattern.test("https://careers.example.test/awstrack.me/x")).toBe(true); // a carried path segment is a carried link
+    expect(pattern.test("https://www.google.com/url?q=https%3A%2F%2Fx.awstrack.me%2FL0%2Fy")).toBe(true);
+    expect(pattern.test("https://careers.example.test/jobs/awstrack.mex/1")).toBe(false);
     expect(EMAIL_TRACKING_LINK_SQL_PATTERN).not.toContain("'");
   });
 });
@@ -307,12 +311,11 @@ describe("a host that refuses or rate limits is not asked again in the run", () 
     const first = await fetchJobContent(linkedIn(4000000101), expected, withFallback);
     expect(first).toMatchObject({ kind: "RETRYABLE_FAILURE", hostPause: { host: "boards-api.greenhouse.io" } });
     const requestsAfterFirst = requested.length;
-    expect(requested.some((url) => url.includes("linkedin.com"))).toBe(false);
+    expect(requested.map(hostnameOf).some((host) => host === "linkedin.com" || host.endsWith(".linkedin.com"))).toBe(false);
 
     const second = await fetchJobContent(linkedIn(4000000102), expected, withFallback);
     expect(second).toMatchObject({ kind: "RETRYABLE_FAILURE", hostPause: { host: "boards-api.greenhouse.io" } });
-    expect(requested.filter((url) => url.includes("boards-api.greenhouse.io"))).toHaveLength(
-      requested.slice(0, requestsAfterFirst).filter((url) => url.includes("boards-api.greenhouse.io")).length,
-    );
+    const boardRequests = (urls: string[]) => urls.filter((url) => hostnameOf(url) === "boards-api.greenhouse.io");
+    expect(boardRequests(requested)).toHaveLength(boardRequests(requested.slice(0, requestsAfterFirst)).length);
   });
 });
