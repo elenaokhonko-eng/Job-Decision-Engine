@@ -6,7 +6,7 @@ import { pgPoolConfig } from "../db/pgSsl.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../workspace/context.js";
 import { SourceBroker } from "../ingestion/sourceBroker.js";
 import type { RawJobObservation } from "../ingestion/types.js";
-import { fetchJobContent as defaultFetchJobContent } from "../ingestion/jobContentFetcher.js";
+import { fetchJobContent as defaultFetchJobContent, stoppedPostingHosts, type StoppedPostingHost } from "../ingestion/jobContentFetcher.js";
 import { searchApiLinkedInDetailsFromEnv } from "../ingestion/searchApi/searchApiClient.js";
 import { findStoredLinkedInSavedPosting, savedPostingDerivedObservation } from "../ingestion/linkedInSavedContent.js";
 import { findStoredMcfSavedPosting, mcfSavedPostingDerivedObservation } from "../ingestion/mcfSavedContent.js";
@@ -348,6 +348,11 @@ export interface PipelineStageWorkerSummary {
   deadLettered: number;
   /** Tasks rescheduled because their model call was rate limited (429); no attempt consumed. */
   rateLimitDeferred: number;
+  /**
+   * Posting hosts stopped for the rest of this run (429, 403 or Retry-After) and the requests not made to each.
+   * Host names and counts only. Their tasks are rescheduled in rateLimitDeferred, not failed.
+   */
+  postingHostsStopped: StoppedPostingHost[];
   /**
    * ENQUEUE_EXPLANATION tasks blocked because the job was routed under superseded lane routing
    * content; each one has a ROUTE_LANE re-route queued and is reactivated when it completes.
@@ -3093,6 +3098,20 @@ async function reopenBlockedDecisionTasks(
   return woken.rows.length;
 }
 
+/**
+ * A posting host that is stopped for the rest of this run. Read as a rate limit by isRateLimitedFailure, so the
+ * task returns to RETRY_WAIT with no attempt used, at least 15 minutes later unless the host asked for longer.
+ */
+class PostingHostPausedError extends Error {
+  readonly rateLimited = true;
+  readonly retryAfterMs: number;
+  constructor(readonly host: string, reason: string, retryAfterMs: number | null) {
+    super(`Posting host ${host} paused for this run: ${reason}`);
+    this.name = "PostingHostPausedError";
+    this.retryAfterMs = Math.max(retryAfterMs ?? 0, 15 * 60_000);
+  }
+}
+
 class PipelineTaskRetryAtError extends Error {
   constructor(message: string, readonly retryAt: Date | null) {
     super(message);
@@ -3801,6 +3820,11 @@ async function executeStageTask(
       : employerBoardFallback
         ? await dependencies.fetchJobContent(discovery.source_url, expectedPosting, { employerBoardFallback })
         : await dependencies.fetchJobContent(discovery.source_url, expectedPosting);
+    if (result.kind === "RETRYABLE_FAILURE" && result.hostPause) {
+      // The host refused, rate limited or was already stopped for this run: capacity, not a job outcome. The task
+      // waits without using an attempt (like a rate-limited model call) and is never failed or dead-lettered.
+      throw new PostingHostPausedError(result.hostPause.host, result.reason, result.hostPause.retryAfterMs);
+    }
     if (result.kind === "RETRYABLE_FAILURE") {
       throw new PipelineTaskRetryAtError(
         `Posting retrieval is retryable: ${result.reason}`,
@@ -4781,6 +4805,7 @@ export async function runPipelineStageTaskWorker(
     failed: 0,
     deadLettered: 0,
     rateLimitDeferred: 0,
+    postingHostsStopped: [],
     laneRoutingSuperseded: 0,
     profileMatchSuperseded: 0,
     decisionSuperseded: 0,
@@ -5128,6 +5153,10 @@ export async function runPipelineStageTaskWorker(
       if (supersededLeadRows > 0) {
         console.log(`[pipeline-worker] superseded ${supersededLeadRows} evaluation queue row(s) of leads.`);
       }
+    }
+    summary.postingHostsStopped = stoppedPostingHosts();
+    if (summary.postingHostsStopped.length > 0) {
+      console.warn(`[pipeline-worker] posting hosts stopped for this run (tasks rescheduled, none failed): ${JSON.stringify(summary.postingHostsStopped)}`);
     }
     summary.durationMs = durationMs;
     summary.providerCalls = summarizeProviderCalls(diffProviderCalls(providerCallsAtStart, snapshotProviderCalls()));

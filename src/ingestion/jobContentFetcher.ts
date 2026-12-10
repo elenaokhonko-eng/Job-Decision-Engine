@@ -21,13 +21,21 @@ import {
   type LinkedInJobDetail,
   type SearchApiCallResult,
 } from "./searchApi/searchApiClient.js";
-import { isLinkedInUrl } from "../platform/security/index.js";
+import { isEmailTrackingUrl, isLinkedInUrl } from "../platform/security/index.js";
+import { aggregatorHostOf } from "./aggregatorHosts.js";
 
 const MAX_REDIRECTS = 5;
 const MAX_RESPONSE_BYTES = 3 * 1024 * 1024;
 const MAX_TOTAL_TIME_MS = 20_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const PRODUCTION_HOST_REQUEST_INTERVAL_MS = 1_000;
+/**
+ * MyCareersFuture posting pages (owner decision, 10 Dec): at least 3 seconds between two requests to the site,
+ * subdomains included. Only a job already in the database is read: a posting fetch task names the stored
+ * observation's own link, and nothing here searches or lists the site.
+ */
+const MYCAREERSFUTURE_REQUEST_INTERVAL_MS = 3_000;
+const MYCAREERSFUTURE_HOST = "mycareersfuture.gov.sg";
 const hostNextRequestAt = new Map<string, number>();
 
 export type PostingProviderKey = "ASHBY" | "GREENHOUSE" | "LEVER" | "EMPLOYER_WEBSITE" | "LINKEDIN";
@@ -40,6 +48,9 @@ export type ContentBlockReason =
   // The link, or a redirect of it, leads to LinkedIn, which is never requested. Nothing was learned about
   // the posting: it is not a content outcome and never counts towards expiry or archiving.
   | "LINKEDIN_NOT_REQUESTED"
+  // The link, or a redirect of it, is an email click-tracking link (platform/security emailTrackingRequests),
+  // which is never requested. Like LINKEDIN_NOT_REQUESTED: nothing was learned, the job waits for content.
+  | "TRACKING_LINK_NOT_REQUESTED"
   // The LinkedIn posting could not be read and the employer's public ATS board lookup did not
   // produce exactly one posting (see employerBoardLookup.ts). The job stays recoverable.
   | "EMPLOYER_BOARD_NOT_FOUND"
@@ -106,7 +117,16 @@ export type JobContentResult =
       /** Present when the content came from the employer's ATS board instead of the LinkedIn page. */
       readonly employerBoardLookup?: EmployerBoardLookupProvenance;
     }
-  | { readonly kind: "RETRYABLE_FAILURE"; readonly reason: string; readonly retryAfter?: string }
+  | {
+      readonly kind: "RETRYABLE_FAILURE";
+      readonly reason: string;
+      readonly retryAfter?: string;
+      /**
+       * Set when the host refused or limited the read, or was already stopped for this run (see FetchHostBreaker):
+       * a capacity outcome, not a read of the posting. The task is rescheduled without using an attempt.
+       */
+      readonly hostPause?: { readonly host: string; readonly retryAfterMs: number | null };
+    }
   | { readonly kind: "BLOCKED"; readonly reason: ContentBlockReason; readonly detail?: string }
   | { readonly kind: "IDENTITY_CONFLICT"; readonly reason: string }
   | {
@@ -168,6 +188,8 @@ export interface PostingFetcherDependencies {
   ) => Promise<SafeHttpResponse>;
   readonly resolveAddresses?: (hostname: string, signal: AbortSignal) => Promise<PublicAddress[]>;
   readonly now?: () => Date;
+  /** Hosts stopped for the run. Defaults to the process-wide breaker; tests pass their own. Cannot be switched off. */
+  readonly hostBreaker?: FetchHostBreaker;
   /** Test-only shortening hook. Callers cannot extend the production ceiling. */
   readonly totalTimeoutMs?: number;
   /**
@@ -195,6 +217,87 @@ export class LinkedInPostingUrlError extends UnsafePostingUrlError {
     super("The posting URL or a redirect leads to LinkedIn, which is never requested.");
     this.name = "LinkedInPostingUrlError";
   }
+}
+
+/** The read stopped before an email click-tracking request. An UnsafePostingUrlError, so every read stops on it. */
+export class EmailTrackingPostingUrlError extends UnsafePostingUrlError {
+  constructor() {
+    super("The posting URL or a redirect is an email click-tracking link, which is never requested.");
+    this.name = "EmailTrackingPostingUrlError";
+  }
+}
+
+/**
+ * The read stopped before a request to a host that refused or rate limited an earlier request in this process.
+ * Not an UnsafePostingUrlError: the link is fine, the host is only not asked again until the process ends.
+ */
+export class PostingHostStoppedError extends Error {
+  constructor(readonly host: string, readonly retryAfterMs: number | null) {
+    super(`Host ${host} is stopped for the rest of this run after it refused or rate limited a request; it was not requested.`);
+    this.name = "PostingHostStoppedError";
+  }
+}
+
+export interface StoppedPostingHost {
+  readonly host: string;
+  /** The answer that stopped the host: "HTTP 429", "HTTP 403" or "Retry-After". */
+  readonly cause: string;
+  /** Requests not made to the host since it was stopped. */
+  readonly requestsNotMade: number;
+}
+
+/**
+ * Stops asking a host for the rest of the process once it answers 429 or 403 or sends Retry-After (owner
+ * decision, 10 Dec). No retry with other headers, no user-agent change, no proxy: the host is simply not asked
+ * again. One per process by default (the stage worker's lanes share it); tests pass their own.
+ */
+export class FetchHostBreaker {
+  private readonly stopped = new Map<string, { cause: string; requestsNotMade: number; retryAfterMs: number | null }>();
+
+  private static key(hostname: string): string {
+    return hostname.toLowerCase().replace(/\.+$/, "");
+  }
+
+  stop(hostname: string, cause: string, retryAfterMs: number | null): void {
+    const key = FetchHostBreaker.key(hostname);
+    if (this.stopped.has(key)) return;
+    this.stopped.set(key, { cause, requestsNotMade: 0, retryAfterMs });
+    // Host name and cause only: no URL, no posting text.
+    console.warn(`[posting-fetch] host stopped for the rest of this run: ${key} (${cause})`);
+  }
+
+  /** Throws PostingHostStoppedError, and counts the request not made, when the host is stopped. */
+  assertNotStopped(hostname: string): void {
+    const key = FetchHostBreaker.key(hostname);
+    const entry = this.stopped.get(key);
+    if (!entry) return;
+    entry.requestsNotMade += 1;
+    throw new PostingHostStoppedError(key, entry.retryAfterMs);
+  }
+
+  isStopped(hostname: string): boolean {
+    return this.stopped.has(FetchHostBreaker.key(hostname));
+  }
+
+  snapshot(): StoppedPostingHost[] {
+    return [...this.stopped].map(([host, entry]) => ({ host, cause: entry.cause, requestsNotMade: entry.requestsNotMade }));
+  }
+
+  reset(): void {
+    this.stopped.clear();
+  }
+}
+
+const processHostBreaker = new FetchHostBreaker();
+
+/** Hosts stopped in this process and the requests not made to each; for the run summary. */
+export function stoppedPostingHosts(): StoppedPostingHost[] {
+  return processHostBreaker.snapshot();
+}
+
+/** Test-only: forgets the hosts the process-wide breaker stopped. */
+export function resetProcessHostBreakerForTests(): void {
+  processHostBreaker.reset();
 }
 
 export function normalizeIdentity(value: string): string {
@@ -334,15 +437,36 @@ function awaitWithAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<
   });
 }
 
-async function waitForProductionHostSlot(hostname: string, signal: AbortSignal): Promise<void> {
-  const now = Date.now();
-  for (const [host, nextAt] of hostNextRequestAt) {
-    if (nextAt <= now) hostNextRequestAt.delete(host);
+/** The pacing slot key and the minimum gap between two requests for a host. */
+function hostPacing(hostname: string): { key: string; intervalMs: number } {
+  const host = hostname.toLowerCase().replace(/\.+$/, "");
+  // MyCareersFuture and its subdomains share one slot, so the 3 seconds hold for the site and not per subdomain.
+  if (aggregatorHostOf(host) === MYCAREERSFUTURE_HOST) {
+    return { key: MYCAREERSFUTURE_HOST, intervalMs: MYCAREERSFUTURE_REQUEST_INTERVAL_MS };
   }
-  const key = hostname.toLowerCase();
-  const availableAt = Math.max(now, hostNextRequestAt.get(key) ?? now);
-  hostNextRequestAt.set(key, availableAt + PRODUCTION_HOST_REQUEST_INTERVAL_MS);
-  const waitMs = availableAt - now;
+  return { key: host, intervalMs: PRODUCTION_HOST_REQUEST_INTERVAL_MS };
+}
+
+/**
+ * Reserves the next request slot for a host and returns how long to wait for it. Synchronous, so the worker's
+ * lanes, which share this module's slot map, never get the same slot. `slots` is a test seam.
+ */
+export function reserveHostRequestSlot(
+  hostname: string,
+  now: number = Date.now(),
+  slots: Map<string, number> = hostNextRequestAt,
+): number {
+  for (const [host, nextAt] of slots) {
+    if (nextAt <= now) slots.delete(host);
+  }
+  const { key, intervalMs } = hostPacing(hostname);
+  const availableAt = Math.max(now, slots.get(key) ?? now);
+  slots.set(key, availableAt + intervalMs);
+  return availableAt - now;
+}
+
+async function waitForProductionHostSlot(hostname: string, signal: AbortSignal): Promise<void> {
+  const waitMs = reserveHostRequestSlot(hostname);
   if (waitMs <= 0) return;
   await new Promise<void>((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -496,6 +620,15 @@ async function requestOnce(
   });
 }
 
+/** Stops the host for the rest of the run on a 429, a 403 or a Retry-After header. Nothing else stops a host. */
+function stopHostOnRefusal(breaker: FetchHostBreaker, hostname: string, response: SafeHttpResponse, now: Date): void {
+  const retryAt = retryAfter(response.headers, now);
+  const retryAfterMs = retryAt ? Math.max(0, new Date(retryAt).getTime() - now.getTime()) : null;
+  if (response.status === 429) breaker.stop(hostname, "HTTP 429", retryAfterMs);
+  else if (response.status === 403) breaker.stop(hostname, "HTTP 403", retryAfterMs);
+  else if (header(response.headers, "retry-after") !== null) breaker.stop(hostname, "Retry-After", retryAfterMs);
+}
+
 /**
  * Fetches a public HTTP(S) URL with the posting fetcher's SSRF, redirect, timeout and size
  * protections. `maxBytes` is raised only for known public ATS JSON APIs whose board listings
@@ -509,6 +642,7 @@ export async function fetchSafe(
 ): Promise<{ response: SafeHttpResponse; redirects: string[] }> {
   const resolver = dependencies.resolveAddresses ?? resolvePublicAddresses;
   const fetchOnce = dependencies.fetchOnce ?? requestOnce;
+  const breaker = dependencies.hostBreaker ?? processHostBreaker;
   let current = parseHttpUrl(decodeTrackingWrapper(input));
   const redirects: string[] = [];
   const totalTimeoutMs = Math.min(MAX_TOTAL_TIME_MS, Math.max(1, dependencies.totalTimeoutMs ?? MAX_TOTAL_TIME_MS));
@@ -523,6 +657,10 @@ export async function fetchSafe(
       }
       // Not a dependency: no caller can switch it off.
       if (isLinkedInUrl(current)) throw new LinkedInPostingUrlError();
+      // Nor is an email click-tracking link, on the first hop or on any redirect hop.
+      if (isEmailTrackingUrl(current)) throw new EmailTrackingPostingUrlError();
+      // A host that refused or rate limited an earlier request in this run is not asked again.
+      breaker.assertNotStopped(current.hostname);
       if (dependencies.beforeRequest) {
         clearTimeout(deadlineTimer);
         const pausedAt = Date.now();
@@ -549,6 +687,7 @@ export async function fetchSafe(
         controller.signal,
       );
       dependencies.onResponse?.(current, response);
+      stopHostOnRefusal(breaker, current.hostname, response, now);
       if (response.body.byteLength > maxBytes) throw new Error(bodyLimitMessage(maxBytes));
       if (![301, 302, 303, 307, 308].includes(response.status)) {
         return { response, redirects };
@@ -1437,6 +1576,21 @@ function parseEmployerHtml(
   }, evidence);
 }
 
+/** The outcome of a read that stopped on an error before or while requesting. Never a rejection of the posting. */
+function failureForFetchError(error: unknown): JobContentResult {
+  if (error instanceof LinkedInPostingUrlError) return { kind: "BLOCKED", reason: "LINKEDIN_NOT_REQUESTED" };
+  if (error instanceof EmailTrackingPostingUrlError) return { kind: "BLOCKED", reason: "TRACKING_LINK_NOT_REQUESTED" };
+  if (error instanceof UnsafePostingUrlError) return { kind: "BLOCKED", reason: "UNSAFE_REDIRECT" };
+  if (error instanceof PostingHostStoppedError) {
+    return {
+      kind: "RETRYABLE_FAILURE",
+      reason: error.message,
+      hostPause: { host: error.host, retryAfterMs: error.retryAfterMs },
+    };
+  }
+  return { kind: "RETRYABLE_FAILURE", reason: error instanceof Error ? error.message : String(error) };
+}
+
 export function failureForStatus(response: SafeHttpResponse, evidence: PostingSourceEvidence, now: Date): JobContentResult | null {
   if (response.status === 401) return { kind: "BLOCKED", reason: "AUTH_REQUIRED" };
   if (response.status === 403) {
@@ -1447,7 +1601,17 @@ export function failureForStatus(response: SafeHttpResponse, evidence: PostingSo
     return { kind: "UNAVAILABLE", reason: "The exact posting URL returned HTTP " + response.status + ".", evidence };
   }
   if (response.status === 429) {
-    return { kind: "RETRYABLE_FAILURE", reason: "Posting provider rate limited the request.", retryAfter: retryAfter(response.headers, now) };
+    const retryAt = retryAfter(response.headers, now);
+    return {
+      kind: "RETRYABLE_FAILURE",
+      reason: "Posting provider rate limited the request.",
+      retryAfter: retryAt,
+      // fetchSafe has stopped the host for the rest of the run; the task waits without using an attempt.
+      hostPause: {
+        host: new URL(response.url).hostname.toLowerCase(),
+        retryAfterMs: retryAt ? Math.max(0, new Date(retryAt).getTime() - now.getTime()) : null,
+      },
+    };
   }
   if (response.status >= 500 || response.status === 408) {
     return { kind: "RETRYABLE_FAILURE", reason: "Posting provider returned HTTP " + response.status + "." };
@@ -1647,11 +1811,7 @@ async function fetchJobContentDirect(
       fetched = await fetchSafe(atsAddress?.apiUrl ?? requestedUrl, dependencies, now);
     }
   } catch (error) {
-    if (error instanceof LinkedInPostingUrlError) return { kind: "BLOCKED", reason: "LINKEDIN_NOT_REQUESTED" };
-    if (error instanceof UnsafePostingUrlError) {
-      return { kind: "BLOCKED", reason: "UNSAFE_REDIRECT" };
-    }
-    return { kind: "RETRYABLE_FAILURE", reason: error instanceof Error ? error.message : String(error) };
+    return failureForFetchError(error);
   }
 
   const { response, redirects } = fetched;
@@ -1686,9 +1846,7 @@ async function fetchJobContentDirect(
     try {
       apiFetched = await fetchSafe(apiUrl.toString(), dependencies, now);
     } catch (error) {
-      if (error instanceof LinkedInPostingUrlError) return { kind: "BLOCKED", reason: "LINKEDIN_NOT_REQUESTED" };
-      if (error instanceof UnsafePostingUrlError) return { kind: "BLOCKED", reason: "UNSAFE_REDIRECT" };
-      return { kind: "RETRYABLE_FAILURE", reason: error instanceof Error ? error.message : String(error) };
+      return failureForFetchError(error);
     }
     const apiEvidence = postingEvidence(requestedUrl, apiFetched.response, [...redirects, ...apiFetched.redirects], now);
     const apiFailure = failureForStatus(apiFetched.response, apiEvidence, now);
