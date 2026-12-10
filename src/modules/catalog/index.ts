@@ -11,3 +11,22 @@ export {
 } from "./handlers/jobLead.js";
 export { isClosingDatePassedJobVersion, listClosingDatePassedJobIds } from "./handlers/closingDate.js";
 export { normalizeJobIdentity, type JobIdentityNames } from "./domain/jobIdentity.js";
+export {
+  DEFAULT_OWNER_HOLD_DAYS,
+  MAX_OWNER_HOLD_DAYS,
+  OWNER_HOLD_TYPE,
+  OwnerHoldInputError,
+  decideOwnerHoldAction,
+  isUuid,
+  parseHoldDays,
+  parseHoldReason,
+  parseJobIdList,
+  type OwnerHoldAction,
+  type OwnerHoldFacts,
+} from "./domain/ownerHolds.js";
+export {
+  placeOwnerHolds,
+  reportOwnerHolds,
+  type OwnerHoldReport,
+  type OwnerHoldReportRow,
+} from "./handlers/ownerHolds.js";

@@ -45,7 +45,7 @@ STATUS_DEFINITIONS = (
             "residency, employment type, office days or travel) — a deterministic check with "
             "stored reason codes. It is permanent for that posting version and the daily "
             "archive run archives it the day it is rejected (jobs you saved on LinkedIn or "
-            "MyCareersFuture, or are applying to, are kept)."
+            "MyCareersFuture, are applying to, or have put on hold, are kept)."
         ),
     ),
     (
