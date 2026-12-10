@@ -294,6 +294,7 @@ After the stages:
 | Advisory evaluation of queued jobs, behind the owner's AI switch | `scripts/evaluate_queue.ts` | `evaluation` |
 | Ranking of Apply Now jobs into Top 10 Ready | `scripts/materialize_application_rankings.ts`, `src/services/applicationRankingMaterializer.ts` | `decision` |
 | Archiving of rejected and aged jobs | `scripts/archive_jobs.ts`, `src/services/jobArchive.ts` | `catalog` |
+| Holds on an owner's list of jobs against archiving | `scripts/hold_jobs_from_list.ts`, `src/modules/catalog/`, `src/app/ownerArchiveHolds/` | `catalog` |
 
 ### Ranking composite (policy version 5.5.0, migration 122)
 
@@ -359,6 +360,21 @@ Worked example: fit 80, coverage 60, evidence 70, lane 100 gives (80 x 37.5 + 60
 - **Gate version refresh.** `--plan` prints the number of live jobs due for the gate version refresh (latest gate decision older than `GATE_VERSION`, complete posting, no gate task in flight; `countJobsDueForGateVersionRefresh`, `src/platform/persistence/decision/rescoreRun.ts`), so the owner sees how many stored gate results a version bump will re-gate before an apply.
 - **Preflight** (read only; `--plan`, the default, does only this): applied migrations equal the checkout's, one active non-fallback embedding space, every profile fact the matcher compares is embedded, and the active preference revisions are those given.
 - **Stop rules**, compared with the state before the first pass (kept in the log folder, so a resumed run compares with the same state): a new dead letter, more `PROCESSING_ERROR` jobs, a saved or rated-yes job newly hard-rejected, or that left `PASS` for `NEEDS_VERIFICATION`, and not in the owner's private list, a requirement score lost without a hard reject, a zero check leaving zero (`terminal_outcome_conflict` excepted), provider-task failures (3 or more and over 5 percent), a blocked request, a pass without a worker summary, unreadable state or branch, and counts unchanged for 3 passes while tasks are claimed. **Drained with jobs waiting on content:** when the counts are unchanged for 2 passes, nothing of the run's stages is pending, and every task the last pass claimed went back to waiting (none completed or failed), the run reads what those tasks wait for; if it is job content only (`blocked_on` `JOB_CONTENT`), the run ends `DRAINED` and says `drained; N jobs waiting on content`, with `waiting_on_content` (jobs, tasks) in the report. Any other wait keeps the no-progress stop. A `STOP` file in the log folder pauses between passes.
+
+### Owner archive holds (a command, not a stage)
+
+`scripts/hold_jobs_from_list.ts` (`npm run archive:hold-list`) places a `USER_PRESERVE` hold in `job_archive_holds` on each job in a private list of canonical job ids (a JSON array of UUIDs kept outside the repository, for example the jobs the owner rated "yes"). The engine stores no ratings; the daily archive run already skips a job with an active hold (`released_at IS NULL AND expires_at > now`), so this is the only change. It adds no stage, state or table and writes no `canonical_jobs` column (it locks the listed rows with `FOR UPDATE` and changes none).
+
+| Part | Where |
+|---|---|
+| Rules (pure): list, reason and days checks, one action per job | `src/modules/catalog/domain/ownerHolds.ts` |
+| Use cases: report (read only), place holds (one transaction) | `src/modules/catalog/handlers/ownerHolds.ts` |
+| Wiring: arguments, list file, target choice, session | `src/app/ownerArchiveHolds/` |
+| Queries | `src/platform/persistence/catalog/archiveHolds.ts` |
+
+- **Target** as for the stale embedding space command: `--target replay` or `--target production --confirm-production --expect-branch=<production branch id>`; `--workspace=<uuid>` is required and is the production workspace confirmation. The branch is compared before anything is read.
+- **Dry run by default**, in a read-only transaction that is rolled back. It prints per id: whether the job exists in the workspace, its processing state, whether it is archived, whether an active hold exists (and until when), and the action (`CREATE_HOLD`, `SKIP_ALREADY_HELD`, `SKIP_ARCHIVED`, `UNKNOWN_ID`). Ids and counts only, never a title or posting text. An unknown id gives exit code 1, because `--apply` would refuse.
+- **`--apply`** creates one hold for each job that exists, is not archived and has no active `USER_PRESERVE` hold, in one transaction, with `--reason` (required) and `--days` (default 365, at most 730). Any unknown id (or an id of another workspace) refuses the whole run with nothing written. An archived job is skipped and counted; restore it first. A re-run creates nothing new. Expiry is the database clock plus the days; a hold is not renewed by a re-run, so run again after it expires.
 
 ### Stale embedding space (a command, not a stage)
 
@@ -562,7 +578,7 @@ All four stop when the repository variable `WORKFLOW_KILL_SWITCH` is `true`.
 
 ## 14. As built
 
-Most of the code predates the target layout. `src/platform/` holds the `config`, `llm` and `security` (so far the LinkedIn request guard; the rest of that part is still in `src/security/`) parts and the `catalog`, `decision` and `evaluation` repositories; `src/modules/evaluation/` holds the owner's AI switch, the first domain module, and `src/modules/catalog/` holds the lead questions and the employer and location comparison used to recognise one posting under two records. `src/modules/decision/` with its repository holds the rule for the stored result of a job that waits for a re-match, the record of when the wait began, and the review lists (section 9), whose wiring is the first file under `src/app/`. `src/modules/matching/` with its repository holds only the stale embedding space command (section 9); the matcher and the embedding code are still in `src/pipeline/` and `src/embeddings/`. Nothing lives under `src/interfaces/` yet.
+Most of the code predates the target layout. `src/platform/` holds the `config`, `llm` and `security` (so far the LinkedIn request guard; the rest of that part is still in `src/security/`) parts and the `catalog`, `decision` and `evaluation` repositories; `src/modules/evaluation/` holds the owner's AI switch, the first domain module, and `src/modules/catalog/` holds the lead questions, the employer and location comparison used to recognise one posting under two records, and the owner archive holds command (section 9). `src/modules/decision/` with its repository holds the rule for the stored result of a job that waits for a re-match, the record of when the wait began, and the review lists (section 9), whose wiring is the first file under `src/app/`. `src/modules/matching/` with its repository holds only the stale embedding space command (section 9); the matcher and the embedding code are still in `src/pipeline/` and `src/embeddings/`. Nothing lives under `src/interfaces/` yet.
 
 | Area today | Holds | Goes to |
 |---|---|---|
