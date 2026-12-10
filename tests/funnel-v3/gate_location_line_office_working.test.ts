@@ -135,7 +135,8 @@ describe("Bug B: the location header line establishes the job location", () => {
     expect(result.status).toBe("HARD_REJECT");
     expect(result.rejection_codes).toEqual(["GATE_JOB_LOCATION_MISMATCH"]);
     expect(result.workability_facts.location_restriction).toBe("CHINA");
-    expect(result.evidence_quotes).toContain('Job location from the posting: "Job Location: Guangzhou, CHN"');
+    // gate-2026-12.3: the evidence is the posting line that holds the location, not a rule label.
+    expect(result.evidence_quotes).toEqual(["Requisition Number: 240117 Job Location: Guangzhou, CHN Global Grade: D Work Type: Hybrid Working Employment Type: Permanent"]);
   });
 
   it.each([
@@ -312,6 +313,6 @@ describe("Bug A: each gate verification names its own open fact", () => {
   });
 
   it("keeps these semantics in the current gate version", () => {
-    expect(GATE_VERSION).toBe("gate-2026-12.2");
+    expect(GATE_VERSION).toBe("gate-2026-12.3");
   });
 });

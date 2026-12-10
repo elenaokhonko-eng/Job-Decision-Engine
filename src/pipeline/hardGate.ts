@@ -14,6 +14,7 @@ import {
 } from "../services/criteria.js";
 import { findOnsiteException } from "./onsiteExceptions.js";
 import { enforcePostingQuote } from "./postingQuoteRule.js";
+import { compensationEvidence, employerNameEvidence, narrowRejectEvidence, NON_POSTING_BASIS_PREFIX, type EvidenceReplacements } from "./gateEvidenceQuote.js";
 import {
   GATE_ON_CALL_REQUIRED,
   GATE_SHIFT_WORK_REQUIRED,
@@ -235,6 +236,12 @@ export function applyPersistedRequirementGates(
   policy: WorkabilityPolicy = loadWorkabilityPolicy(),
   answerContext?: VerificationAnswerContext | null,
   stage3Preferences?: Stage3PolicyPreferences,
+  /**
+   * Filled by the rules whose evidence line is the whole description (employer exclusion, compensation floor): the line they return
+   * (so the posting-quote rule judges it as before) mapped to the lines that replace it once the result is a confirmed rejection
+   * (gate-2026-12.3, narrowRejectEvidence).
+   */
+  evidenceReplacements?: EvidenceReplacements,
 ): GateResult {
   const effectivePolicy = applyVerificationAnswerOverrides(policy, answerContext);
   const officeDaysAnswerUnknown = isVerificationAnswerProvided(
@@ -293,9 +300,16 @@ export function applyPersistedRequirementGates(
       stage3Preferences?.watchlist
     );
     if (exclusion.is_excluded) {
+      const evidenceLine = job.description || exclusion.reason || `Employer name: ${job.company_name}`;
+      // The trigger of a name-list match is the employer name; of a staffing-model match, its posting sentence(s), or a marked basis.
+      evidenceReplacements?.set(evidenceLine, exclusion.matched_model
+        ? (exclusion.evidence_quotes && exclusion.evidence_quotes.length > 0
+          ? exclusion.evidence_quotes
+          : [`${NON_POSTING_BASIS_PREFIX}${exclusion.reason ?? "staffing model excluded"}`])
+        : [employerNameEvidence(job.company_name)]);
       return makeReject(
         [exclusion.rejection_code || 'GATE_EXCLUDED_EMPLOYER'],
-        [job.description || exclusion.reason || `Employer name: ${job.company_name}`]
+        [evidenceLine]
       );
     }
   }
@@ -330,9 +344,16 @@ export function applyPersistedRequirementGates(
       stage3Preferences?.compensation
     );
     if (compensation.is_hard_reject) {
+      const evidenceLine = job.description || compensation.evidence;
+      evidenceReplacements?.set(evidenceLine, compensationEvidence({
+        description: job.description,
+        compensationRaw: job.compensation_raw,
+        amounts: [compensationInput.salary_min, compensationInput.salary_max],
+        ruleEvidence: compensation.evidence,
+      }));
       return makeReject(
         [compensation.rejection_code || 'COMPENSATION_BELOW_USER_FLOOR'],
-        [job.description || compensation.evidence]
+        [evidenceLine]
       );
     }
   }
@@ -862,6 +883,7 @@ export function evaluateHardGatesForJob(input: {
       ? `${description}\n\n---\nExtracted requirements:\n${requirementHints}`
       : description,
   } as any, policy, answerContext);
+  const evidenceReplacements: EvidenceReplacements = new Map();
   const persistedGateResult = applyPersistedRequirementGates(
     {
       title: job.title,
@@ -880,6 +902,7 @@ export function evaluateHardGatesForJob(input: {
     policy,
     answerContext,
     stage3Preferences,
+    evidenceReplacements,
   );
   const exactProfileGateResult = applyExactProfileGates(requirements, profileFacts, answerContext);
   const remoteTerritoryGateResult = applyRemoteTerritoryGate({
@@ -890,13 +913,25 @@ export function evaluateHardGatesForJob(input: {
   }, territoryScope);
   // Central rule (gate-2026-12.1): a rejection must quote the posting, never the engine's own policy sentence.
   const postingCorpus = [job.title, job.company_name, job.location, job.source_location_raw, description, requirementHints].filter(Boolean).join("\n");
+  const confirmedLines = confirmed.applied.map(confirmedFactEvidenceQuote);
+  // The posting-quote rule decides first, on the lines the rules produced; the evidence of a rejection that stands is then narrowed
+  // to its one posting sentence per trigger (gate-2026-12.3). Narrowing never changes a status, a code or a fact.
+  const enforced = enforcePostingQuote(
+    combineGateResults([globalGateResult, persistedGateResult, exactProfileGateResult, remoteTerritoryGateResult]),
+    postingCorpus,
+    // A recorded user confirmation (any source type) is evidence of its own, not a posting quote: only the exact lines built from the applied facts count.
+    confirmedLines,
+  );
   return withConfirmedFactEvidence(
-    enforcePostingQuote(
-      combineGateResults([globalGateResult, persistedGateResult, exactProfileGateResult, remoteTerritoryGateResult]),
-      postingCorpus,
-      // A recorded user confirmation (any source type) is evidence of its own, not a posting quote: only the exact lines built from the applied facts count.
-      confirmed.applied.map(confirmedFactEvidenceQuote),
-    ),
+    narrowRejectEvidence(enforced, {
+      title: job.title,
+      company: job.company_name,
+      locations: [job.location, job.source_location_raw].filter((value): value is string => Boolean(value)),
+      description,
+      hints: requirementHints,
+      replacements: evidenceReplacements,
+      keepLines: confirmedLines,
+    }),
     confirmed,
   );
 }
