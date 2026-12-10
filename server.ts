@@ -7,6 +7,7 @@ import { createApiV2Router } from "./src/api/v2/router.ts";
 import { isGeminiConfigured } from "./src/services/geminiConfig.ts";
 import { apiAuthMiddleware } from "./src/api/v2/auth.ts";
 import { legacyApiGateMiddleware } from "./src/api/legacy/access.ts";
+import { resolveListenHost } from "./src/api/listenHost.ts";
 
 // Load environment variables
 dotenv.config();
@@ -150,8 +151,11 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`[Job Decision Engine Backend] Server running on http://0.0.0.0:${PORT}`);
+  // Development binds to loopback only (no token is required outside production).
+  // Production keeps its all-interfaces default; API_HOST or HOST overrides either.
+  const host = resolveListenHost(process.env);
+  app.listen(PORT, host, () => {
+    console.log(`[Job Decision Engine Backend] Server running on http://${host}:${PORT}`);
     if (!isGeminiConfigured()) {
       console.warn("⚠️  [WARNING]: Gemini is not configured (GEMINI_API_KEY, or GEMINI_BACKEND=vertex with GOOGLE_CLOUD_PROJECT). Real-time evaluation requests will fail until configured in Settings.");
     }
