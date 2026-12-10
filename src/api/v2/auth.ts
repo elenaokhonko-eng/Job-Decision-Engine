@@ -13,9 +13,13 @@ function safeEqual(a: string, b: string): boolean {
 function bearerFromAuthorizationHeader(value: string | undefined): string | null {
   const raw = String(value || "").trim();
   if (!raw) return null;
-  const match = raw.match(/^Bearer\s+(.+)$/i);
-  if (!match) return null;
-  return match[1].trim();
+  // Parsed without a backtracking regex: `\s+(.+)` overlaps on whitespace runs.
+  const scheme = "bearer";
+  if (raw.length <= scheme.length || raw.slice(0, scheme.length).toLowerCase() !== scheme) return null;
+  const rest = raw.slice(scheme.length);
+  if (!/^\s/.test(rest)) return null;
+  const token = rest.trim();
+  return token ? token : null;
 }
 
 export function apiAuthMiddleware(): express.RequestHandler {

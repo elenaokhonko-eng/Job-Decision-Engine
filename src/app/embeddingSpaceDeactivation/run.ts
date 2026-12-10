@@ -84,7 +84,7 @@ export function parseArguments(argv: readonly string[]): Arguments {
   };
 }
 
-function chooseDatabase(args: Arguments, env: Readonly<Record<string, string | undefined>>): { url: string; resolved: ResolvedMigrationTarget } {
+export function chooseDatabase(args: Arguments, env: Readonly<Record<string, string | undefined>>): { url: string; resolved: ResolvedMigrationTarget } {
   const resolved = resolveMigrationTarget(
     [
       `--target=${args.target ?? ""}`,

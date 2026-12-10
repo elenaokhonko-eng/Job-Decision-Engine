@@ -1,5 +1,5 @@
 /**
- * Which links a manual availability check must never request: LinkedIn, the job aggregators of
+ * Which links a manual availability check must never request: LinkedIn, email click-tracking hosts, the job aggregators of
  * aggregatorHosts.ts, and the job-board feeds of the source manifests (kind json_api or rss).
  * A wrapper or redirect link that carries such a URL counts as that URL.
  */
@@ -11,9 +11,9 @@ import { SourcePluginSchema } from "../contracts/index.js";
 import { aggregatorHostOf } from "./aggregatorHosts.js";
 import { unwrapForClassification } from "./emailAlertExtractor.js";
 import { postingRequestUrl } from "./jobContentFetcher.js";
-import { isLinkedInHostname } from "../platform/security/index.js";
+import { isEmailTrackingHostname, isLinkedInHostname } from "../platform/security/index.js";
 
-export type BlockedLinkReason = "LINKEDIN_LINK" | "AGGREGATOR_LINK" | "JOB_BOARD_LINK";
+export type BlockedLinkReason = "LINKEDIN_LINK" | "TRACKING_LINK" | "AGGREGATOR_LINK" | "JOB_BOARD_LINK";
 
 const JOB_BOARD_KINDS = new Set(["json_api", "rss"]);
 
@@ -40,6 +40,7 @@ export async function loadJobBoardHosts(directory = path.resolve(process.cwd(), 
 function hostReason(hostname: string, jobBoardHosts: readonly string[]): BlockedLinkReason | null {
   const host = bareHost(hostname);
   if (isLinkedInHostname(host)) return "LINKEDIN_LINK";
+  if (isEmailTrackingHostname(host)) return "TRACKING_LINK";
   if (aggregatorHostOf(host) !== null || COUNTRY_VARIANT_AGGREGATOR.test(host)) return "AGGREGATOR_LINK";
   return jobBoardHosts.some((board) => onDomain(host, board)) ? "JOB_BOARD_LINK" : null;
 }
@@ -72,12 +73,14 @@ export function blockedLinkReason(link: string, jobBoardHosts: readonly string[]
       continue;
     }
     const direct = hostReason(url.hostname, jobBoardHosts);
-    if (direct !== null) return direct;
+    // A tracking host that carries a LinkedIn link is reported as LinkedIn, as before.
+    if (direct !== null && direct !== "TRACKING_LINK") return direct;
     const carried = percentDecoded(`${url.pathname}${url.search}${url.hash}`);
     for (const match of carried.matchAll(CARRIED_URL)) {
       const reason = hostReason(match[1]!, jobBoardHosts);
       if (reason !== null) return reason;
     }
+    if (direct !== null) return direct;
   }
   return null;
 }

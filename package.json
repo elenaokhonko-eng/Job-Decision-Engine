@@ -8,6 +8,7 @@
   "main": "desktop/electron/main.cjs",
   "scripts": {
     "dev": "tsx server.ts",
+    "archive:hold-list": "tsx scripts/hold_jobs_from_list.ts",
     "build": "npm run desktop:build:backend && vite build",
     "preview": "vite preview",
     "desktop:web": "npm run dev",

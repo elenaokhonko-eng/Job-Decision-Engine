@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import {
   fetchJobContent,
   type ExpectedPostingIdentity,
   type PostingFetcherDependencies,
   type SafeHttpResponse,
+  resetProcessHostBreakerForTests,
 } from "../../ingestion/jobContentFetcher.js";
 import {
   InMemoryEmployerBoardResolutionCache,
@@ -15,6 +16,9 @@ import {
   type KnownEmployerBoard,
 } from "../../ingestion/employerBoardLookup.js";
 import type { LinkedInJobDetail, SearchApiCallResult } from "../../ingestion/searchApi/searchApiClient.js";
+
+// The host breaker is per process; each test starts with no host stopped.
+beforeEach(() => resetProcessHostBreakerForTests());
 
 // Synthetic employers, titles and descriptions only.
 const NOW = new Date("2026-11-07T06:00:00.000Z");

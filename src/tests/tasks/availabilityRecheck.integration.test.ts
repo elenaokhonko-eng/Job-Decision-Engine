@@ -1,11 +1,11 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 
 import pg from "pg";
 
 import { runMigrations } from "../../db/migrate.js";
 import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
-import { fetchJobContent, type JobContentResult } from "../../ingestion/jobContentFetcher.js";
+import { fetchJobContent, resetProcessHostBreakerForTests, type JobContentResult } from "../../ingestion/jobContentFetcher.js";
 import { refreshCanonicalJobSourceEvidence } from "../../ingestion/sourceEvidenceRefresh.js";
 import { generateContentHash } from "../../services/criteria.js";
 import { buildJobSourceEvidence } from "../../ingestion/jobSourceEvidence.js";
@@ -259,6 +259,7 @@ describe("pure mappings", () => {
 });
 
 describe.skipIf(skipReal)("RECHECK_AVAILABILITY (PostgreSQL)", () => {
+  beforeEach(() => resetProcessHostBreakerForTests());
   beforeAll(async () => {
     pool = new pg.Pool(pgConnectionConfig(databaseUrl));
     client = await pool.connect();
@@ -356,6 +357,8 @@ describe.skipIf(skipReal)("RECHECK_AVAILABILITY (PostgreSQL)", () => {
     ["LinkedIn", "https://www.linkedin.com/jobs/view/4900000101"],
     ["MyCareersFuture", "https://www.mycareersfuture.gov.sg/job/information-technology/synthetic-0000"],
     ["a wrapped LinkedIn link", "https://www.google.com/url?q=https%3A%2F%2Fsg.linkedin.com%2Fjobs%2Fview%2F1"],
+    ["an email tracking link", "https://0123abcd.r.ap-southeast-1.awstrack.me/L0/synthetic"],
+    ["a wrapped email tracking link", "https://www.google.com/url?q=https%3A%2F%2Fclick.synthetic.list-manage.com%2Ftrack%2Fclick%3Fu%3D1"],
   ])("%s is never queued and never requested, and counts as no failed read", async (_label, link) => {
     const job = await createJob({ windowEndedDaysAgo: 2, pluginKey: "manual_import", sourceName: "MANUAL_IMPORT" });
     await db().query(`UPDATE raw_job_observations SET source_url = $2, canonical_apply_url = $2 WHERE id = $1`, [job.observationId, link]);
@@ -390,6 +393,21 @@ describe.skipIf(skipReal)("RECHECK_AVAILABILITY (PostgreSQL)", () => {
     expect(result).toEqual({ status: "SKIPPED", reason: "LINK_NOT_READ" });
     expect(requested).toEqual([link]);
     expect(await events(job)).toEqual([]);
+  });
+
+  it("a link the fetcher itself refuses (tracking, LinkedIn) counts as no failed read, never as cannot-tell", async () => {
+    for (const reason of ["TRACKING_LINK_NOT_REQUESTED", "LINKEDIN_NOT_REQUESTED"] as const) {
+      const job = await createJob({ windowEndedDaysAgo: 2, pluginKey: "manual_import", sourceName: "MANUAL_IMPORT" });
+      const link = `https://careers.example.com/jobs/${job.observationId}`;
+      await db().query(`UPDATE raw_job_observations SET source_url = $2, canonical_apply_url = $2 WHERE id = $1`, [job.observationId, link]);
+      const result = await runAvailabilityRecheck(db(), ctx(), payload(job), null, deps({
+        now: new Date(),
+        fetchJobContent: async () => ({ kind: "BLOCKED", reason }),
+      }));
+      expect(result, reason).toEqual({ status: "SKIPPED", reason: "LINK_NOT_READ" });
+      expect(await events(job)).toEqual([]);
+      expect((await archiveInfo(job)).archived).toBe(false);
+    }
   });
 
   it("a LinkedIn job is never requested and never archived, however long it stays unread", async () => {

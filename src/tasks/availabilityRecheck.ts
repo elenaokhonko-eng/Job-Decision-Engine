@@ -843,6 +843,10 @@ async function readOnce(
   );
   // A redirect led to a link that is never requested: nothing was learned, and nothing counts as a failed read.
   if (refused) return "LINK_NOT_READ";
+  // The fetcher itself refused LinkedIn or an email click-tracking link: also not read, never cannot-tell.
+  if (result.kind === "BLOCKED" && (result.reason === "TRACKING_LINK_NOT_REQUESTED" || result.reason === "LINKEDIN_NOT_REQUESTED")) {
+    return "LINK_NOT_READ";
+  }
   return {
     readKind: "PAGE",
     outcome: outcomeFromPageRead(result),

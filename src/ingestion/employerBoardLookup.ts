@@ -25,6 +25,7 @@ import type pg from "pg";
 import { MAX_SOURCE_RESPONSE_BYTES } from "./adapters/baseAdapter.js";
 import { isUnknownEmployerName } from "./postingIdentity.js";
 import {
+  PostingHostStoppedError,
   UnsafePostingUrlError,
   companyMatches,
   failureForStatus,
@@ -336,7 +337,12 @@ export interface EmployerBoardLookupOptions {
 }
 
 class LookupRetryable extends Error {
-  constructor(message: string, readonly retryAfter?: string) {
+  constructor(
+    message: string,
+    readonly retryAfter?: string,
+    /** The host stopped for this run (see FetchHostBreaker); the task waits without using an attempt. */
+    readonly hostPause?: { readonly host: string; readonly retryAfterMs: number | null },
+  ) {
     super(message);
     this.name = "LookupRetryable";
   }
@@ -377,6 +383,9 @@ class LookupSession {
       fetched = await fetchSafe(url, this.dependencies, this.now, maxBytes);
     } catch (error) {
       if (error instanceof UnsafePostingUrlError) throw new LookupUnsafe(error.message);
+      if (error instanceof PostingHostStoppedError) {
+        throw new LookupRetryable(error.message, undefined, { host: error.host, retryAfterMs: error.retryAfterMs });
+      }
       throw new LookupRetryable(`Employer board request failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     const status = fetched.response.status;
@@ -384,7 +393,8 @@ class LookupSession {
     if (status >= 200 && status < 300) return fetched;
     const failure = failureForStatus(fetched.response, postingEvidence(url, fetched.response, fetched.redirects, this.now), this.now);
     const retryAfter = failure?.kind === "RETRYABLE_FAILURE" ? failure.retryAfter : undefined;
-    throw new LookupRetryable(`Employer board API returned HTTP ${status}.`, retryAfter);
+    const hostPause = failure?.kind === "RETRYABLE_FAILURE" ? failure.hostPause : undefined;
+    throw new LookupRetryable(`Employer board API returned HTTP ${status}.`, retryAfter, hostPause);
   }
 
   get requestCount(): number {
@@ -759,7 +769,12 @@ export function createEmployerBoardFallback(options: EmployerBoardLookupOptions)
     } catch (error) {
       if (error instanceof LookupUnsafe) return { kind: "BLOCKED", reason: "UNSAFE_REDIRECT", detail: error.message };
       if (error instanceof LookupRetryable) {
-        return { kind: "RETRYABLE_FAILURE", reason: error.message, ...(error.retryAfter ? { retryAfter: error.retryAfter } : {}) };
+        return {
+          kind: "RETRYABLE_FAILURE",
+          reason: error.message,
+          ...(error.retryAfter ? { retryAfter: error.retryAfter } : {}),
+          ...(error.hostPause ? { hostPause: error.hostPause } : {}),
+        };
       }
       throw error;
     }

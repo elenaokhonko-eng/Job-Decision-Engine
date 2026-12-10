@@ -1,7 +1,7 @@
 import pg from "pg";
 import dotenv from "dotenv";
 import { pgPoolConfig } from "./pgSsl.js";
-import { fetchRefusingLinkedIn, isLinkedInUrl } from "../platform/security/index.js";
+import { fetchRefusingLinkedIn, isEmailTrackingUrl, isLinkedInUrl } from "../platform/security/index.js";
 
 // Load environment variables
 dotenv.config();
@@ -41,6 +41,8 @@ export async function verifyUrlLive(url: string, bypassLiveCheck = false): Promi
 
   // LinkedIn is never requested: its links get the format check above only.
   if (isLinkedInUrl(url)) return true;
+  // An email click-tracking link is never requested either.
+  if (isEmailTrackingUrl(url)) return true;
 
   try {
     const response = await fetchRefusingLinkedIn(url, {
