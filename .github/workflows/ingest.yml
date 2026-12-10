@@ -25,8 +25,8 @@ jobs:
   gmail_ingestion:
     name: Ingest Gmail job alerts
     runs-on: ubuntu-latest
-    # Gmail stays off unless the repository variable GMAIL_INGEST_ENABLED is exactly "true".
-    # While it is unset or anything else, this job is skipped (ingest and parse do not run).
+    # Gmail stays off unless the repository variable GMAIL_INGEST_ENABLED is "true" (GitHub compares
+    # without regard to case, so TRUE also counts). While it is unset or anything else, this job is skipped (ingest and parse do not run).
     if: ${{ vars.GMAIL_INGEST_ENABLED == 'true' && github.ref == 'refs/heads/main' && (vars.WORKFLOW_KILL_SWITCH == '' || vars.WORKFLOW_KILL_SWITCH == 'false') && (vars.PILOT_MODE == '' || vars.PILOT_MODE == 'false') }}
     timeout-minutes: 20
     steps:

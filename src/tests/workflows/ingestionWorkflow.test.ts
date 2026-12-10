@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { load } from "js-yaml";
 import { describe, expect, it } from "vitest";
@@ -39,9 +39,9 @@ describe("discovery ingestion workflow", () => {
     };
     const SWITCH = "vars.GMAIL_INGEST_ENABLED == 'true'";
 
-    it("runs the Gmail job only when GMAIL_INGEST_ENABLED is exactly true and keeps the other guards", () => {
+    it("runs the Gmail job only when GMAIL_INGEST_ENABLED is true and keeps the other guards", () => {
       const gate = doc.jobs.gmail_ingestion.if ?? "";
-      expect(gate).toContain(SWITCH);
+      expect(topLevelAndTerms(gate)).toContain(SWITCH);
       expect(gate).toContain("vars.WORKFLOW_KILL_SWITCH");
       expect(gate).toContain("vars.PILOT_MODE");
       expect(gate).toContain("refs/heads/main");
@@ -66,9 +66,94 @@ describe("discovery ingestion workflow", () => {
         for (const step of job.steps) {
           if (!/ingest_gmail|parse_emails|cleanup_gmail/.test(step.run ?? "")) continue;
           const gated = jobName === "gmail_ingestion" ? (job.if ?? "") : (step.if ?? "");
-          expect(gated, `${jobName}: ${step.name}`).toContain(SWITCH);
+          expect(topLevelAndTerms(gated), `${jobName}: ${step.name}`).toContain(SWITCH);
         }
       }
     });
   });
+
+  describe("Gmail switch across every workflow", () => {
+    const SWITCH = "vars.GMAIL_INGEST_ENABLED == 'true'";
+    const GMAIL_SCRIPT = /ingest_gmail|parse_emails|email:parse|cleanup_gmail|delete_processed_emails/;
+    const GMAIL_SECRET = /GMAIL_OAUTH_/;
+    // A step that runs Gmail code only when a person starts it AND turns on its own explicit
+    // switch, and that is given no Gmail credentials, may skip the GMAIL_INGEST_ENABLED term.
+    // None exists today; add "<file>:<job>:<step name>" here with the reason if one is needed.
+    const EXEMPT = new Set<string>([]);
+
+    type Step = { name?: string; if?: string; run?: string; env?: unknown; with?: unknown };
+    type Job = { if?: string; env?: unknown; steps?: Step[] };
+    const dir = resolve(".github/workflows");
+    const files = readdirSync(dir).filter((f) => /\.ya?ml$/.test(f));
+
+    it("finds the workflow files", () => {
+      expect(files).toContain("ingest.yml");
+      expect(files).toContain("process_backlog.yml");
+    });
+
+    it("conditions every step or job that runs a Gmail script or receives Gmail secrets on the switch", () => {
+      const found: string[] = [];
+      for (const file of files) {
+        const doc = load(readFileSync(resolve(dir, file), "utf8")) as { jobs?: Record<string, Job> };
+        for (const [jobName, job] of Object.entries(doc.jobs ?? {})) {
+          const jobUsesGmail = GMAIL_SECRET.test(JSON.stringify(job.env ?? {}));
+          for (const step of job.steps ?? []) {
+            const stepText = JSON.stringify({ run: step.run, env: step.env, with: step.with });
+            const usesGmail = jobUsesGmail || GMAIL_SCRIPT.test(step.run ?? "") || GMAIL_SECRET.test(stepText);
+            if (!usesGmail) continue;
+            const id = `${file}:${jobName}:${step.name}`;
+            if (EXEMPT.has(id)) continue;
+            found.push(id);
+            const stepGated = topLevelAndTerms(step.if ?? "").includes(SWITCH);
+            const jobGated = topLevelAndTerms(job.if ?? "").includes(SWITCH);
+            expect(stepGated || jobGated, `${id} must be ANDed with ${SWITCH} at the top level`).toBe(true);
+          }
+        }
+      }
+      // Guards against the scan silently matching nothing.
+      expect(found.some((id) => id.startsWith("ingest.yml:"))).toBe(true);
+      expect(found.some((id) => id.startsWith("process_backlog.yml:") && id.endsWith("Reconcile terminal Gmail job alerts"))).toBe(true);
+    });
+
+    it("recognises only a top-level AND term, not one inside an OR or a group", () => {
+      expect(topLevelAndTerms("${{ always() && vars.GMAIL_INGEST_ENABLED == 'true' && x }}")).toContain(SWITCH);
+      expect(topLevelAndTerms("${{ a || vars.GMAIL_INGEST_ENABLED == 'true' }}")).not.toContain(SWITCH);
+      expect(topLevelAndTerms("${{ (x || vars.GMAIL_INGEST_ENABLED == 'true') && y }}")).not.toContain(SWITCH);
+      expect(topLevelAndTerms("${{ vars.GMAIL_INGEST_ENABLED == 'true' || y }}")).not.toContain(SWITCH);
+    });
+  });
 });
+
+/**
+ * Terms ANDed together at the top level of a GitHub expression. Returns [] when the top level
+ * contains an `||` (then no single term is required) so a switch inside an OR never counts.
+ * Parentheses and quoted strings are skipped when looking for the operators.
+ */
+function topLevelAndTerms(condition: string): string[] {
+  const expr = condition.trim().replace(/^\$\{\{/, "").replace(/\}\}$/, "").trim();
+  const terms: string[] = [];
+  let depth = 0;
+  let quote: string | null = null;
+  let current = "";
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (depth === 0 && expr.startsWith("||", i)) return [];
+    else if (depth === 0 && expr.startsWith("&&", i)) {
+      terms.push(current.trim());
+      current = "";
+      i++;
+      continue;
+    }
+    current += ch;
+  }
+  terms.push(current.trim());
+  return terms.filter(Boolean);
+}

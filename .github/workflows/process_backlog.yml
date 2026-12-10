@@ -190,8 +190,10 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: npx tsx scripts/reconcile_pipeline.ts --json > pipeline-reconciliation-after.json
 
+      # Gmail stays off unless the repository variable GMAIL_INGEST_ENABLED is "true" (any case).
+      # No later step reads this step's outcome or outputs, so skipping it changes nothing else.
       - name: Reconcile terminal Gmail job alerts
-        if: ${{ always() && steps.database_migrations.outcome == 'success' }}
+        if: ${{ always() && vars.GMAIL_INGEST_ENABLED == 'true' && steps.database_migrations.outcome == 'success' }}
         timeout-minutes: 20
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
