@@ -48,6 +48,8 @@ const SEPARATOR = new RegExp(
 const isWordChar = (char: string | undefined): boolean => char !== undefined && /[\p{L}\p{N}]/u.test(char);
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+const MAX_FRAGMENT_TOKENS = 500;
+
 interface Span { readonly start: number; readonly end: number }
 
 /** The sentence spans of a text: split after . ! ? and at line breaks, trimmed, empty spans dropped. */
@@ -73,6 +75,8 @@ function sentenceSpans(text: string): Span[] {
 function findFragment(text: string, fragment: string, cutStart = false, cutEnd = false): Span | null {
   const tokens = fragment.trim().split(/\s+/).filter(Boolean);
   if (tokens.join(" ").length < MIN_QUOTE_LENGTH) return null;
+  // A line of thousands of words is no one trigger, and one regex over all of them can throw: no fragment.
+  if (tokens.length > MAX_FRAGMENT_TOKENS) return null;
   const pattern = new RegExp(tokens.map(escapeRegExp).join("\\s+"), "gi");
   for (const match of text.matchAll(pattern)) {
     const start = match.index as number;

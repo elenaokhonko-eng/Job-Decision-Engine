@@ -153,6 +153,18 @@ describe("evidence invariants", () => {
     expect(output.evidence_quotes).toEqual(["whole description"]);
   });
 
+  it("a 5,000-word rule line does not throw and the rejection keeps evidence", () => {
+    const line = `Explicit restriction: ${"word ".repeat(5000)}end`;
+    const input: GateResult = {
+      passed: false, status: "HARD_REJECT", rejection_code: "GATE_ON_CALL_REQUIRED", rejection_codes: ["GATE_ON_CALL_REQUIRED"],
+      evidence_quotes: [line],
+      workability_facts: { office_days_min: null, office_days_max: null, travel_pct_max: null, employment_type: "UNKNOWN", location_restriction: null },
+    };
+    const output = narrowRejectEvidence(input, { title: "T", company: "C", locations: [], description: "word ".repeat(6000), hints: "" });
+    expect(output.status).toBe("HARD_REJECT");
+    expect(output.evidence_quotes.length).toBeGreaterThan(0);
+  });
+
   it("splits a 200 KB hostile posting of unterminated tags in linear time", () => {
     const hostile = `${"<p ".repeat(70_000)}You will join a regular on-call rotation for production incidents.${"<li ".repeat(1000)}`;
     const input: GateResult = {
