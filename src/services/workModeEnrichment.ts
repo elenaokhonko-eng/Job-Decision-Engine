@@ -11,7 +11,7 @@ import {
   isSingaporeLocatedJob,
   withoutNonOfferedWorkModes,
 } from "../pipeline/onsiteStatements.js";
-import { fetchRefusingLinkedIn, isLinkedInUrl, LinkedInRequestRefusedError } from "../platform/security/index.js";
+import { EmailTrackingRequestRefusedError, fetchRefusingLinkedIn, isLinkedInUrl, LinkedInRequestRefusedError } from "../platform/security/index.js";
 
 const EXTRACTOR_VERSION = "work_mode_enrichment_v1";
 const FETCH_TIMEOUT_MS = 15_000;
@@ -384,7 +384,7 @@ export async function fetchCanonicalWorkMode(sourceUrl: string | null): Promise<
     };
   } catch (error) {
     // A redirect into LinkedIn is not a failed read: the page was not requested.
-    const refused = error instanceof LinkedInRequestRefusedError;
+    const refused = error instanceof LinkedInRequestRefusedError || error instanceof EmailTrackingRequestRefusedError;
     return {
       workplace_type: "UNKNOWN",
       office_days_min: null,

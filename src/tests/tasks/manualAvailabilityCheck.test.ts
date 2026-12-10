@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import pg from "pg";
 
 import { blockedLinkReason, loadJobBoardHosts } from "../../ingestion/availabilityCheckLinks.js";
-import { fetchJobContent, postingRequestUrl } from "../../ingestion/jobContentFetcher.js";
+import { fetchJobContent, postingRequestUrl, resetProcessHostBreakerForTests } from "../../ingestion/jobContentFetcher.js";
 import {
   AvailabilityCheckRefusal,
   availabilityCheckExitCode,
@@ -17,6 +17,7 @@ import {
 // No network and no database: every link below is synthetic.
 const BOARDS = ["himalayas.app", "remotive.com", "weworkremotely.com"];
 
+beforeEach(() => resetProcessHostBreakerForTests());
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe("links a manual check never requests", () => {

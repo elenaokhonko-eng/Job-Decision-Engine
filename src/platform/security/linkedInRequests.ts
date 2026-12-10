@@ -1,3 +1,5 @@
+import { refuseEmailTrackingRequest } from "./emailTrackingRequests.js";
+
 /**
  * No automated request goes to LinkedIn (owner decision). This is the one list of LinkedIn's hosts and the
  * guard every outbound read of a link from outside asks, before the first request and before each redirect hop.
@@ -54,6 +56,7 @@ export async function fetchRefusingLinkedIn(input: string | URL, init: RequestIn
   let request: RequestInit = init;
   for (let hop = 0; ; hop += 1) {
     refuseLinkedInRequest(url);
+    refuseEmailTrackingRequest(url);
     const response = await fetch(url, { ...request, redirect: "manual" });
     if (init.redirect === "manual" || !REDIRECT_STATUSES.has(response.status)) return response;
     const location = response.headers.get("location");

@@ -2,11 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import dotenv from "dotenv";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { runMigrations } from "../../db/migrate.js";
 import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
-import { fetchJobContent, type PostingFetcherDependencies, type SafeHttpResponse } from "../../ingestion/jobContentFetcher.js";
+import { fetchJobContent, resetProcessHostBreakerForTests, stoppedPostingHosts, type PostingFetcherDependencies, type SafeHttpResponse } from "../../ingestion/jobContentFetcher.js";
 import { PgEmployerBoardResolutionCache } from "../../ingestion/employerBoardLookup.js";
 import { isFetchedPostingReceiptBoundToObservation } from "../../ingestion/jobSourceEvidence.js";
 import { runHardGates } from "../../pipeline/hardGate.js";
@@ -125,7 +125,7 @@ function workerDependencies(transport: PostingFetcherDependencies): PipelineStag
   };
 }
 
-async function insertLinkedInCard(input: { title: string; company: string; location: string; jobId: string }): Promise<string> {
+async function insertLinkedInCard(input: { title: string; company: string; location: string; jobId: string; sourceUrl?: string }): Promise<string> {
   const observationId = randomUUID();
   const messageId = `employer-board-${randomUUID()}`;
   const rawPayload = { message_id: messageId, subject: `Job alert: ${input.title}`, body_text: "View job on LinkedIn." };
@@ -136,7 +136,7 @@ async function insertLinkedInCard(input: { title: string; company: string; locat
        gmail_message_id
      ) VALUES ($1, $2, 'GMAIL_ALERT', $3, $4, NOW(), $5, $6, $7, 'LinkedIn alert card',
        $8::jsonb, $9, 'FETCH_PENDING', $10)`,
-    [observationId, getContext().workspaceId, `gmail-${messageId}`, `https://www.linkedin.com/jobs/view/${input.jobId}`,
+    [observationId, getContext().workspaceId, `gmail-${messageId}`, input.sourceUrl ?? `https://www.linkedin.com/jobs/view/${input.jobId}`,
       input.company, input.title, input.location, JSON.stringify(rawPayload),
       createHash("sha256").update(JSON.stringify(rawPayload)).digest("hex"), messageId],
   );
@@ -205,6 +205,7 @@ describe("LinkedIn content-block requeue arguments", () => {
 });
 
 describe.skipIf(skipReal)("LinkedIn employer-board lookup in FETCH_JOB_CONTENT (PostgreSQL)", () => {
+  beforeEach(() => resetProcessHostBreakerForTests());
   beforeAll(async () => {
     for (const key of ["SEARCHAPI_LINKEDIN_ENABLED", "SEARCHAPI_API_KEY", "EMPLOYER_BOARD_LOOKUP_ENABLED"]) {
       savedEnv[key] = process.env[key];
@@ -409,6 +410,54 @@ describe.skipIf(skipReal)("LinkedIn employer-board lookup in FETCH_JOB_CONTENT (
     expect(retried.byType.FETCH_JOB_CONTENT).toMatchObject({ claimed: 1, completed: 1 });
     expect((await taskState(taskId))?.processing_status).toBe("FETCH_COMPLETE");
     expect((await requeueLinkedInContentBlocks(getClient(), getContext(), { limit: 50, apply: false })).taskIds).not.toContain(taskId);
+  });
+
+  it("blocks an email click-tracking link without requesting it: the task waits, nothing fails", async () => {
+    const observationId = await insertLinkedInCard({
+      title: TITLE, company: EMPLOYER, location: "Singapore", jobId: "4100000006",
+      sourceUrl: "https://0123abcd.r.ap-southeast-1.awstrack.me/L0/synthetic-click-target",
+    });
+    const taskId = await enqueueFetch(observationId);
+    const requests: string[] = [];
+
+    const run = await runStages(observationId, boardTransport(requests));
+
+    expect(requests).toEqual([]);
+    expect(run.byType.FETCH_JOB_CONTENT).toMatchObject({ claimed: 1, blocked: 1, failed: 0, deadLettered: 0 });
+    expect(await taskState(taskId)).toMatchObject({ status: "BLOCKED_DEPENDENCY" });
+    expect((await taskState(taskId))?.last_error).toContain("POSTING_CONTENT_BLOCKED: TRACKING_LINK_NOT_REQUESTED");
+  });
+
+  it("stops a host that answered 429 for the rest of the run and reschedules its tasks without using an attempt", async () => {
+    const requests: string[] = [];
+    const limited = (url: URL): Reply | undefined => (url.hostname === "careers.example.test"
+      ? { status: 429, body: "slow down", contentType: "text/html" }
+      : undefined);
+    const first = await insertLinkedInCard({
+      title: TITLE, company: EMPLOYER, location: "Singapore", jobId: "4100000007",
+      sourceUrl: "https://careers.example.test/jobs/synthetic-1",
+    });
+    const second = await insertLinkedInCard({
+      title: "Platform Engineer", company: EMPLOYER, location: "Singapore", jobId: "4100000008",
+      sourceUrl: "https://careers.example.test/jobs/synthetic-2",
+    });
+    const firstTask = await enqueueFetch(first);
+    const secondTask = await enqueueFetch(second);
+
+    const firstRun = await runStages(first, boardTransport(requests, limited));
+    const secondRun = await runStages(second, boardTransport(requests, limited));
+
+    // One request in all: the second task never reached the host.
+    expect(requests).toEqual(["https://careers.example.test/jobs/synthetic-1"]);
+    expect(firstRun.byType.FETCH_JOB_CONTENT).toMatchObject({ claimed: 1, failed: 0, deadLettered: 0 });
+    expect(firstRun.rateLimitDeferred).toBe(1);
+    expect(secondRun.byType.FETCH_JOB_CONTENT).toMatchObject({ claimed: 1, failed: 0, deadLettered: 0 });
+    expect(secondRun.rateLimitDeferred).toBe(1);
+    expect(secondRun.postingHostsStopped).toEqual([{ host: "careers.example.test", cause: "HTTP 429", requestsNotMade: 1 }]);
+    expect(stoppedPostingHosts()).toEqual(secondRun.postingHostsStopped);
+    for (const taskId of [firstTask, secondTask]) {
+      expect(await taskState(taskId)).toMatchObject({ status: "RETRY_WAIT", processing_status: "FETCH_PENDING" });
+    }
   });
 
   it("rejects inconsistent cache rows at the database boundary", async () => {

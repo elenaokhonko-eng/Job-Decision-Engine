@@ -1,10 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { createServer } from "node:http";
 import {
   fetchJobContent,
   type PostingFetcherDependencies,
   type SafeHttpResponse,
+  resetProcessHostBreakerForTests,
 } from "../../ingestion/jobContentFetcher.js";
+
+// The host breaker is per process; each test starts with no host stopped.
+beforeEach(() => resetProcessHostBreakerForTests());
 
 const sampleDescription = [
   "NLTB runs the sluices on a chain of inland canals and wants its night shifts to sleep.",

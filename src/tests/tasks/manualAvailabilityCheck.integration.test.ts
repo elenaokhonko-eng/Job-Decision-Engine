@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 
 import pg from "pg";
@@ -15,7 +15,7 @@ import {
   seedAvailabilityRechecks,
   type AvailabilityRecheckDependencies,
 } from "../../tasks/availabilityRecheck.js";
-import { fetchJobContent } from "../../ingestion/jobContentFetcher.js";
+import { fetchJobContent, resetProcessHostBreakerForTests } from "../../ingestion/jobContentFetcher.js";
 import {
   applyAvailabilityCheck,
   checkDate,
@@ -165,6 +165,7 @@ async function writeCounts(): Promise<unknown> {
 }
 
 describe.skipIf(skipReal)("manual same-day availability check (PostgreSQL)", () => {
+  beforeEach(() => resetProcessHostBreakerForTests());
   beforeAll(async () => {
     pool = new pg.Pool(pgConnectionConfig(databaseUrl));
     client = await pool.connect();
