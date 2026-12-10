@@ -42,7 +42,29 @@ export const EMAIL_TRACKING_DOMAINS: readonly string[] = [
   "createsend.com",
   // Customer.io
   "customeriomail.com",
+  // Klaviyo click hosts
+  "klclick.com",
+  "klclick1.com",
+  "klclick2.com",
+  "klclick3.com",
+  // Postmark
+  "pstmrk.it",
+  // Campaign Monitor (cmail1.com ... cmail20.com)
+  ...Array.from({ length: 20 }, (_, index) => `cmail${index + 1}.com`),
+  // Amazon SES's own link host
+  "amazonses.com",
+  // ActiveCampaign
+  "activehosted.com",
 ];
+
+/**
+ * A stored link on one of these hosts, for SQL (`column ~* 'pattern'`). The list is our own constant, so it is
+ * inlined into queries (jobArchive.ts linkedInJobSql) rather than passed as a parameter.
+ */
+export const EMAIL_TRACKING_LINK_SQL_PATTERN =
+  "^[[:space:]]*https?://([^/?#]*@)?([^/?#]*[.])?("
+  + EMAIL_TRACKING_DOMAINS.map((domain) => domain.replaceAll(".", "[.]")).join("|")
+  + ")[.]*(:[0-9]*)?([/?#]|$)";
 
 export function isEmailTrackingHostname(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/\.+$/, "");

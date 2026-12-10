@@ -1485,7 +1485,9 @@ export function createManualApplicationRouter({
       return;
     }
     if (result.kind === "BLOCKED") {
-      sendApiError(res, 422, "INVALID_REQUEST", result.reason);
+      sendApiError(res, 422, "INVALID_REQUEST", result.reason === "TRACKING_LINK_NOT_REQUESTED"
+        ? "This link is an email tracking link, which is never opened. Paste the posting's own address or its text."
+        : result.reason);
       return;
     }
     sendApiError(res, 503, "DEPENDENCY_UNAVAILABLE", result.reason,

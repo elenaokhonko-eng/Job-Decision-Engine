@@ -676,6 +676,9 @@ export async function fetchSafe(
       if (controller.signal.aborted || Date.now() >= deadline) {
         throw new Error("Posting fetch exceeded its total request time limit.");
       }
+      // Asked again after the waits (pacing hook, host slot): another lane may have been refused meanwhile, and a
+      // lane that was already waiting must not send after that.
+      breaker.assertNotStopped(current.hostname);
       const addresses = await awaitWithAbort(resolver(current.hostname, controller.signal), controller.signal);
       if (addresses.length === 0 || addresses.some((item) => !isPublicAddress(item.address, item.family))) {
         throw new UnsafePostingUrlError("Posting URL or redirect resolves to a private, reserved, or non-routable address.");

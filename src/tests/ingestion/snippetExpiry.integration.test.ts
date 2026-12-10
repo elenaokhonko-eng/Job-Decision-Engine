@@ -145,6 +145,11 @@ describe.skipIf(skipReal)("snippet-only expiry (PostgreSQL)", () => {
     ids.linkedInApplyLink = await seedJob("linkedin-apply-link-only", { seen: [30 * DAY], applyUrl: "https://www.linkedin.com/jobs/view/4900000203" });
     ids.linkedInRedirect = await seedJob("redirects-into-linkedin", { seen: [9 * DAY], fetchTask: "BLOCKED_DEPENDENCY", fetchError: "POSTING_CONTENT_BLOCKED: LINKEDIN_NOT_REQUESTED" });
 
+    // Email click-tracking jobs are never requested either: by their link, by their apply link, and by a refused fetch.
+    ids.trackingLink = await seedJob("tracking-alert", { seen: [30 * DAY], sourceUrl: "https://0123abcd.r.ap-southeast-1.awstrack.me/L0/synthetic" });
+    ids.trackingApplyLink = await seedJob("tracking-apply-link-only", { seen: [30 * DAY], applyUrl: "https://click.synthetic.list-manage.com/track/click?u=1" });
+    ids.trackingRefused = await seedJob("tracking-refused-fetch", { seen: [9 * DAY], fetchTask: "BLOCKED_DEPENDENCY", fetchError: "POSTING_CONTENT_BLOCKED: TRACKING_LINK_NOT_REQUESTED" });
+
     await db().query(
       `INSERT INTO application_records (workspace_id, user_id, canonical_job_id, job_version_id, status)
        SELECT $1, $2, $3, latest_job_version_id, 'APPLIED' FROM canonical_jobs WHERE id = $3`,
@@ -176,8 +181,8 @@ describe.skipIf(skipReal)("snippet-only expiry (PostgreSQL)", () => {
   it("a dry run reports the candidates and writes nothing", async () => {
     const report = await run(false);
     expect(report.mode).toBe("DRY_RUN");
-    expect(report.candidates).toBe(13);
-    expect(report.linkedInSkipped).toBe(5);
+    expect(report.candidates).toBe(16);
+    expect(report.linkedInSkipped).toBe(8);
     expect(report.deferredInfraFailure).toBe(0);
     expect(report.toArchive).toBe(5);
     expect(report.protectedSkipped).toBe(2);
@@ -195,12 +200,12 @@ describe.skipIf(skipReal)("snippet-only expiry (PostgreSQL)", () => {
     for (const id of expected) expect(await archiveState(id)).toEqual({ archived: true, reason: "POSTING_NOT_CONFIRMABLE" });
 
     // Kept: seen too recently, protected, saved, complete, removed.
-    for (const key of ["pendingFetch", "lastSeen6", "resighted20", "applied", "held", "saved", "complete", "removed", "linkedIn", "linkedInShort", "linkedInRedirect", "linkedInJobLink", "linkedInApplyLink"]) {
+    for (const key of ["pendingFetch", "lastSeen6", "resighted20", "applied", "held", "saved", "complete", "removed", "linkedIn", "linkedInShort", "linkedInRedirect", "linkedInJobLink", "linkedInApplyLink", "trackingLink", "trackingApplyLink", "trackingRefused"]) {
       expect((await archiveState(ids[key]!)).archived, key).toBe(false);
     }
     // Nothing was deleted, and every archive left an audit event.
     const total = await db().query(`SELECT COUNT(*)::int AS n FROM canonical_jobs WHERE workspace_id = $1`, [context!.workspaceId]);
-    expect(Number(total.rows[0].n)).toBe(18);
+    expect(Number(total.rows[0].n)).toBe(21);
     const events = await db().query(`SELECT COUNT(*)::int AS n FROM job_archive_events WHERE canonical_job_id = ANY($1::uuid[])`, [expected]);
     expect(Number(events.rows[0].n)).toBe(5);
   });

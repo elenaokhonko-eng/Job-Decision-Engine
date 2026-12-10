@@ -13,8 +13,10 @@ import {
   type SafeHttpResponse,
 } from "../../ingestion/jobContentFetcher.js";
 import { createEmployerBoardFallback, InMemoryEmployerBoardResolutionCache } from "../../ingestion/employerBoardLookup.js";
+import { blockedLinkReason } from "../../ingestion/availabilityCheckLinks.js";
 import {
   EMAIL_TRACKING_DOMAINS,
+  EMAIL_TRACKING_LINK_SQL_PATTERN,
   isEmailTrackingHostname,
   isEmailTrackingUrl,
   refuseEmailTrackingRequest,
@@ -146,6 +148,54 @@ describe("email click-tracking links are never requested", () => {
     expect(await fetchJobContent(around("https://www.linkedin.com/jobs/view/4900000003"), EXPECTED, linked.deps))
       .toEqual({ kind: "BLOCKED", reason: "LINKEDIN_NOT_REQUESTED" });
     expect([...tracked.requested, ...linked.requested]).toEqual([]);
+  });
+});
+
+describe("link rule for availability reads", () => {
+  it("names tracking links, bare, wrapped or carried, as never read", () => {
+    for (const link of [
+      "https://0123abcd.r.ap-southeast-1.awstrack.me/L0/synthetic",
+      "https://www.google.com/url?q=" + encodeURIComponent("https://click.synthetic.list-manage.com/track/click?u=1"),
+      "https://careers.example.test/redirect?u=" + encodeURIComponent("https://awstrack.me/L0/x"),
+    ]) {
+      expect(blockedLinkReason(link, []), link).toBe("TRACKING_LINK");
+    }
+    expect(blockedLinkReason(EMPLOYER_URL, [])).toBeNull();
+    expect(blockedLinkReason("https://www.linkedin.com/jobs/view/1", [])).toBe("LINKEDIN_LINK");
+  });
+
+  it("refuses the added ESP hosts on label boundaries only", () => {
+    for (const host of ["a.klclick.com", "klclick3.com", "x.pstmrk.it", "cmail7.com", "a.cmail20.com", "email.amazonses.com", "x.activehosted.com"]) {
+      expect(isEmailTrackingHostname(host), host).toBe(true);
+    }
+    for (const host of ["notklclick.com", "cmail21.com", "pstmrk.it.example.test", "amazonses.com.example.test"]) {
+      expect(isEmailTrackingHostname(host), host).toBe(false);
+    }
+  });
+
+  it("builds a SQL pattern that names each listed host and no look-alike", () => {
+    const pattern = new RegExp(EMAIL_TRACKING_LINK_SQL_PATTERN.replaceAll("[[:space:]]", String.raw`\s`).replaceAll("[.]", String.raw`\.`), "i");
+    expect(pattern.test("https://0123abcd.r.ap-southeast-1.awstrack.me/L0/x")).toBe(true);
+    expect(pattern.test("https://awstrack.me")).toBe(true);
+    expect(pattern.test("https://cmail7.com/x")).toBe(true);
+    expect(pattern.test("https://notawstrack.me/x")).toBe(false);
+    expect(pattern.test("https://careers.example.test/awstrack.me/x")).toBe(false);
+    expect(EMAIL_TRACKING_LINK_SQL_PATTERN).not.toContain("'");
+  });
+});
+
+describe("a lane waiting for a host slot does not send after another lane was refused", () => {
+  it("re-checks the breaker after the wait", async () => {
+    const { deps, requested } = transport(() => ({ status: 429 }));
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const waiting = fetchSafe("https://careers.example.test/jobs/2", { ...deps, beforeRequest: async () => gate }, NOW);
+    const outcome = waiting.then(() => "sent", (error: unknown) => error);
+    // Another lane reads the same host first and is rate limited.
+    await fetchSafe("https://careers.example.test/jobs/1", deps, NOW);
+    release();
+    expect(await outcome).toBeInstanceOf(PostingHostStoppedError);
+    expect(requested).toEqual(["https://careers.example.test/jobs/1"]);
   });
 });
 

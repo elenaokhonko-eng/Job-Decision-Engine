@@ -38,7 +38,7 @@ import { enqueuePipelineTask } from "../tasks/pipelineTasks.js";
 import { pipelineTaskStageVersion } from "../tasks/pipelineTaskCurrentness.js";
 import { createTaskIntentV2 } from "../tasks/taskIntent.js";
 import type { WorkspaceContext } from "../workspace/context.js";
-import { LINKEDIN_LINK_SQL_PATTERN } from "../platform/security/index.js";
+import { EMAIL_TRACKING_LINK_SQL_PATTERN, LINKEDIN_LINK_SQL_PATTERN } from "../platform/security/index.js";
 
 const ARCHIVE_REASON = "JOB_OLDER_THAN_THREE_CALENDAR_MONTHS";
 const DEFAULT_PAGE_SIZE = 250;
@@ -871,13 +871,16 @@ export async function restoreAvailabilityArchivedJob(
 }
 
 /**
- * A LinkedIn job: a link of the job or of any observation of it is on LinkedIn, or its posting fetch stopped
- * before LinkedIn. LinkedIn is never requested, so such a posting is never archived for being unread.
+ * A never-requested job: a link of the job or of any observation of it is on LinkedIn or on an email click-tracking
+ * host, or its posting fetch stopped before either (LINKEDIN_NOT_REQUESTED, TRACKING_LINK_NOT_REQUESTED). Neither
+ * is ever requested, so such a posting is never archived for being unread.
  * `$n` of the pattern parameter must hold LINKEDIN_LINK_SQL_PATTERN. The query names canonical_jobs `canonical`.
  */
 export function linkedInJobSql(patternParameter: string): string {
+  const tracking = `'${EMAIL_TRACKING_LINK_SQL_PATTERN}'`;
   return `(
     COALESCE(canonical.canonical_url, '') ~* ${patternParameter}
+    OR COALESCE(canonical.canonical_url, '') ~* ${tracking}
     OR EXISTS (
       SELECT 1 FROM job_versions li_version
         JOIN raw_job_observations li_observation
@@ -889,7 +892,10 @@ export function linkedInJobSql(patternParameter: string): string {
        WHERE li_version.workspace_id = canonical.workspace_id AND li_version.canonical_job_id = canonical.id
          AND (COALESCE(li_observation.source_url, '') ~* ${patternParameter}
            OR COALESCE(li_observation.canonical_apply_url, '') ~* ${patternParameter}
-           OR strpos(COALESCE(li_fetch.blocked_reason, '') || ' ' || COALESCE(li_fetch.last_error, ''), 'LINKEDIN_NOT_REQUESTED') > 0)
+           OR COALESCE(li_observation.source_url, '') ~* ${tracking}
+           OR COALESCE(li_observation.canonical_apply_url, '') ~* ${tracking}
+           OR strpos(COALESCE(li_fetch.blocked_reason, '') || ' ' || COALESCE(li_fetch.last_error, ''), 'LINKEDIN_NOT_REQUESTED') > 0
+           OR strpos(COALESCE(li_fetch.blocked_reason, '') || ' ' || COALESCE(li_fetch.last_error, ''), 'TRACKING_LINK_NOT_REQUESTED') > 0)
     )
   )`;
 }
