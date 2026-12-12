@@ -3,7 +3,7 @@ import { JobicyAdapter } from "../../ingestion/adapters/jobicyAdapter.js";
 import { GREENHOUSE_MAX_RESPONSE_BYTES, GreenhouseAdapter } from "../../ingestion/adapters/greenhouseAdapter.js";
 import { MAX_SOURCE_RESPONSE_BYTES } from "../../ingestion/adapters/baseAdapter.js";
 import { LeverAdapter } from "../../ingestion/adapters/leverAdapter.js";
-import { AshbyAdapter } from "../../ingestion/adapters/ashbyAdapter.js";
+import { ASHBY_MAX_RESPONSE_BYTES, AshbyAdapter } from "../../ingestion/adapters/ashbyAdapter.js";
 import { HimalayasAdapter } from "../../ingestion/adapters/himalayasAdapter.js";
 import { RemotiveAdapter } from "../../ingestion/adapters/remotiveAdapter.js";
 import { createWeWorkRemotelyAdapter } from "../../ingestion/adapters/attributedRssAdapter.js";
@@ -102,6 +102,29 @@ describe("public source adapters", () => {
     const oversized = JSON.stringify({ jobs: [], padding: "y".repeat(GREENHOUSE_MAX_RESPONSE_BYTES) });
     vi.stubGlobal("fetch", vi.fn(async () => new Response(oversized, { status: 200, headers: { "Content-Type": "application/json" } })));
     const rejected = await new GreenhouseAdapter("example").fetchJobs({ limit: 5 });
+    expect(rejected.success).toBe(false);
+    expect(rejected.error).toContain("exceeds");
+  });
+
+  it("reads Ashby boards larger than the generic source bound but still enforces its own bound", async () => {
+    const content = "x".repeat(10_000);
+    const records = Array.from({ length: 1_000 }, (_, index) => ({
+      id: `ashby-${index + 1}`,
+      title: `Technical Platform Role ${index + 1}`,
+      location: "Singapore",
+      jobUrl: `https://jobs.ashbyhq.com/example/ashby-${index + 1}`,
+      descriptionHtml: `<p>${content}</p>`,
+    }));
+    const body = JSON.stringify({ jobs: records });
+    expect(body.length).toBeGreaterThan(MAX_SOURCE_RESPONSE_BYTES);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 200, headers: { "Content-Type": "application/json" } })));
+    const large = await new AshbyAdapter("example").fetchJobs({ limit: 5 });
+    expect(large.success).toBe(true);
+    expect(large.jobs).toHaveLength(5);
+
+    const oversized = JSON.stringify({ jobs: [], padding: "y".repeat(ASHBY_MAX_RESPONSE_BYTES) });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(oversized, { status: 200, headers: { "Content-Type": "application/json" } })));
+    const rejected = await new AshbyAdapter("example").fetchJobs({ limit: 5 });
     expect(rejected.success).toBe(false);
     expect(rejected.error).toContain("exceeds");
   });

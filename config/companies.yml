@@ -599,7 +599,7 @@ companies:
     target_lanes:
       - HEALTH_BIO_PHARMA
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-12 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the Actions runner on 12 Dec); no workaround; one manual check a month
 
   - id: novartis
     name: Novartis
@@ -644,7 +644,7 @@ companies:
     target_lanes:
       - HEALTH_BIO_PHARMA
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-12 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the Actions runner on 12 Dec); no workaround; one manual check a month
 
   - id: msd
     name: MSD
@@ -675,7 +675,7 @@ companies:
       - LEGAL_REGTECH
       - CORE_AI_DATA
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-12 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the Actions runner on 12 Dec); no workaround; one manual check a month
 
   - id: relx
     name: "RELX (LexisNexis, Elsevier, LexisNexis Risk)"
@@ -691,7 +691,7 @@ companies:
       - LEGAL_REGTECH
       - CORE_AI_DATA
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-12 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the Actions runner on 12 Dec); no workaround; one manual check a month
 
   - id: sp_global
     name: "S&P Global"
@@ -721,7 +721,7 @@ companies:
     target_lanes:
       - INVESTMENT_MARKETS_FINTECH
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-12 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the Actions runner on 12 Dec); no workaround; one manual check a month
 
   - id: blackrock
     name: BlackRock
@@ -781,7 +781,7 @@ companies:
     target_lanes:
       - INVESTMENT_MARKETS_FINTECH
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-12 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the Actions runner on 12 Dec); no workaround; one manual check a month
 
   - id: aia
     name: AIA
@@ -812,7 +812,7 @@ companies:
     target_lanes:
       - INVESTMENT_MARKETS_FINTECH
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-12 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the Actions runner on 12 Dec); no workaround; one manual check a month
 
   - id: deutsche_bank
     name: Deutsche Bank
@@ -827,7 +827,7 @@ companies:
     target_lanes:
       - INVESTMENT_MARKETS_FINTECH
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-12 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the Actions runner on 12 Dec); no workaround; one manual check a month
 
   - id: citi
     name: Citi
@@ -933,7 +933,7 @@ companies:
     target_lanes:
       - INVESTMENT_MARKETS_FINTECH
     remote_policy: unknown
-    enabled: true
+    enabled: false # 2026-12-12 switched off: the Workday board refuses automated requests (Cloudflare bot protection: HTTP 429 from the Actions runner on 12 Dec); no workaround; one manual check a month
 
   - id: thermo_fisher
     name: Thermo Fisher Scientific
