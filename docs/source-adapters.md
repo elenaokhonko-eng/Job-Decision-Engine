@@ -70,6 +70,8 @@ Per run and tenant the adapter makes one facet-discovery search (`limit` 1) to f
 
 On 2026-12-08, 16 Workday boards were switched off in `config/companies.yml` (each entry gives the reason). They refuse automated requests: one discovery request per board answered HTTP 429 from Cloudflare from a home network on 8 Dec, and HTTP 303 (401 for one) from GitHub runners on 14 Nov. Nothing is done to get past that protection, and there is no automatic retry; once a month the owner checks one of them by hand. Ten Workday boards stay on.
 
+On 2026-12-12 nine more Workday boards (Barclays, Roche, Sanofi, RELX, LSEG, Manulife, Fidelity International, Deutsche Bank, and Thomson Reuters, which had worked on 8 Dec) answered HTTP 429 from Cloudflare to the ingestion run on GitHub Actions and were switched off in the same way. One Workday board (Salesforce) still succeeds.
+
 ## Saved jobs from Streamlit (LinkedIn and MyCareersFuture)
 
 The Streamlit **Saved jobs** tab runs the same imports as the commands below without a terminal. Each source has the numbered export steps, the current console script (read at runtime from `scripts/linkedin/export_saved_jobs.console.js` / `scripts/mcf/export_saved_jobs.console.js`, so it cannot drift), a file upload, **Validate (dry run)** and **Import**. Import stays disabled until a successful dry run of the same file (keyed on the file's SHA-256). Results show collected/valid/invalid/new/already-imported counts, a checklist, invalid items grouped by reason code with what to do, parked Gmail alerts the import unblocks, and a copyable block of counts and reason codes only. First time, try 3 to 5 saved jobs.

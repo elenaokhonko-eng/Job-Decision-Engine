@@ -27,6 +27,10 @@ function locationWithCountry(item: Record<string, unknown>): string {
   return label === "Unknown" ? parts.join(", ") : [label, ...parts].join(", ");
 }
 
+// Ashby returns every posting's full HTML in one response; Airwallex's board exceeded the generic
+// 8 MiB bound on 2026-12-12. Same per-source bound as Greenhouse, still finite.
+export const ASHBY_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+
 export class AshbyAdapter extends BaseSourceAdapter {
   sourceName = "ASHBY" as const;
   private orgSlug: string;
@@ -50,7 +54,7 @@ export class AshbyAdapter extends BaseSourceAdapter {
         return this.errorResult(`HTTP ${response.status}: ${response.statusText}`);
       }
 
-      const payload = await this.readJsonResponse(response);
+      const payload = await this.readJsonResponse(response, ASHBY_MAX_RESPONSE_BYTES);
       const data = asRecord(payload);
       const rawJobs = Array.isArray(data?.jobs) ? data.jobs : [];
       this.assertRecordCount(rawJobs);
