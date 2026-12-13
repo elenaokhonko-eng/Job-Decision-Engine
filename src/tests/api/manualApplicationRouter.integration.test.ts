@@ -1074,6 +1074,151 @@ describe.skipIf(skipReal)("manual application router (PostgreSQL)", () => {
       });
     });
 
+    // A posting the rules read as rich (five or more posting items) whose lines documents cannot use:
+    // location, permit, language and travel conditions are judged by the gates, never matched against evidence.
+    const WORKABILITY_ONLY = [
+      "About the role: Example Bank is hiring a Reference Data Analyst in Singapore.",
+      "Requirements:",
+      "- Must be based in Singapore",
+      "- Valid work permit required to work in Singapore",
+      "- Fluent English required",
+      "- Fluency in Mandarin is required",
+      "- Willing to travel up to 30% of the time",
+      "- Must work onsite five days a week",
+      "- Right to work in Singapore is required",
+      "- Visa sponsorship is not available",
+    ];
+    // A posting whose own requirement lines are enough for the documents without AI.
+    const USABLE_LINES = [
+      "About the role: Example Bank is hiring a Vendor Data Manager in Singapore.",
+      "Requirements:",
+      "- Strong knowledge of market data vendors and feeds",
+      "- Experience with reference data governance programmes",
+      "- Proficiency in SQL and Python for analysis",
+      "- Experience managing vendor contracts and budgets",
+      "- Knowledge of derivatives and fixed income products",
+      "- Excellent stakeholder communication across desks",
+    ];
+    const rawJob = (externalId: string, role: string, lines: string[]) =>
+      ingestPipelineJob(pool!, context!, externalId, `https://careers.example.test/pipeline/${externalId}`, role, lines)
+        .then(async (job) => {
+          await runRequirementsExtraction(pool!, { context: context!, jobVersionIds: [job.jobVersionId], quotedMode: "deterministic_only" });
+          return job;
+        });
+    const shownTexts = (comparison: { requirements: Array<{ requirement_text: string }> }) => comparison.requirements.map((row) => row.requirement_text).join("\n");
+    const noRequirementsWarning = (comparison: { suitability_warnings: string[] }) =>
+      comparison.suitability_warnings.find((line) => line.startsWith("This comparison has no requirements to match"));
+
+    it("asks the AI when the rules found posting items the documents cannot use, and shows its requirements", async () => {
+      await withModelEnv({ GEMINI_API_KEY: "test-key-never-sent" }, async () => {
+        const job = await rawJob("pipeline-quoted-workability", "Reference Data Analyst", WORKABILITY_ONLY);
+        const before = await pipelineRecords(job);
+        const zeroBefore = await zeroChecks();
+        // The old rule saw enough items (5 or more) and would have skipped the AI.
+        const items = await pool!.query<{ n: string }>(
+          `SELECT count(*) AS n FROM job_requirements WHERE workspace_id = $1 AND requirement_set_id = $2`, [context!.workspaceId, before.activeSetId]);
+        expect(Number(items.rows[0].n)).toBeGreaterThanOrEqual(5);
+        quotedCalls.length = 0;
+        quotedImpl = validProvider(["Must be based in Singapore", "Fluent English required"]);
+        const opened = await compareExisting(job);
+        expect(quotedCalls).toHaveLength(1);
+        expect(shownTexts(opened.comparison)).toContain("Invented requirement 1");
+        expect(aiWarning(opened.comparison)).toBeUndefined();
+        expect(noRequirementsWarning(opened.comparison)).toBeUndefined();
+        expect((await quotedRuns(job.jobVersionId)).map((run) => run.status)).toEqual(["COMPLETED"]);
+        expect(await pipelineRecords(job)).toEqual(before);
+        expect(await zeroChecks()).toEqual(zeroBefore);
+      });
+    });
+
+    it("does not call the AI when the posting's own lines give enough usable requirements", async () => {
+      await withModelEnv({ GEMINI_API_KEY: "test-key-never-sent" }, async () => {
+        const job = await rawJob("pipeline-quoted-enough", "Vendor Data Manager", USABLE_LINES);
+        const before = await pipelineRecords(job);
+        quotedCalls.length = 0;
+        quotedImpl = validProvider();
+        const opened = await compareExisting(job);
+        expect(quotedCalls).toHaveLength(0);
+        expect(opened.comparison.requirements.length).toBeGreaterThanOrEqual(5);
+        expect(aiWarning(opened.comparison)).toBeUndefined();
+        expect(noRequirementsWarning(opened.comparison)).toBeUndefined();
+        const runs = await pool!.query<{ provider: string; model: string; status: string }>(
+          `SELECT provider, model, status FROM requirement_extraction_runs
+           WHERE workspace_id = $1 AND job_version_id = $2 AND run_type = 'LLM_QUOTED'`, [context!.workspaceId, job.jobVersionId]);
+        expect(runs.rows).toEqual([{ provider: "RULES", model: "AI_NOT_NEEDED", status: "COMPLETED" }]);
+        // A second comparison does not ask either, and the pipeline's records are unchanged.
+        await compareExisting(job);
+        expect(quotedCalls).toHaveLength(0);
+        expect(await pipelineRecords(job)).toEqual(before);
+      });
+    });
+
+    it("warns when the AI returns no requirements, whether the payload is empty or missing; it never passes silently", async () => {
+      await withModelEnv({ GEMINI_API_KEY: "test-key-never-sent" }, async () => {
+        // Empty requirement list: rejected by the strict schema, recorded FAILED, shown as a warning.
+        const emptyJob = await rawJob("pipeline-quoted-empty", "Reference Data Analyst", WORKABILITY_ONLY);
+        quotedCalls.length = 0;
+        quotedImpl = async () => ({ payload: { schema_version: "2.2.0", requirements: [] }, provider: "fake-provider", model: "fake-model" });
+        const empty = await compareExisting(emptyJob);
+        expect(quotedCalls).toHaveLength(1);
+        expect(aiWarning(empty.comparison)).toContain("AI requirement extraction failed");
+        expect(noRequirementsWarning(empty.comparison)).toBeDefined();
+
+        // No payload at all: recorded COMPLETED with zero requirements (the #345 reviewer's case), and still warned.
+        const nullJob = await rawJob("pipeline-quoted-null", "Reference Data Associate", WORKABILITY_ONLY);
+        quotedImpl = async () => null;
+        const nothing = await compareExisting(nullJob);
+        expect((await quotedRuns(nullJob.jobVersionId)).map((run) => run.status)).toEqual(["COMPLETED"]);
+        expect(aiWarning(nothing.comparison)).toContain("returned no requirements");
+        expect(noRequirementsWarning(nothing.comparison)).toBeDefined();
+        expect(nothing.comparison.requirements).toEqual([]);
+
+        // A null payload on a posting whose lines still give some requirements: the AI warning alone.
+        const someJob = await rawJob("pipeline-quoted-null-some", "Reference Data Lead", DESCRIPTION("Reference Data Lead"));
+        const some = await compareExisting(someJob);
+        expect(aiWarning(some.comparison)).toContain("returned no requirements");
+        expect(some.comparison.requirements.length).toBeGreaterThan(0);
+        expect(noRequirementsWarning(some.comparison)).toBeUndefined();
+      });
+    });
+
+    it("re-runs the AI for an earlier AI_NOT_NEEDED manual set that gives no usable requirements, and keeps a real completed run", async () => {
+      await withModelEnv({ GEMINI_API_KEY: "test-key-never-sent" }, async () => {
+        const job = await rawJob("pipeline-quoted-legacy", "Reference Data Analyst", WORKABILITY_ONLY);
+        const before = await pipelineRecords(job);
+        // The state the earlier rule left: a manual set whose only AI run is "AI not needed".
+        quotedCalls.length = 0;
+        quotedImpl = async () => { throw new Error("provider unavailable"); };
+        await compareExisting(job);
+        await pool!.query(
+          `UPDATE requirement_extraction_runs SET status = 'COMPLETED', provider = 'RULES', model = 'AI_NOT_NEEDED',
+             error_message = NULL, response_payload = '{"skipped":"rules_found_enough_items"}'::jsonb
+           WHERE workspace_id = $1 AND job_version_id = $2 AND run_type = 'LLM_QUOTED'`, [context!.workspaceId, job.jobVersionId]);
+        const legacySet = (await quotedRuns(job.jobVersionId))[0].requirement_set_id;
+        quotedCalls.length = 0;
+
+        // The opt-out is honoured: no AI call, and the empty comparison says so.
+        await withModelEnv({ GEMINI_API_KEY: "test-key-never-sent", REQUIREMENTS_ENABLE_QUOTED: "false" }, async () => {
+          const skipped = await compareExisting(job);
+          expect(quotedCalls).toHaveLength(0);
+          expect(noRequirementsWarning(skipped.comparison)).toBeDefined();
+        });
+
+        quotedImpl = validProvider(["Must be based in Singapore", "Fluent English required"]);
+        const rerun = await compareExisting(job);
+        expect(quotedCalls).toHaveLength(1);
+        expect(rerun.comparison.requirement_set_id).toBe(legacySet);
+        expect(shownTexts(rerun.comparison)).toContain("Invented requirement 1");
+        expect(noRequirementsWarning(rerun.comparison)).toBeUndefined();
+        expect((await quotedRuns(job.jobVersionId)).map((run) => [run.status, run.provider])).toEqual([["COMPLETED", "RULES"], ["COMPLETED", "fake-provider"]]);
+
+        // A real completed AI run is not repeated.
+        await compareExisting(job);
+        expect(quotedCalls).toHaveLength(1);
+        expect(await pipelineRecords(job)).toEqual(before);
+      });
+    });
+
     it("records a provider failure as a FAILED run and the existing warning; the job keeps its state and the next comparison retries on the same set", async () => {
       await withModelEnv({ GEMINI_API_KEY: "test-key-never-sent" }, async () => {
         const job = await pipelineJob("pipeline-quoted-fail", "Reference Data Lead");

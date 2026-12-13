@@ -309,7 +309,7 @@ describe.skipIf(skipReal)("blocked decision tasks (PostgreSQL)", { timeout: 120_
 
     expect([...check.sample].sort()).toEqual([...counted].sort());
     expect(check.total).toBe(counted.length);
-    expect(check.reportedNotCounted).toEqual({ ai_score_cutoff_wait: 1 });
+    expect(check.reportedNotCounted).toEqual({ ai_score_cutoff_wait: 1, lane_routing_waiting_on_content: 0 });
     expect(check.detail).toMatchObject({ "ENQUEUE_EXPLANATION:DECISION_SUPERSEDED": 1, "FETCH_JOB_CONTENT:JOB_CONTENT": 1 });
     expect(describeZeroCheck(check).line).toContain("ai_score_cutoff_wait=1");
     const onlyWaits = describeZeroCheck({ ...check, total: 0, sample: [] });

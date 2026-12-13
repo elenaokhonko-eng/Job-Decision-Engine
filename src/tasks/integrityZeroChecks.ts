@@ -501,6 +501,30 @@ export async function jobsAwaitingRematchOverLimit(
 /** The one deliberate wait on a decided job: an AI enqueue holds for the owner's score cut-off approval. */
 const AI_CUTOFF_WAIT_SQL = "task.task_type = 'ENQUEUE_EXPLANATION' AND starts_with(COALESCE(task.blocked_on, ''), 'AI_SCORE_CUTOFF:')";
 
+/**
+ * The named line `lane_routing_waiting_on_content`: reported, not counted. A ROUTE_LANE task blocked on JOB_CONTENT with
+ * repair_action FETCH_OR_PROVIDE_FULL_POSTING, on a job that is neither MANUALLY_REMOVED nor HARD_REJECTED (the only two
+ * states left out; the check itself has no other terminal-state filter), with no FETCH_JOB_CONTENT task of any status for
+ * the job (matched by canonical_job_id, by the job version of any version of the job, or by an observation of the job).
+ * Nothing can release such a task until the owner approves a fetch, and closing it would raise
+ * stage_result_older_than_rule_version, so it is shown by count and ids instead of failing the check.
+ */
+const LANE_ROUTING_WAITING_ON_CONTENT_SQL = `
+  task.task_type = 'ROUTE_LANE' AND task.status = 'BLOCKED_DEPENDENCY' AND task.blocked_on = 'JOB_CONTENT'
+  AND task.repair_action = 'FETCH_OR_PROVIDE_FULL_POSTING'
+  AND COALESCE(c.processing_state, c.processing_status) NOT IN ('MANUALLY_REMOVED', 'HARD_REJECTED')
+  AND NOT EXISTS (
+    SELECT 1 FROM pipeline_tasks ftask
+     WHERE ftask.workspace_id = c.workspace_id AND ftask.task_type = 'FETCH_JOB_CONTENT'
+       AND (ftask.payload->>'canonical_job_id' = c.id::text
+         OR EXISTS (SELECT 1 FROM job_versions fv
+                     WHERE fv.workspace_id = c.workspace_id AND fv.canonical_job_id = c.id
+                       AND fv.id::text = ftask.payload->>'job_version_id')
+         OR EXISTS (SELECT 1 FROM raw_job_observations fo
+                      JOIN job_versions fov ON fov.workspace_id = fo.workspace_id AND fov.id = fo.job_version_id
+                     WHERE fo.workspace_id = c.workspace_id AND fov.canonical_job_id = c.id
+                       AND fo.id::text = ftask.payload->>'observation_id')))`;
+
 /** How a blocked task belongs to a job: by its job version, its canonical job id or its observation. */
 export type BlockedTaskOwnership = "VERSION" | "JOB" | "OBSERVATION";
 
@@ -527,6 +551,11 @@ export interface BlockedTaskOnDecidedJobRow {
   readonly processingState: string | null;
   /** The latest version has complete content: decidableJobVersionSql (description COMPLETE and source content evidence). */
   readonly contentComplete: boolean;
+  /**
+   * Lane routing that waits on content nothing in the pipeline can fetch (see LANE_ROUTING_WAITING_ON_CONTENT_SQL). A task
+   * is on the named line only when every row of it (every job it belongs to) has this set.
+   */
+  readonly laneRoutingWaitingOnContent: boolean;
 }
 
 /**
@@ -538,9 +567,10 @@ export async function listBlockedTasksOnDecidedJobs(db: Queryable, workspaceId: 
     id: string; task_type: string; waits_on: string; blocked_on_empty: boolean; cutoff_wait: boolean; canonical_job_id: string;
     ownership: BlockedTaskOwnership; task_job_version_id: string | null; observation_id: string | null;
     latest_job_version_id: string; decision_needs_match: boolean; processing_state: string | null; content_complete: boolean;
+    lane_routing_waiting_on_content: boolean;
   }>(
     `WITH blocked AS (
-       SELECT id, workspace_id, task_type, blocked_on, payload
+       SELECT id, workspace_id, task_type, status, blocked_on, repair_action, payload
          FROM pipeline_tasks WHERE workspace_id = $1::uuid AND status = 'BLOCKED_DEPENDENCY'
      ), owned AS (
        SELECT b.id, v.canonical_job_id, 'VERSION' AS ownership FROM blocked b
@@ -563,7 +593,8 @@ export async function listBlockedTasksOnDecidedJobs(db: Queryable, workspaceId: 
             c.latest_job_version_id::text AS latest_job_version_id,
             (${decisionRequiresMatchSql("c")}) AS decision_needs_match,
             COALESCE(c.processing_state, c.processing_status) AS processing_state,
-            (${decidableJobVersionSql("c", "latest_version")}) AS content_complete
+            (${decidableJobVersionSql("c", "latest_version")}) AS content_complete,
+            (${LANE_ROUTING_WAITING_ON_CONTENT_SQL}) AS lane_routing_waiting_on_content
        FROM owned
        JOIN blocked task ON task.id = owned.id
        JOIN canonical_jobs c ON c.workspace_id = task.workspace_id AND c.id = owned.canonical_job_id
@@ -593,6 +624,7 @@ export async function listBlockedTasksOnDecidedJobs(db: Queryable, workspaceId: 
     decisionNeedsMatch: row.decision_needs_match,
     processingState: row.processing_state,
     contentComplete: row.content_complete,
+    laneRoutingWaitingOnContent: row.lane_routing_waiting_on_content,
   }));
 }
 
@@ -603,10 +635,17 @@ export async function listBlockedTasksOnDecidedJobs(db: Queryable, workspaceId: 
  */
 export async function blockedTasksOnDecidedJobs(db: Queryable, workspaceId: string): Promise<ZeroCheckResult> {
   const rows = await listBlockedTasksOnDecidedJobs(db, workspaceId);
-  const firstRowOfTask = new Map<string, BlockedTaskOnDecidedJobRow>();
-  for (const row of rows) if (!firstRowOfTask.has(row.taskId)) firstRowOfTask.set(row.taskId, row);
-  const tasks = [...firstRowOfTask.values()];
-  const counted = tasks.filter((row) => !row.cutoffWait);
+  const rowsOfTask = new Map<string, BlockedTaskOnDecidedJobRow[]>();
+  for (const row of rows) rowsOfTask.set(row.taskId, [...(rowsOfTask.get(row.taskId) ?? []), row]);
+  const cutoff: string[] = [];
+  const laneWaiting: string[] = [];
+  const counted: BlockedTaskOnDecidedJobRow[] = [];
+  for (const taskRows of rowsOfTask.values()) {
+    const first = taskRows[0]!;
+    if (first.cutoffWait) cutoff.push(first.taskId);
+    else if (taskRows.every((row) => row.laneRoutingWaitingOnContent)) laneWaiting.push(first.taskId);
+    else counted.push(first);
+  }
   const detail: Record<string, number> = {};
   for (const row of counted) {
     const key = `${row.taskType}:${row.waitsOn}`;
@@ -614,7 +653,8 @@ export async function blockedTasksOnDecidedJobs(db: Queryable, workspaceId: stri
   }
   return {
     ...result("blocked_task_on_decided_job", counted.map((row) => row.taskId), detail),
-    reportedNotCounted: { ai_score_cutoff_wait: tasks.length - counted.length },
+    reportedNotCounted: { ai_score_cutoff_wait: cutoff.length, lane_routing_waiting_on_content: laneWaiting.length },
+    reportedNotCountedSample: { lane_routing_waiting_on_content: laneWaiting.slice(0, SAMPLE) },
   };
 }
 

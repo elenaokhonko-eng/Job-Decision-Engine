@@ -1,8 +1,8 @@
 /**
  * Closes, with a recorded reason, the BLOCKED_DEPENDENCY tasks that the post-drain check `blocked_task_on_decided_job` counts
  * and that nothing else closes: stage tasks waiting for content on a job version the job replaced (SUPERSEDED_BY_REPLACED_VERSION),
- * fetch tasks of a job that was decided from other content (FETCH_NOT_NEEDED_JOB_DECIDED) and stage tasks waiting for content
- * on a decided job's current version that needs no match (CONTENT_WAIT_ON_DECIDED_JOB). Anything else the check counts is only
+ * fetch tasks of a job that was decided from other content (FETCH_NOT_NEEDED_JOB_DECIDED), stage tasks waiting for content
+ * on a decided job's current version that needs no match (CONTENT_WAIT_ON_DECIDED_JOB) and, in a fourth group, any counted task of a job the owner removed (JOB_MANUALLY_REMOVED). Anything else the check counts is only
  * reported. The task rows stay, with their history. Closing requests nothing from any host. Dry run by default.
  * Rules and queries: src/tasks/blockedTaskClosure.ts; wiring: src/app/staleBlockedTaskClosure/.
  *

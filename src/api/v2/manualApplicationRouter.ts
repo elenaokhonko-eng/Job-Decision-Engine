@@ -398,14 +398,21 @@ export async function quotedRequirementExtractionWarning(
   jobVersionId: string,
   requirementSetId: string,
 ): Promise<string | null> {
-  const { rows } = await client.query<{ status: string; error_message: string | null }>(
-    `SELECT status, error_message FROM requirement_extraction_runs
+  const { rows } = await client.query<{ status: string; error_message: string | null; model: string | null; requirements_extracted: number | null }>(
+    `SELECT status, error_message, model, requirements_extracted FROM requirement_extraction_runs
      WHERE workspace_id = $1 AND job_version_id = $2 AND requirement_set_id = $3 AND run_type = 'LLM_QUOTED'
      ORDER BY started_at DESC, id DESC LIMIT 1`,
     [workspaceId, jobVersionId, requirementSetId],
   );
   const run = rows[0];
-  if (run?.status === "COMPLETED") return null;
+  if (run?.status === "COMPLETED") {
+    // An AI run that quoted nothing (zero requirements, or no payload) never passes silently. A run that
+    // skipped the AI because the rules gave enough (model AI_NOT_NEEDED) did not ask it.
+    if (run.model !== "AI_NOT_NEEDED" && Number(run.requirements_extracted ?? 0) === 0) {
+      return "AI requirement extraction returned no requirements; requirements below come from deterministic rules and the posting's own lines only and may be generic or missing.";
+    }
+    return null;
+  }
   if (run?.status === "FAILED") {
     return `AI requirement extraction failed (${(run.error_message ?? "no detail").slice(0, 200)}); requirements below come from deterministic rules only and may be generic.`;
   }
@@ -550,6 +557,9 @@ async function loadCurrentInputs(
   const warnings: string[] = [];
   const quotedWarning = await quotedRequirementExtractionWarning(client, ctx.workspaceId, job.job_version_id, requirementSetId);
   if (quotedWarning) warnings.push(quotedWarning);
+  if (requirements.length === 0) {
+    warnings.push("This comparison has no requirements to match: none could be taken from the posting. Check that the full posting, with its responsibilities and requirements, was captured before relying on the documents.");
+  }
   if (job.gate_status) warnings.push(`Automatic suitability gate: ${job.gate_status}${job.rejection_codes?.length ? ` (${job.rejection_codes.join(", ")})` : ""}.`);
   if (job.recommendation_outcome || job.recommendation_eligibility) {
     warnings.push(`Automatic recommendation remains ${job.recommendation_outcome ?? "unknown"} / ${job.recommendation_eligibility ?? "unknown"}. Manual preparation does not change it.`);
@@ -718,7 +728,7 @@ async function stageComparisonDraft(
   // A provider failure is recorded as a FAILED run and shown as a warning; it never blocks or rejects the job.
   if (besideActiveSet?.mode === "with_quoted") {
     await runManualQuotedRequirementExtraction(pool, {
-      context: ctx, jobVersionId: selected.jobVersionId,
+      context: ctx, jobVersionId: selected.jobVersionId, documentRequirements,
       ...(besideActiveSet.quotedExtractor ? { quotedExtractor: besideActiveSet.quotedExtractor } : {}),
     });
   }

@@ -245,7 +245,7 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     const check = await blockedTasksOnDecidedJobs(s().db, s().ctx.workspaceId);
     const expected = [...world.group1, world.group2Linkedin, world.group2Employer, ...world.group3, ...world.unclassified];
     expect(check.total).toBe(expected.length);
-    expect(check.reportedNotCounted).toEqual({ ai_score_cutoff_wait: 1 });
+    expect(check.reportedNotCounted).toEqual({ ai_score_cutoff_wait: 1, lane_routing_waiting_on_content: 0 });
     // The check reports a sample of 10; the rows it reads are the whole set.
     const counted = new Set((await listBlockedTasksOnDecidedJobs(s().db, s().ctx.workspaceId)).filter((row) => !row.cutoffWait).map((row) => row.taskId));
     expect([...counted].sort()).toEqual([...expected].sort());
@@ -253,7 +253,7 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
 
     const plan = await planBlockedTaskClosure(s().db, s().ctx.workspaceId, { maxTasks: 100, readSourceUrls: selectObservationSourceUrls });
     expect(plan.checkCount).toBe(expected.length);
-    expect(plan.closableByGroup).toEqual({ REPLACED_VERSION: 5, FETCH_NOT_NEEDED: 2, CONTENT_WAIT_ON_DECIDED_JOB: 3 });
+    expect(plan.closableByGroup).toEqual({ REPLACED_VERSION: 5, FETCH_NOT_NEEDED: 2, CONTENT_WAIT_ON_DECIDED_JOB: 3, JOB_MANUALLY_REMOVED: 0 });
     expect(plan.selected.filter((task) => task.group === "REPLACED_VERSION").map((task) => task.taskId).sort()).toEqual([...world.group1].sort());
     expect(plan.selected.filter((task) => task.group === "CONTENT_WAIT_ON_DECIDED_JOB").map((task) => task.taskId).sort()).toEqual([...world.group3].sort());
     expect(plan.unclassified.map((task) => [task.taskId, task.reason]).sort()).toEqual([
@@ -387,6 +387,7 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
       REPLACED_VERSION: "SUPERSEDED_BY_REPLACED_VERSION",
       FETCH_NOT_NEEDED: "FETCH_NOT_NEEDED_JOB_DECIDED",
       CONTENT_WAIT_ON_DECIDED_JOB: "CONTENT_WAIT_ON_DECIDED_JOB",
+      JOB_MANUALLY_REMOVED: "JOB_MANUALLY_REMOVED",
     });
 
     // Nothing else changed: every other row is identical and no attempt row moved.

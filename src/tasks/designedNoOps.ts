@@ -55,6 +55,12 @@ export const SUPERSEDED_BY_REPLACED_VERSION = "SUPERSEDED_BY_REPLACED_VERSION";
 export const FETCH_NOT_NEEDED_JOB_DECIDED = "FETCH_NOT_NEEDED_JOB_DECIDED";
 /** A stage task waiting for posting content on the job's current version, though the job has a current decision that needs no match. */
 export const CONTENT_WAIT_ON_DECIDED_JOB = "CONTENT_WAIT_ON_DECIDED_JOB";
+/**
+ * An open task (PENDING, RETRY_WAIT or BLOCKED_DEPENDENCY) of a job the owner removed through DELETE /api/v2/jobs/:id, closed in the
+ * same transaction as the removal, or later by the closure group of the same name. UNLIKE the three codes above it is NOT
+ * reopenable: a removal is the owner's decision, so `enqueuePipelineTask` and the seeds leave the closed row alone.
+ */
+export const JOB_MANUALLY_REMOVED = "JOB_MANUALLY_REMOVED";
 
 /**
  * The repair_action values under which a COMPLETED stage task legitimately has no result row. The completed-without-result check
@@ -71,6 +77,7 @@ export const DESIGNED_COMPLETION_REPAIR_ACTION_PREFIXES: readonly string[] = [
   SUPERSEDED_BY_REPLACED_VERSION,
   FETCH_NOT_NEEDED_JOB_DECIDED,
   CONTENT_WAIT_ON_DECIDED_JOB,
+  JOB_MANUALLY_REMOVED,
   // Reconciled as satisfied or superseded by pipelineTaskCurrentness.
   "RECONCILED_",
 ];
