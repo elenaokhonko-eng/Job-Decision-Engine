@@ -20,6 +20,7 @@ import { batchEmbeddingFromPerInput } from "../fixtures/embeddingBatchMock.js";
 import { insertCompletePostingEvidence } from "../fixtures/completePostingEvidence.js";
 import { buildEvidenceRevisionHash, buildJobSourceEvidence } from "../../ingestion/jobSourceEvidence.js";
 import { computeReplayRows, parseReplayArgs, summarizeReplay } from "../../../scripts/replay_hard_gate_policy_2026_11.js";
+import { DETERMINISTIC_EXTRACTOR_VERSION } from "../../requirements/deterministicExtractors.js";
 
 // Real PostgreSQL: the confirmed-fact table and views, the hard gate, embedding publication, the lane
 // router, the deterministic matcher, the recommendation decider and the stage task worker all run
@@ -153,7 +154,7 @@ async function seedUnknownWorkModeJob(
        workspace_id, canonical_job_id, identity_hash, job_content_hash,
        deterministic_extractor_version, quoted_extractor_version,
        quoted_prompt_hash, normalizer_hash, quoted_enabled
-     ) VALUES ($1, $2, $3, $4, 'deterministic-fixture-v1', 'quoted-fixture-v1',
+     ) VALUES ($1, $2, $3, $4, '${DETERMINISTIC_EXTRACTOR_VERSION}', 'quoted-fixture-v1',
                'quoted-prompt-fixture-v1', 'normalizer-fixture-v1', FALSE)
      RETURNING id`,
     [workspaceId, canonicalJobId, `zebra-confirmed-identity-${key}`, contentHash],

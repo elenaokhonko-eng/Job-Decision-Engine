@@ -7,6 +7,7 @@ import { pgConnectionConfig } from "../../db/pgSsl.js";
 import { runEmbeddingBatchWithFallback } from "../../embeddings/batchCoordinator.js";
 import { upsertLaneRevision } from "../../lanes/registry.js";
 import { loadWorkspaceLanesConfig } from "../../pipeline/laneConfigLoader.js";
+import { DETERMINISTIC_EXTRACTOR_VERSION } from "../../requirements/deterministicExtractors.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
 import { batchEmbeddingFromPerInput } from "./embeddingBatchMock.js";
 import { insertCompletePostingEvidence } from "./completePostingEvidence.js";
@@ -28,7 +29,12 @@ export interface PipelineStack {
   readonly ctx: WorkspaceContext;
   readonly schemaName: string;
   readonly profileVersionId: string;
-  seedRoutableJob(key: string, facts?: { workplaceType: string; location: string }): Promise<StackJob>;
+  /** The job's active requirement set is made by the CURRENT extractor version unless `extractorVersion` says otherwise. */
+  seedRoutableJob(
+    key: string,
+    facts?: { workplaceType: string; location: string },
+    options?: { extractorVersion?: string },
+  ): Promise<StackJob>;
   publishEmbeddings(): Promise<void>;
   close(): Promise<void>;
 }
@@ -109,6 +115,7 @@ export async function openPipelineStack(databaseUrl: string, label: string, dime
   async function seedRoutableJob(
     key: string,
     facts: { workplaceType: string; location: string } = { workplaceType: "REMOTE", location: "Remote" },
+    options: { extractorVersion?: string } = {},
   ): Promise<StackJob> {
     const workspaceId = ctx.workspaceId;
     const description = [
@@ -146,9 +153,10 @@ export async function openPipelineStack(databaseUrl: string, label: string, dime
       `INSERT INTO requirement_set_identities (
          workspace_id, canonical_job_id, identity_hash, job_content_hash,
          deterministic_extractor_version, quoted_extractor_version, quoted_prompt_hash, normalizer_hash, quoted_enabled
-       ) VALUES ($1, $2, $3, $4, 'deterministic-fixture-v1', 'quoted-fixture-v1', 'quoted-prompt-fixture-v1', 'normalizer-fixture-v1', FALSE)
+       ) VALUES ($1, $2, $3, $4, $5, 'quoted-fixture-v1', 'quoted-prompt-fixture-v1', 'normalizer-fixture-v1', FALSE)
        RETURNING id`,
-      [workspaceId, canonicalJobId, `zebra-stack-identity-${label}-${key}`, contentHash],
+      [workspaceId, canonicalJobId, `zebra-stack-identity-${label}-${key}`, contentHash,
+       options.extractorVersion ?? DETERMINISTIC_EXTRACTOR_VERSION],
     );
     const requirementSet = await client.query<{ id: string }>(
       `INSERT INTO requirement_sets (workspace_id, requirement_identity_id, canonical_job_id, job_version_id, revision_number, source_type)
