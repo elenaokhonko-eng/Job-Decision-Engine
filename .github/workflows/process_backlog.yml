@@ -10,6 +10,10 @@ on:
     types:
       - completed
 
+# Least privilege: the workflow only reads the repository; jobs that need more declare it themselves.
+permissions:
+  contents: read
+
 concurrency:
   # Use the same repository-wide group as ingestion because both workflows
   # can invoke the pipeline task worker against the same database.

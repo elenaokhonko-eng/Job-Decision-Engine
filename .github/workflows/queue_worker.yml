@@ -14,6 +14,10 @@ on:
         required: false
         type: string
 
+# Least privilege: the workflow only reads the repository; jobs that need more declare it themselves.
+permissions:
+  contents: read
+
 concurrency:
   group: evaluation-queue-worker
   cancel-in-progress: false
