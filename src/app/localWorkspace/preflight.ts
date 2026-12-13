@@ -136,8 +136,11 @@ export async function verifyWorkspaceDatabase(
     throw new WorkspacePreflightError("DATABASE_URL is not a postgres URL.");
   }
   // The driver lets a query parameter replace the host the URL appears to name, so this runs before the local test.
-  if ([...parsed.searchParams.keys()].some((key) => /^host(addr)?$/i.test(key))) {
-    throw new WorkspacePreflightError("DATABASE_URL must not set the host in its query.");
+  // libpq (Streamlit's psycopg2 fallback reads the same URL) also takes host settings from a `service` entry
+  // (~/.pg_service.conf) and credentials from a `passfile`, so those keys are refused too. searchParams decodes
+  // percent-encoded keys before the test.
+  if ([...parsed.searchParams.keys()].some((key) => /^(host|hostaddr|service|passfile)$/i.test(key))) {
+    throw new WorkspacePreflightError("DATABASE_URL must not set the host, service or password file in its query.");
   }
   if (isStrictlyLocalHostname(parsed.hostname)) {
     return ["Database: local PostgreSQL; the production-branch check does not apply and nothing was connected to."];
