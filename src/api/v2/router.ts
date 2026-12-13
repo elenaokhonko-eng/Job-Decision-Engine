@@ -14,6 +14,7 @@ import { createTaskIntentV2 } from "../../tasks/taskIntent.js";
 import { pipelineTaskStageVersion } from "../../tasks/pipelineTaskCurrentness.js";
 import { loadWorkabilityPolicy, mergeWorkabilityPreferenceContent } from "../../pipeline/workabilityPolicy.js";
 import { stableStringify } from "../../config/structuredLoader.js";
+import { closeOpenTasksOfRemovedJob } from "../../app/jobRemoval/index.js";
 import { apiAuthMiddleware } from "./auth.js";
 import { decodeCursor, encodeCursor } from "./cursor.js";
 import { createSetupRouter } from "./setupRouter.js";
@@ -570,8 +571,11 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
         return;
       }
 
-      const result = await pool.query(
-        `
+      // The state change and the closure of the job's open tasks commit together: a removed job never keeps a task that
+      // the decided-job check would count (reason code JOB_MANUALLY_REMOVED, src/tasks/designedNoOps.ts).
+      const { updated, closedTasks } = await withTransaction(pool, async (client) => {
+        const result = await client.query(
+          `
           UPDATE canonical_jobs
           SET processing_state = 'MANUALLY_REMOVED',
               processing_status = 'MANUALLY_REMOVED',
@@ -580,10 +584,14 @@ export function createApiV2Router(deps: ApiV2RouterDeps = {}): express.Router {
           WHERE workspace_id = $1
             AND id = $2::uuid
         `,
-        [ctx.workspaceId, jobId]
-      );
+          [ctx.workspaceId, jobId]
+        );
+        const changed = (result.rowCount ?? 0) > 0;
+        const closed = changed ? await closeOpenTasksOfRemovedJob(client, ctx.workspaceId, jobId) : [];
+        return { updated: changed, closedTasks: closed.length };
+      });
 
-      res.json({ ok: true, updated: (result.rowCount ?? 0) > 0 });
+      res.json({ ok: true, updated, closed_tasks: closedTasks });
     })
   );
 

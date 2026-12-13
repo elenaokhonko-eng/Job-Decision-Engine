@@ -89,3 +89,4 @@ export async function selectClosingDatePassedCanonicalJobIds(db: CatalogQueryabl
 }
 export * from "./archiveHolds.js";
 export * from "./rankingEvidence.js";
+export * from "./taskOwners.js";
