@@ -8,24 +8,28 @@
  * 1. REPLACED_VERSION: a stage task blocked on JOB_CONTENT for a job version the job has since replaced. It can never run.
  *    `SUPERSEDED_BY_REPLACED_VERSION`.
  * 2. FETCH_NOT_NEEDED: a FETCH_JOB_CONTENT task with no named wait, owned through its observation, on a job that has a current
- *    decision: the job was decided from other content. Closing requests nothing. `FETCH_NOT_NEEDED_JOB_DECIDED`.
- * 3. CONTENT_WAIT_ON_DECIDED_JOB: a stage task blocked on JOB_CONTENT for the job's CURRENT version, where the job's current
- *    decision needs no match. Content that arrives later normalises into a new job version with new task keys, so nothing is
- *    lost. `CONTENT_WAIT_ON_DECIDED_JOB`.
+ *    decision AND complete content for its latest version (`decidableJobVersionSql`: description COMPLETE plus source content
+ *    evidence). Closing requests nothing. A fetch task on a job without complete content is NOT closed: its failure keeps the
+ *    job out of snippet-expiry archiving (src/ingestion/snippetExpiry.ts `fetch_infra_failure`, invariant 1).
+ *    `FETCH_NOT_NEEDED_JOB_DECIDED`.
+ * 3. CONTENT_WAIT_ON_DECIDED_JOB: a stage task blocked on JOB_CONTENT for the job's CURRENT version, where the job is UNMATCHED
+ *    and its decision needs no match. Any other state is unclassified. `CONTENT_WAIT_ON_DECIDED_JOB`.
  *
  * Selection reads the rows of the check itself (`listBlockedTasksOnDecidedJobs`), so plan and check cannot drift; the AI score
  * cut-off wait is left out exactly as the check leaves it out. A row the check counts that fits no group is reported as
- * unclassified and never closed. Closing keeps the row, its blocked_on, blocked_reason, last_error and attempt history, and sets
- * COMPLETED with the reason as repair_action (the shape of the other recorded no-ops, src/tasks/designedNoOps.ts). No enqueue or
- * seed reopens these reasons: `enqueuePipelineTask` reopens only BLOCKED_DEPENDENCY rows and COMPLETED rows whose repair_action is
- * one of SUPERSEDED_BY_GATE_OUTCOME, SKIPPED_JOB_IS_LEAD and SKIPPED_CLOSING_DATE_PASSED. For group 1 the version is gone; for
- * group 2 the job is decided; for group 3 a new content version has a new task key.
+ * unclassified and never closed. Closing keeps the row, its blocked_on, last_error and attempt history, sets COMPLETED with the
+ * reason as repair_action, and records who closed it, why and when in blocked_reason (ending with the reason it had). The three
+ * codes are REOPENABLE like SUPERSEDED_BY_GATE_OUTCOME (`pipelineTasks.ts`): `enqueuePipelineTask` and the seeds reopen the row
+ * when the same task key is needed again (a replaced version that becomes latest again, content evidence arriving on the same
+ * version), so a closure never suppresses future needed work. A reopened task that blocks again is counted by the check again.
  *
  * Nothing here makes a request or changes a job: only `pipeline_tasks` rows are written, through the orchestration repository.
  */
 import type pg from "pg";
 
-import { closeBlockedPipelineTasks } from "../platform/orchestration/index.js";
+import { readObservationSourceUrls } from "../modules/catalog/index.js";
+import { closeBlockedPipelineTasks, lockBlockedPipelineTasks } from "../platform/orchestration/index.js";
+import { reportRankingIntegrity } from "../pipeline/rankingIntegrity.js";
 import { isLinkedInHostname } from "../platform/security/index.js";
 import {
   CONTENT_WAIT_ON_DECIDED_JOB,
@@ -126,7 +130,8 @@ export function classifyBlockedTask(rows: readonly BlockedTaskOnDecidedJobRow[])
   if (new Set(rows.map((row) => row.canonicalJobId)).size !== 1) return { unclassified: "BELONGS_TO_MORE_THAN_ONE_JOB" };
   if (first.taskType === "FETCH_JOB_CONTENT") {
     if (first.blockedOnEmpty && first.observationId && rows.some((row) => row.ownership === "OBSERVATION")) {
-      return { group: "FETCH_NOT_NEEDED" };
+      // Without complete content the task's failure is what keeps snippet expiry from archiving the job: leave it blocked.
+      return first.contentComplete ? { group: "FETCH_NOT_NEEDED" } : { unclassified: "JOB_CONTENT_NOT_COMPLETE" };
     }
     return { unclassified: "FETCH_TASK_WITH_A_NAMED_WAIT_OR_NO_OBSERVATION" };
   }
@@ -140,6 +145,9 @@ export function classifyBlockedTask(rows: readonly BlockedTaskOnDecidedJobRow[])
       : { unclassified: "VERSION_NOT_A_VERSION_OF_THE_JOB" };
   }
   if (first.decisionNeedsMatch) return { unclassified: "CURRENT_VERSION_AND_DECISION_NEEDS_A_MATCH" };
+  // Only UNMATCHED is final for the stages named. PREQUALIFIED, ROUTING_DEFERRED and routable verification are what the route
+  // and embedding seeds exist for.
+  if (first.processingState !== "UNMATCHED") return { unclassified: "CURRENT_VERSION_STATE_NOT_UNMATCHED" };
   return { group: "CONTENT_WAIT_ON_DECIDED_JOB" };
 }
 
@@ -149,14 +157,8 @@ async function hostsOfObservations(
   workspaceId: string,
   observationIds: readonly string[],
 ): Promise<Map<string, HostInfo>> {
-  const hosts = new Map<string, HostInfo>();
-  if (observationIds.length === 0) return hosts;
-  const { rows } = await db.query(
-    `SELECT id::text AS id, source_url FROM raw_job_observations WHERE workspace_id = $1::uuid AND id = ANY($2::uuid[])`,
-    [workspaceId, [...observationIds]],
-  );
-  for (const row of rows) hosts.set(row.id as string, classifyHost(row.source_url as string | null));
-  return hosts;
+  const urls = await readObservationSourceUrls(db, workspaceId, observationIds);
+  return new Map([...urls].map(([id, url]) => [id, classifyHost(url)]));
 }
 
 /** Read only. Plans the closure of exactly the tasks the check counts; anything that fits no group is only reported. */
@@ -239,6 +241,8 @@ export class ClosureRegressionError extends Error {
 export interface ClosureResult {
   readonly plan: ClosurePlan;
   readonly closedTaskIds: readonly string[];
+  /** Planned tasks that were not closed because they were no longer blocked or no longer classified as planned. */
+  readonly skippedTaskIds: readonly string[];
   /** The check's count and every zero check's total before and after the closure, in this transaction. */
   readonly checkCountBefore: number;
   readonly checkCountAfter: number;
@@ -249,10 +253,33 @@ export interface ClosureResult {
 const totalsOf = (checks: ReadonlyArray<{ name: string; total: number }>): Record<string, number> =>
   Object.fromEntries(checks.map((check) => [check.name, check.total]));
 
+/** The recorded actor of a closure, in blocked_reason. */
+export const CLOSURE_ACTOR = "script:close_stale_blocked_tasks";
+const SAMPLE_SIZE = 10;
+const TARGET_CHECK = "blocked_task_on_decided_job";
+
+type CheckReading = ReadonlyArray<{ name: string; total: number; sample: readonly string[] }>;
+
+/** Every check other than the one being repaired, each on its own: a total that rose, or a new id where the whole list was visible. */
+function risenChecks(before: CheckReading, after: CheckReading, rankingBefore: string, rankingAfter: string): string[] {
+  const risen: string[] = [];
+  for (const check of after) {
+    if (check.name === TARGET_CHECK) continue;
+    const earlier = before.find((candidate) => candidate.name === check.name);
+    const earlierTotal = earlier?.total ?? 0;
+    const earlierIds = new Set(earlier?.sample ?? []);
+    const newId = earlierTotal <= SAMPLE_SIZE && check.sample.some((id) => !earlierIds.has(id));
+    if (check.total > earlierTotal || newId) risen.push(check.name);
+  }
+  if (rankingBefore !== rankingAfter) risen.push("ranking_integrity");
+  return risen.sort();
+}
+
 /**
- * Closes the planned tasks. Call it inside ONE transaction that is committed only when it returns: it reads every zero check
- * before and after, and throws ClosureRegressionError when any check other than the one being repaired went up. A task that is
- * no longer blocked when the statement runs is left alone. Running it again closes nothing more.
+ * Closes the planned tasks. Call it inside ONE transaction that is committed only when it returns. The selected rows are locked
+ * (FOR UPDATE) and the whole plan is made again in the same transaction; a task that is no longer blocked, or is no longer in the
+ * group it was planned in, is skipped and reported, not closed. Every zero check and the ranking integrity report are read before
+ * and after, and ClosureRegressionError is thrown when any check other than the one being repaired rose.
  */
 export async function applyBlockedTaskClosure(
   db: ClosureDb,
@@ -260,22 +287,31 @@ export async function applyBlockedTaskClosure(
   options: { maxTasks?: number } = {},
 ): Promise<ClosureResult> {
   const before = await runZeroChecks(asQueryable(db), workspaceId, { phase: "post" });
+  const rankingBefore = JSON.stringify(await reportRankingIntegrity(asQueryable(db), workspaceId));
   const plan = await planBlockedTaskClosure(db, workspaceId, options);
+  const locked = new Set(await lockBlockedPipelineTasks(db, workspaceId, plan.selected.map((task) => task.taskId)));
+  // The selection again, now that the rows cannot change: only a task still in the group it was planned in is closed.
+  const fresh = await planBlockedTaskClosure(db, workspaceId, { maxTasks: 1_000_000 });
+  const groupNow = new Map(fresh.selected.map((task) => [task.taskId, task.group]));
+  const toClose = plan.selected.filter((task) => locked.has(task.taskId) && groupNow.get(task.taskId) === task.group);
   const closedTaskIds = await closeBlockedPipelineTasks(
     db,
     workspaceId,
-    plan.selected.map((task) => ({ taskId: task.taskId, repairAction: task.repairAction })),
+    toClose.map((task) => ({ taskId: task.taskId, repairAction: task.repairAction })),
+    CLOSURE_ACTOR,
   );
+  const closed = new Set(closedTaskIds);
+  const skippedTaskIds = plan.selected.map((task) => task.taskId).filter((id) => !closed.has(id));
   const after = await runZeroChecks(asQueryable(db), workspaceId, { phase: "post" });
+  const rankingAfter = JSON.stringify(await reportRankingIntegrity(asQueryable(db), workspaceId));
   const totalsBefore = totalsOf(before);
   const totalsAfter = totalsOf(after);
-  const worse = Object.keys(totalsAfter)
-    .filter((name) => name !== "blocked_task_on_decided_job" && totalsAfter[name]! > (totalsBefore[name] ?? 0))
-    .sort();
+  const worse = risenChecks(before, after, rankingBefore, rankingAfter);
   if (worse.length > 0) throw new ClosureRegressionError(worse);
   return {
     plan,
     closedTaskIds,
+    skippedTaskIds,
     checkCountBefore: totalsBefore.blocked_task_on_decided_job ?? 0,
     checkCountAfter: totalsAfter.blocked_task_on_decided_job ?? 0,
     totalsBefore,

@@ -127,7 +127,7 @@ export function formatPlan(plan: ClosurePlan): string[] {
 export function formatResult(result: ClosureResult): string[] {
   const raised = Object.entries(result.totalsAfter).filter(([, total]) => total > 0).map(([name, total]) => `${name}=${total}`);
   return [
-    `closed ${result.closedTaskIds.length} task(s) of ${result.plan.selected.length} planned`,
+    `closed ${result.closedTaskIds.length} task(s) of ${result.plan.selected.length} planned (${result.skippedTaskIds.length} skipped: no longer blocked or no longer in the planned group)`,
     `check blocked_task_on_decided_job: before ${result.checkCountBefore}, after ${result.checkCountAfter}`,
     `zero checks above 0 after the closure: ${raised.length === 0 ? "none" : raised.join(", ")}`,
   ];
@@ -173,7 +173,7 @@ export async function runClosureCommand(
       if (args.confirmWorkspace && args.confirmWorkspace.toLowerCase() !== workspaceId.toLowerCase()) {
         throw new MigrationTargetError("Refusing to run: --confirm-workspace must equal the resolved workspace id.");
       }
-      lines.push(`workspace=${workspaceId} mode=${args.apply ? "APPLY" : "DRY RUN"} max_tasks=${maxTasks}`);
+      lines.push(`workspace=${workspaceId.slice(0, 8)} mode=${args.apply ? "APPLY" : "DRY RUN"} max_tasks=${maxTasks}`);
       return workspaceId;
     };
     if (args.apply) {

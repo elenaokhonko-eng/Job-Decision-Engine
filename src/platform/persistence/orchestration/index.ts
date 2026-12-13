@@ -79,20 +79,43 @@ export interface BlockedTaskClosure {
 }
 
 /**
+ * Locks the listed tasks that are still `BLOCKED_DEPENDENCY` (FOR UPDATE, until the transaction ends) and returns their ids, so
+ * a worker cannot wake, fail or complete them between the caller's last read and the closure.
+ */
+export async function lockBlockedPipelineTasks(
+  db: PipelineTaskQueryable,
+  workspaceId: string,
+  taskIds: readonly string[],
+): Promise<string[]> {
+  if (taskIds.length === 0) return [];
+  const { rows } = await db.query(
+    `SELECT id::text AS id FROM pipeline_tasks
+      WHERE workspace_id = $1::uuid AND id = ANY($2::uuid[]) AND status = 'BLOCKED_DEPENDENCY'
+      ORDER BY id FOR UPDATE`,
+    [workspaceId, [...taskIds]],
+  );
+  return rows.map((row) => row.id as string);
+}
+
+/**
  * Closes tasks that are still `BLOCKED_DEPENDENCY` as COMPLETED with a recorded reason, in one statement. The row stays: its
- * `blocked_on`, `blocked_reason`, `last_error`, payload, attempt count and attempt history are kept, so the closure can be
- * read back. A row that is no longer blocked (a worker woke it meanwhile) is left alone and not returned. Returns the ids closed.
+ * `blocked_on`, `last_error`, payload, attempt count and attempt history are kept, and `blocked_reason` becomes a structured
+ * note of who closed it, why and when, ending with the reason it had (`CLOSED_BY <actor> reason=<code> at=<time>; was: <old>`).
+ * A row that is no longer blocked is left alone and not returned. Returns the ids closed.
  */
 export async function closeBlockedPipelineTasks(
   db: PipelineTaskQueryable,
   workspaceId: string,
   closures: readonly BlockedTaskClosure[],
+  actor: string,
 ): Promise<string[]> {
   if (closures.length === 0) return [];
   const { rows } = await db.query(
     `UPDATE pipeline_tasks task
         SET status = 'COMPLETED',
             repair_action = closure.repair_action,
+            blocked_reason = 'CLOSED_BY ' || $3::text || ' reason=' || closure.repair_action || ' at=' || to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+                             || '; was: ' || COALESCE(task.blocked_reason, ''),
             lease_id = NULL,
             lease_expires_at = NULL,
             heartbeat_at = NULL,
@@ -104,7 +127,7 @@ export async function closeBlockedPipelineTasks(
         AND task.id = closure.task_id
         AND task.status = 'BLOCKED_DEPENDENCY'
       RETURNING task.id::text AS id`,
-    [workspaceId, JSON.stringify(closures.map((closure) => ({ task_id: closure.taskId, repair_action: closure.repairAction })))],
+    [workspaceId, JSON.stringify(closures.map((closure) => ({ task_id: closure.taskId, repair_action: closure.repairAction }))), actor],
   );
   return rows.map((row) => row.id as string);
 }

@@ -27,7 +27,7 @@ import {
   supersededProfileMatchSql,
 } from "./stageTaskWorker.js";
 import { ROUTABLE_WORKABILITY_VERIFICATION_CODES, STATES_PAST_GATE } from "../pipeline/verificationRouting.js";
-import { findTasksCompletedWithoutResult } from "./completedWithoutResult.js";
+import { decidableJobVersionSql, findTasksCompletedWithoutResult } from "./completedWithoutResult.js";
 
 type Queryable = Pick<pg.PoolClient, "query">;
 
@@ -501,6 +501,10 @@ export interface BlockedTaskOnDecidedJobRow {
   readonly latestJobVersionId: string;
   /** The job's decision needs a current match (decisionRequiresMatchSql). */
   readonly decisionNeedsMatch: boolean;
+  /** The job's processing state (processing_state, else processing_status). */
+  readonly processingState: string | null;
+  /** The latest version has complete content: decidableJobVersionSql (description COMPLETE and source content evidence). */
+  readonly contentComplete: boolean;
 }
 
 /**
@@ -511,7 +515,7 @@ export async function listBlockedTasksOnDecidedJobs(db: Queryable, workspaceId: 
   const { rows } = await db.query<{
     id: string; task_type: string; waits_on: string; blocked_on_empty: boolean; cutoff_wait: boolean; canonical_job_id: string;
     ownership: BlockedTaskOwnership; task_job_version_id: string | null; observation_id: string | null;
-    latest_job_version_id: string; decision_needs_match: boolean;
+    latest_job_version_id: string; decision_needs_match: boolean; processing_state: string | null; content_complete: boolean;
   }>(
     `WITH blocked AS (
        SELECT id, workspace_id, task_type, blocked_on, payload
@@ -535,10 +539,13 @@ export async function listBlockedTasksOnDecidedJobs(db: Queryable, workspaceId: 
             task.payload->>'job_version_id' AS task_job_version_id,
             task.payload->>'observation_id' AS observation_id,
             c.latest_job_version_id::text AS latest_job_version_id,
-            (${decisionRequiresMatchSql("c")}) AS decision_needs_match
+            (${decisionRequiresMatchSql("c")}) AS decision_needs_match,
+            COALESCE(c.processing_state, c.processing_status) AS processing_state,
+            (${decidableJobVersionSql("c", "latest_version")}) AS content_complete
        FROM owned
        JOIN blocked task ON task.id = owned.id
        JOIN canonical_jobs c ON c.workspace_id = task.workspace_id AND c.id = owned.canonical_job_id
+       JOIN job_versions latest_version ON latest_version.workspace_id = c.workspace_id AND latest_version.id = c.latest_job_version_id
        JOIN deterministic_decisions d
          ON d.workspace_id = c.workspace_id AND d.id = c.latest_deterministic_decision_id
         AND d.job_version_id = c.latest_job_version_id
@@ -562,6 +569,8 @@ export async function listBlockedTasksOnDecidedJobs(db: Queryable, workspaceId: 
     observationId: row.observation_id,
     latestJobVersionId: row.latest_job_version_id,
     decisionNeedsMatch: row.decision_needs_match,
+    processingState: row.processing_state,
+    contentComplete: row.content_complete,
   }));
 }
 

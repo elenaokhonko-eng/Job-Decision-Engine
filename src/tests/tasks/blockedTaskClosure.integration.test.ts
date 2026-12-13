@@ -143,12 +143,21 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
       replaced: await decidedJob("replaced"),
       nomatch: await decidedJob("nomatch"),
       archived: await decidedJob("archived"),
+      snippet: await decidedJob("snippet"),
+      verif: await decidedJob("verif"),
     };
     const ids = Object.values(jobs).map((job) => job.canonicalJobId);
     await query(`UPDATE canonical_jobs SET is_test_fixture = NOT (id = ANY($1::uuid[]))`, [ids]);
 
     // The decision of this job needs no match.
     await query(`UPDATE canonical_jobs SET processing_state = 'UNMATCHED', processing_status = 'UNMATCHED' WHERE id = $1`, [jobs.unmatched.canonicalJobId]);
+    // Decided, but its content is not complete: its failed fetch is what keeps snippet expiry from archiving it.
+    await query(`UPDATE canonical_jobs SET description_quality_status = 'INCOMPLETE' WHERE id = $1`, [jobs.snippet.canonicalJobId]);
+    // Decided in a state that needs no match but is not UNMATCHED: the route and embedding seeds still work on it.
+    await query(
+      `UPDATE canonical_jobs SET processing_state = 'NEEDS_VERIFICATION', processing_status = 'NEEDS_VERIFICATION', gate_decision = 'NEEDS_VERIFICATION' WHERE id = $1`,
+      [jobs.verif.canonicalJobId],
+    );
     // This job has no decision for its latest version: it is replaced after it was decided.
     await query(
       `INSERT INTO job_versions (workspace_id, canonical_job_id, version_number, content_hash, description_text)
@@ -199,6 +208,9 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
       unclassified: [
         await blockedTask("DECIDE_RECOMMENDATION", "u-other-wait", payloadOf(jobs.current), "PROFILE_VERSION_ACTIVE"),
         await blockedTask("ROUTE_LANE", "u-needs-match", payloadOf(jobs.employer), "JOB_CONTENT"),
+        // A fetch task of a decided job whose content is not complete, and a current-version wait of a job that is not UNMATCHED.
+        await blockedTask("FETCH_JOB_CONTENT", "u-snippet-fetch", { observation_id: await observationOf(jobs.snippet, EMPLOYER_URL) }, null),
+        await blockedTask("ROUTE_LANE", "u-not-unmatched", payloadOf(jobs.verif), "JOB_CONTENT"),
       ],
       notCounted: {
         // A job without a decision for its latest version.
@@ -230,6 +242,8 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     expect(plan.unclassified.map((task) => [task.taskId, task.reason]).sort()).toEqual([
       [world.unclassified[0], "NOT_WAITING_FOR_JOB_CONTENT"],
       [world.unclassified[1], "CURRENT_VERSION_AND_DECISION_NEEDS_A_MATCH"],
+      [world.unclassified[2], "JOB_CONTENT_NOT_COMPLETE"],
+      [world.unclassified[3], "CURRENT_VERSION_STATE_NOT_UNMATCHED"],
     ].sort());
     expect(plan.cutoffWaits).toBe(1);
     expect(plan.truncated).toBe(0);
@@ -259,7 +273,7 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     expect(result.exitCode).toBe(0);
     const text = result.lines.join("\n");
     expect(text).toContain("mode=DRY RUN max_tasks=100");
-    expect(text).toContain("check blocked_task_on_decided_job: 12");
+    expect(text).toContain("check blocked_task_on_decided_job: 14");
     expect(text).toContain("group REPLACED_VERSION reason=SUPERSEDED_BY_REPLACED_VERSION: 5 closable, 5 in this run");
     expect(text).toContain("group FETCH_NOT_NEEDED reason=FETCH_NOT_NEEDED_JOB_DECIDED: 2 closable, 2 in this run");
     expect(text).toContain("group CONTENT_WAIT_ON_DECIDED_JOB reason=CONTENT_WAIT_ON_DECIDED_JOB: 3 closable, 3 in this run");
@@ -267,7 +281,7 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     expect(text).toContain(`task=${world.group2Linkedin.slice(0, 8)} job=${world.jobs.current.canonicalJobId.slice(0, 8)} type=FETCH_JOB_CONTENT host=www.linkedin.com linkedin`);
     expect(text).toContain(`task=${world.group2Employer.slice(0, 8)} job=${world.jobs.employer.canonicalJobId.slice(0, 8)} type=FETCH_JOB_CONTENT host=${EMPLOYER_HOST} NOT-LINKEDIN`);
     expect(text).toContain(`WARNING: fetch tasks on a host that is not LinkedIn: ${EMPLOYER_HOST}`);
-    expect(text).toContain("unclassified (counted by the check, fit no group, never closed): 2");
+    expect(text).toContain("unclassified (counted by the check, fit no group, never closed): 4");
     expect(text).toContain("ai_score_cutoff_wait (reported by the check, not counted, never closed): 1");
     expect(text).toContain("Dry run: nothing was written.");
     // Never a full id, a URL, a query string, a title or an employer name.
@@ -303,17 +317,17 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     const capped = await command(["--apply", confirm, "--max-tasks=4"]);
     expect(capped.exitCode).toBe(0);
     const cappedText = capped.lines.join("\n");
-    expect(cappedText).toContain("closed 4 task(s) of 4 planned");
+    expect(cappedText).toContain("closed 4 task(s) of 4 planned (0 skipped");
     expect(cappedText).toContain("TRUNCATED: 6 more closable task(s) not in this run (--max-tasks=4)");
-    expect(cappedText).toContain("check blocked_task_on_decided_job: before 12, after 8");
-    expect((await blockedTasksOnDecidedJobs(s().db, s().ctx.workspaceId)).total).toBe(8);
+    expect(cappedText).toContain("check blocked_task_on_decided_job: before 14, after 10");
+    expect((await blockedTasksOnDecidedJobs(s().db, s().ctx.workspaceId)).total).toBe(10);
 
     const applied = await command(["--apply", confirm]);
     expect(applied.exitCode).toBe(0);
     const text = applied.lines.join("\n");
-    expect(text).toContain("closed 6 task(s) of 6 planned");
-    expect(text).toContain("check blocked_task_on_decided_job: before 8, after 2");
-    expect(text).toContain("2 task(s) are still counted by the check");
+    expect(text).toContain("closed 6 task(s) of 6 planned (0 skipped");
+    expect(text).toContain("check blocked_task_on_decided_job: before 10, after 4");
+    expect(text).toContain("4 task(s) are still counted by the check");
 
     const expectClosed = async (ids: readonly string[], repairAction: string) => {
       for (const id of ids) {
@@ -322,11 +336,15 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
         expect(stored).toMatchObject({
           status: "COMPLETED", repair_action: repairAction,
           // The history stays: what it waited on, why, the error and the attempts it used.
-          blocked_on: original.blocked_on, blocked_reason: original.blocked_reason, last_error: original.last_error,
+          blocked_on: original.blocked_on, last_error: original.last_error,
           attempt_count: original.attempt_count, payload: original.payload, task_key: original.task_key,
           lease_id: null, claimed_by: null,
         });
         expect(stored.completed_at).not.toBeNull();
+        // Who closed it, why and when, followed by the reason it had.
+        expect(stored.blocked_reason).toMatch(
+          new RegExp(`^CLOSED_BY script:close_stale_blocked_tasks reason=${repairAction} at=\\d{4}-\\d{2}-\\d{2}T[\\d:]+Z; was: ${original.blocked_reason}$`),
+        );
       }
     };
     await expectClosed(world.group1, "SUPERSEDED_BY_REPLACED_VERSION");
@@ -353,13 +371,13 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     for (const [name, total] of Object.entries(zeroAfter)) {
       if (name !== "blocked_task_on_decided_job") expect([name, total]).toEqual([name, zeroBefore[name]]);
     }
-    expect(zeroAfter.blocked_task_on_decided_job).toBe(2);
+    expect(zeroAfter.blocked_task_on_decided_job).toBe(4);
 
     // A rerun closes nothing more and changes nothing.
     const snapshot = await taskRows();
     const again = await command(["--apply", confirm]);
     expect(again.exitCode).toBe(0);
-    expect(again.lines.join("\n")).toContain("closed 0 task(s) of 0 planned");
+    expect(again.lines.join("\n")).toContain("closed 0 task(s) of 0 planned (0 skipped");
     expect(await taskRows()).toEqual(snapshot);
 
     // With the two tasks the plan does not own repaired, the check reads 0.
@@ -368,7 +386,7 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     expect((await totals()).blocked_task_on_decided_job).toBe(0);
   });
 
-  it("no enqueue or seed reopens a closed row: each closed identity stays COMPLETED", async () => {
+  it("a closed row is reopened when the same task key is needed again, for each of the three codes", async () => {
     const closed = await query<{ task_type: string; task_key: string; payload: Record<string, string>; status: string; repair_action: string }>(
       `SELECT task_type, task_key, payload, status, repair_action FROM pipeline_tasks
         WHERE repair_action IN ('SUPERSEDED_BY_REPLACED_VERSION', 'FETCH_NOT_NEEDED_JOB_DECIDED', 'CONTENT_WAIT_ON_DECIDED_JOB') ORDER BY task_key`,
@@ -376,14 +394,17 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     expect(closed).toHaveLength(10);
     for (const task of closed) {
       const again = await enqueuePipelineTask({ taskType: task.task_type, taskKey: task.task_key, payload: task.payload }, s().db, { context: s().ctx });
-      expect(again).toMatchObject({ inserted: false, reactivated: false });
+      expect(again).toMatchObject({ inserted: false, reactivated: true });
     }
-    const after = await query<{ status: string; repair_action: string }>(
-      `SELECT status, repair_action FROM pipeline_tasks WHERE task_key = ANY($1::text[]) ORDER BY task_key`,
+    const after = await query<{ status: string; repair_action: string | null; blocked_on: string | null; completed_at: Date | null }>(
+      `SELECT status, repair_action, blocked_on, completed_at FROM pipeline_tasks WHERE task_key = ANY($1::text[]) ORDER BY task_key`,
       [closed.map((task) => task.task_key)],
     );
-    expect(after.every((task) => task.status === "COMPLETED")).toBe(true);
-    expect(after.map((task) => task.repair_action)).toEqual(closed.map((task) => task.repair_action));
+    expect(after).toHaveLength(10);
+    for (const task of after) expect(task).toMatchObject({ status: "PENDING", repair_action: null, blocked_on: null, completed_at: null });
+    expect(new Set(closed.map((task) => task.repair_action))).toEqual(
+      new Set(["SUPERSEDED_BY_REPLACED_VERSION", "FETCH_NOT_NEEDED_JOB_DECIDED", "CONTENT_WAIT_ON_DECIDED_JOB"]),
+    );
   });
 
   it("each closure reason is a designed no-op for the completed-without-result check, and a bare COMPLETED row is not", async () => {
@@ -400,28 +421,61 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
   });
 
   it("a closure that would raise another zero check is refused and rolled back", async () => {
-    const target = world.jobs.unmatched;
+    // A decided UNMATCHED / POLICY_NO_MATCH job with a published embedding and a lane decision from an older router rule. While its
+    // ROUTE_LANE task is blocked on JOB_CONTENT the stale-stage check leaves it alone; once the task is closed the check counts it.
+    const target = await decidedJob("regress");
+    await query(`UPDATE canonical_jobs SET processing_state = 'UNMATCHED', processing_status = 'UNMATCHED', routing_disposition = 'POLICY_NO_MATCH' WHERE id = $1`, [target.canonicalJobId]);
+    const copied = await query<{ id: string }>(
+      `INSERT INTO lane_decisions (workspace_id, canonical_job_id, job_version_id, decision_hash, schema_version, model_version, lane_snapshot, decision_json)
+       SELECT workspace_id, canonical_job_id, job_version_id, 'old-' || gen_random_uuid()::text, schema_version, 'old-rule-0', lane_snapshot, decision_json
+         FROM lane_decisions WHERE job_version_id = $1 ORDER BY created_at DESC LIMIT 1 RETURNING id::text AS id`,
+      [target.jobVersionId],
+    );
+    await query(`UPDATE canonical_jobs SET latest_lane_decision_id = $2 WHERE id = $1`, [target.canonicalJobId, copied[0]!.id]);
     const taskId = await blockedTask("ROUTE_LANE", "g3-regression", { canonical_job_id: target.canonicalJobId, job_version_id: target.jobVersionId }, "JOB_CONTENT");
-    // A transaction whose zero checks get worse after the closure: the second reading shows a new problem.
+    const staleBefore = (await totals()).stage_result_older_than_rule_version;
+    expect((await planBlockedTaskClosure(s().db, s().ctx.workspaceId)).selected.map((task) => task.taskId)).toContain(taskId);
+
     const client = s().db;
     await client.query("BEGIN");
     try {
-      let readings = 0;
-      const db = {
-        query: async (sql: string, params?: unknown[]) => {
-          const result = await client.query(sql, params);
-          // After the closure statement, make the next reading of the unevaluated-link check report a row.
-          if (/^\s*UPDATE pipeline_tasks task/.test(sql)) readings += 1;
-          if (readings > 0 && /FROM canonical_jobs c JOIN latest l ON l\.canonical_job_id = c\.id/.test(sql)) {
-            return { rows: [{ id: crypto.randomUUID() }] };
-          }
-          return result;
-        },
-      };
-      await expect(applyBlockedTaskClosure(db, s().ctx.workspaceId)).rejects.toBeInstanceOf(ClosureRegressionError);
+      await expect(applyBlockedTaskClosure(client, s().ctx.workspaceId)).rejects.toThrow(/Refusing: closing these tasks would raise another zero check \(stage_result_older_than_rule_version\)/);
+      // The closing statement did run inside the transaction, and the check really did rise on it.
+      expect((await totals()).stage_result_older_than_rule_version).toBeGreaterThan(staleBefore!);
     } finally {
       await client.query("ROLLBACK");
     }
     expect((await row(taskId)).status).toBe("BLOCKED_DEPENDENCY");
+    expect((await totals()).stage_result_older_than_rule_version).toBe(staleBefore);
+    await query(`DELETE FROM pipeline_tasks WHERE id = $1`, [taskId]);
+  });
+
+  it("a task that changed after the plan is skipped and reported, not closed", async () => {
+    const target = world.jobs.unmatched;
+    const payload = { canonical_job_id: target.canonicalJobId, job_version_id: target.jobVersionId };
+    const woken = await blockedTask("MATCH_PROFILE_EVIDENCE", "skip-woken", payload, "JOB_CONTENT");
+    const kept = await blockedTask("PUBLISH_EMBEDDING", "skip-kept", payload, "JOB_CONTENT");
+    const client = s().db;
+    let planned = false;
+    // A worker wakes one task right after the plan was made (the first statement that locks rows).
+    const db = {
+      query: async (sql: string, params?: unknown[]) => {
+        if (!planned && /FOR UPDATE/.test(sql)) {
+          planned = true;
+          await client.query(`UPDATE pipeline_tasks SET status = 'PENDING', blocked_on = NULL WHERE id = $1`, [woken]);
+        }
+        return client.query(sql, params);
+      },
+    };
+    await client.query("BEGIN");
+    try {
+      const result = await applyBlockedTaskClosure(db, s().ctx.workspaceId);
+      expect(result.closedTaskIds).toEqual([kept]);
+      expect(result.skippedTaskIds).toEqual([woken]);
+    } finally {
+      await client.query("COMMIT");
+    }
+    expect((await row(woken)).status).toBe("PENDING");
+    expect((await row(kept)).status).toBe("COMPLETED");
   });
 });

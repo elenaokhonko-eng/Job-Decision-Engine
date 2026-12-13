@@ -1,6 +1,7 @@
 export {
   closeBlockedPipelineTasks,
   insertPendingPipelineTasks,
+  lockBlockedPipelineTasks,
   selectPipelineTaskStates,
   type BlockedTaskClosure,
   type PendingPipelineTaskRow,

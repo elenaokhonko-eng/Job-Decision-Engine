@@ -8,7 +8,7 @@ import type { BlockedTaskOnDecidedJobRow } from "../../tasks/integrityZeroChecks
 const row = (over: Partial<BlockedTaskOnDecidedJobRow> = {}): BlockedTaskOnDecidedJobRow => ({
   taskId: "t1", taskType: "ROUTE_LANE", waitsOn: "JOB_CONTENT", blockedOnEmpty: false, cutoffWait: false,
   canonicalJobId: "job-1", ownership: "VERSION", taskJobVersionId: "v-old", observationId: null,
-  latestJobVersionId: "v-new", decisionNeedsMatch: false, ...over,
+  latestJobVersionId: "v-new", decisionNeedsMatch: false, processingState: "UNMATCHED", contentComplete: true, ...over,
 });
 
 describe("host classification", () => {
@@ -53,11 +53,18 @@ describe("closure groups", () => {
     expect(classifyBlockedTask([row({ taskJobVersionId: "v-new" })])).toEqual({ group: "CONTENT_WAIT_ON_DECIDED_JOB" });
     expect(classifyBlockedTask([row({ taskJobVersionId: "v-new", decisionNeedsMatch: true })]))
       .toEqual({ unclassified: "CURRENT_VERSION_AND_DECISION_NEEDS_A_MATCH" });
+    // Only UNMATCHED: the states the route and embedding seeds still work on are left blocked.
+    for (const state of ["PREQUALIFIED", "ROUTING_DEFERRED", "NEEDS_VERIFICATION", "RAW_STAGED", "HARD_REJECTED", null]) {
+      expect(classifyBlockedTask([row({ taskJobVersionId: "v-new", processingState: state })]))
+        .toEqual({ unclassified: "CURRENT_VERSION_STATE_NOT_UNMATCHED" });
+    }
   });
 
   it("group 2: a fetch task with no named wait, owned through its observation", () => {
     const fetch = row({ taskType: "FETCH_JOB_CONTENT", waitsOn: "UNKNOWN", blockedOnEmpty: true, ownership: "OBSERVATION", observationId: "o1", taskJobVersionId: null });
     expect(classifyBlockedTask([fetch])).toEqual({ group: "FETCH_NOT_NEEDED" });
+    // Without complete content the task's failure protects the job from snippet-expiry archiving.
+    expect(classifyBlockedTask([{ ...fetch, contentComplete: false }])).toEqual({ unclassified: "JOB_CONTENT_NOT_COMPLETE" });
     expect(classifyBlockedTask([{ ...fetch, blockedOnEmpty: false, waitsOn: "JOB_CONTENT" }]))
       .toEqual({ unclassified: "FETCH_TASK_WITH_A_NAMED_WAIT_OR_NO_OBSERVATION" });
     expect(classifyBlockedTask([{ ...fetch, observationId: null }]))

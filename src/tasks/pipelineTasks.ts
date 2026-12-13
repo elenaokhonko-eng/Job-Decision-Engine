@@ -7,6 +7,7 @@ import { countedAttempts, insertPendingPipelineTasks, selectPipelineTaskStates, 
 import { archivedJobForPipelineTask, pipelineTaskTargetsArchivedJobSql } from "./jobArchiveGuard.js";
 import { DECIDER_VERSION } from "../pipeline/deciderVersion.js";
 import { OUTCOME_CONFLICT_REPAIR_ACTION, deciderReachableSql } from "./seedQueryScope.js";
+import { CONTENT_WAIT_ON_DECIDED_JOB, FETCH_NOT_NEEDED_JOB_DECIDED, SUPERSEDED_BY_REPLACED_VERSION } from "./designedNoOps.js";
 import {
   createTaskIntentV2,
   TaskIntentV2Schema,
@@ -113,6 +114,20 @@ export interface ReplayDeadLetterPipelineTaskResult {
 export const JOB_IS_LEAD_NO_OP_REPAIR_ACTION = "SKIPPED_JOB_IS_LEAD";
 /** The same for a job hidden by a passed closing date: reopened once a re-check has opened it. */
 export const CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION = "SKIPPED_CLOSING_DATE_PASSED";
+/**
+ * The recorded no-op closures a re-enqueue of the same task key reopens: the closed row is "closed until a seed or enqueuer
+ * needs that same key again". The three operator closures of src/tasks/blockedTaskClosure.ts are included, so a version that
+ * becomes latest again or content evidence that arrives on the same version is never left without its stage task.
+ */
+const REOPENABLE_NO_OP_REPAIR_ACTIONS: readonly string[] = [
+  "SUPERSEDED_BY_GATE_OUTCOME",
+  JOB_IS_LEAD_NO_OP_REPAIR_ACTION,
+  CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION,
+  SUPERSEDED_BY_REPLACED_VERSION,
+  FETCH_NOT_NEEDED_JOB_DECIDED,
+  CONTENT_WAIT_ON_DECIDED_JOB,
+];
+const REOPENABLE_NO_OP_SQL_LIST = REOPENABLE_NO_OP_REPAIR_ACTIONS.map((code) => `'${code}'`).join(", ");
 
 async function reopenBlockedOrSupersededTasks(client: QueryClient, workspaceId: string, taskIds: readonly string[]): Promise<number> {
   if (taskIds.length === 0) return 0;
@@ -137,7 +152,7 @@ async function reopenBlockedOrSupersededTasks(client: QueryClient, workspaceId: 
         AND id = ANY($2::uuid[])
         AND (status = 'BLOCKED_DEPENDENCY'
              OR (status = 'COMPLETED'
-                 AND repair_action IN ('SUPERSEDED_BY_GATE_OUTCOME', '${JOB_IS_LEAD_NO_OP_REPAIR_ACTION}', '${CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION}')))
+                 AND repair_action IN (${REOPENABLE_NO_OP_SQL_LIST})))
       RETURNING id
     `,
     [workspaceId, [...taskIds]],
@@ -326,7 +341,7 @@ export async function enqueuePipelineTask(
     // (a later gate version) the same task identity must run, so a re-enqueue reopens it just like a blocked task.
     const supersededByGate = existing.rows[0].status === "COMPLETED" && (await (client as QueryClient).query<{ id: string }>(
       `SELECT id FROM pipeline_tasks WHERE workspace_id = $1 AND id = $2
-          AND repair_action IN ('SUPERSEDED_BY_GATE_OUTCOME', '${JOB_IS_LEAD_NO_OP_REPAIR_ACTION}', '${CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION}')`,
+          AND repair_action IN (${REOPENABLE_NO_OP_SQL_LIST})`,
       [ctx.workspaceId, existing.rows[0].id]
     )).rows.length > 0;
     if (existing.rows[0].status === "BLOCKED_DEPENDENCY" || supersededByGate) {
@@ -396,8 +411,7 @@ export async function enqueuePipelineTasks(
     }
     existing += 1;
     if (state.status === "BLOCKED_DEPENDENCY" || (state.status === "COMPLETED" &&
-        (state.repairAction === "SUPERSEDED_BY_GATE_OUTCOME" || state.repairAction === JOB_IS_LEAD_NO_OP_REPAIR_ACTION ||
-          state.repairAction === CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION))) {
+        (state.repairAction !== null && REOPENABLE_NO_OP_REPAIR_ACTIONS.includes(state.repairAction)))) {
       blockedOrSuperseded.push(state.id);
     } else if (state.status === "COMPLETED" && task.input.taskType === "DECIDE_RECOMMENDATION" &&
         state.reassessmentReason?.startsWith("DECIDER_VERSION:")) {
