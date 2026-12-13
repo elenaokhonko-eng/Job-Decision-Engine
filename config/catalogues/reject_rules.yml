@@ -1,0 +1,76 @@
+# What a hard-reject title rule (user config section title_rules) may say, and generic starting points to copy.
+# Generic engine content: no personal data, no employers. A rule rejects only when its match holds on the title (or on
+# its main role) and its exception does not; unclear titles are never rejected. Each template is itself checked by the
+# same validator as a user rule (a test runs it), so its examples must behave as written.
+# Not here yet, pending ADR 0002 questions 14 and 15: a never-list template that takes its phrases from
+# roles.never_title_phrases, and a consulting or client-facing architecture template that needs quotable evidence.
+_meta:
+  catalogue: reject_rules
+  version: "1"
+  retrieved_on: "2026-12-14"
+  sources:
+    - name: Job Decision Engine, hard-gate title families (src/services/criteria.ts) restated as generic examples
+      url: https://github.com/elenaokhonko-eng/Job-Decision-Engine
+      licence: Same as the repository
+effects:
+  - id: HARD_REJECT
+    label: Hard reject
+    description: The job is rejected by the gate, with the quoted title as evidence.
+match_kinds:
+  - id: PHRASES
+    label: Phrases
+    description: Whole words or phrases, compared without case or punctuation.
+  - id: REGEX
+    label: Regular expression
+    description: A short case-insensitive pattern; no back-references, no repeated groups.
+scopes:
+  - id: TITLE
+    label: Whole title
+    description: The match is tried on the full job title.
+  - id: TITLE_MAIN_ROLE
+    label: Main role of the title
+    description: The match is tried on the part of the title before the first comma, bar, bracket or dash.
+reason_codes:
+  - code: NON_TARGET_ROLE_FAMILY
+    label: Role family outside the targets
+    description: The title plainly names a function the user does not apply to.
+  - code: GATE_OUT_OF_SCOPE_DOMAIN
+    label: Out-of-scope role family
+    description: The title plainly names a function outside every lane.
+templates:
+  - id: infra_hands_on
+    label: Plainly infrastructure titles
+    description: Hands-on infrastructure and operations titles. A plain "cloud architect" is not listed.
+    reason_code: NON_TARGET_ROLE_FAMILY
+    scope: TITLE_MAIN_ROLE
+    match:
+      kind: PHRASES
+      any: [infrastructure architect, site reliability, devops, network engineer, systems administrator]
+    unless:
+      kind: PHRASES
+      any: [program, governance, risk, compliance]
+    examples:
+      reject: [Senior Infrastructure Architect, Site Reliability Engineer]
+      keep: ["Program Lead, Cloud Governance", "Cloud Architect, Applied AI"]
+  - id: out_of_scope_titles
+    label: Titles outside every lane
+    description: Titles that plainly name a function no lane covers.
+    reason_code: GATE_OUT_OF_SCOPE_DOMAIN
+    scope: TITLE_MAIN_ROLE
+    match:
+      kind: PHRASES
+      any: [accountant, truck driver, retail cashier, warehouse operative]
+    examples:
+      reject: [Retail Cashier, Senior Accountant]
+      keep: ["Machine Learning Engineer, Accounting Automation"]
+  - id: hardware_titles
+    label: Hardware and firmware titles
+    description: A pattern example, hardware or firmware engineer and technician titles.
+    reason_code: NON_TARGET_ROLE_FAMILY
+    scope: TITLE_MAIN_ROLE
+    match:
+      kind: REGEX
+      pattern: '\b(hardware|firmware)\s+(engineer|technician)\b'
+    examples:
+      reject: [Senior Firmware Engineer]
+      keep: ["Software Engineer, Hardware Accelerators"]

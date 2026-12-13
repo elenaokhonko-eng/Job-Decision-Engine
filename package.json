@@ -64,6 +64,7 @@
     "gemini:models": "tsx scripts/list_gemini_models.ts",
     "models:check": "tsx scripts/check_model_ids.ts",
     "lint:boundaries": "vitest run src/tests/architecture",
+    "config:check": "tsx scripts/check_user_config.ts",
     "benchmark:ranking": "tsx scripts/benchmark_ranking.ts"
   },
   "build": {

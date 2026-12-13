@@ -1,0 +1,132 @@
+# A generic persona: an applied AI and data engineer open to remote and light hybrid work. Every value is invented.
+schema_version: user_config_v1
+config_name: Applied AI and data engineer (example)
+profile_ref:
+  profile_key: example_ai_data
+work_mode:
+  accepted_modes: [REMOTE, HYBRID]
+  preference_order: [REMOTE, HYBRID]
+  office_days:
+    accepted: [0, 1, 2]
+    without_stated_days: ACCEPT
+  home_base:
+    country: CA
+    city: Toronto
+  remote_accepted_from:
+    scope: REGION
+    region: "021"
+  travel:
+    max_percent: 15
+    frequent_travel: REJECT
+work_rules:
+  operations:
+    regular_on_call_allowed: false
+    shift_work_allowed: false
+  work_composition:
+    minimum_building_research_pct: 60
+    external_client_primary_allowed: false
+    people_management_primary_allowed: false
+title_rules:
+  - id: infra_hands_on
+    template: infra_hands_on
+    effect: HARD_REJECT
+    reason_code: NON_TARGET_ROLE_FAMILY
+    scope: TITLE_MAIN_ROLE
+    match:
+      kind: PHRASES
+      any: [infrastructure architect, site reliability, devops, network engineer]
+    unless:
+      kind: PHRASES
+      any: [program, governance, risk, compliance]
+    note: Hands-on infrastructure is not a target family.
+    examples:
+      reject: [Senior Infrastructure Architect, DevOps Engineer]
+      keep: ["Program Lead, Cloud Governance", "Cloud Architect, Applied AI"]
+  - id: hardware_titles
+    template: hardware_titles
+    effect: HARD_REJECT
+    reason_code: NON_TARGET_ROLE_FAMILY
+    scope: TITLE_MAIN_ROLE
+    match:
+      kind: REGEX
+      pattern: '\b(hardware|firmware)\s+(engineer|technician)\b'
+    examples:
+      reject: [Senior Firmware Engineer]
+      keep: ["Software Engineer, Hardware Accelerators"]
+stage3:
+  compensation:
+    target_salary_basis: GROSS
+    commercial_min_annual_sgd: 90000
+    disposition_below_floor: WARN
+  application_priority_weights:
+    base_rank_pct: 70
+    freshness_pct: 15
+    remote_freedom_pct: 15
+lane_intent:
+  schema_version: "1.0.0"
+  lane_weights:
+    CORE_AI_DATA: 50
+    LEGAL_REGTECH: 5
+    UNIVERSITY_AI_RESEARCH: 15
+    HEALTH_BIO_PHARMA: 10
+    INVESTMENT_MARKETS_FINTECH: 10
+    SOCIAL_IMPACT_MULTILATERAL: 5
+    TECHNICAL_PRODUCT_TRANSFORMATION: 5
+roles:
+  unknown_role_status: NEUTRAL
+  never_title_phrases: [receptionist]
+  management_without_hands_on: NEVER
+  stakeholder_heavy_min_mentions: 4
+  role_types:
+    - key: HANDS_ON_AI
+      label: Hands-on AI and data
+      priority: 1
+      status: TARGET
+      ordering: STANDARD
+      kinds: [AI_ENGINEERING, RESEARCH_ENGINEERING, DATA_ML, SOFTWARE]
+    - key: ARCHITECT
+      label: Architecture
+      priority: 2
+      status: NEUTRAL
+      ordering: STANDARD
+      kinds: [ARCHITECTURE, FORWARD_DEPLOYED]
+      status_when:
+        consulting_employer: NEVER
+        in_house: TARGET
+    - key: LEADERSHIP
+      label: Product and leadership
+      priority: 3
+      status: TRANSITION
+      ordering: LOAD_AWARE
+      kinds: [PRODUCT, DELIVERY_MANAGEMENT, AI_STRATEGY_LEADERSHIP, ENGINEERING_MANAGEMENT]
+sectors:
+  industries:
+    preferred: [Health technology, Research]
+    neutral: [Software]
+    never: [Gambling]
+  company_tag_industries: {}
+  employers:
+    - industry: Health technology
+      names: [Example Health Labs]
+  employer_name_words:
+    - industry: Gambling
+      words: [casino]
+  consulting:
+    employers: [Example Consulting Group]
+    employer_name_words: [consulting]
+  top_technology_employers: [Example Cloud Corp]
+lists:
+  size: 10
+  overall_size: 10
+  comparison_size: 10
+  comparison_unknown_role_size: 3
+  comparison_band: [0.2, 0.8]
+  seed: example-seed
+ai_budget:
+  requirements:
+    daily_budget: 200
+    per_pass_cap: 50
+  embedding:
+    total_cap: 5000
+  evaluation:
+    daily_cap: 40

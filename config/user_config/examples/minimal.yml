@@ -1,0 +1,47 @@
+# The smallest valid user config. Every value is invented. Check it with:
+#   npm run config:check -- config/user_config/examples/minimal.yml
+schema_version: user_config_v1
+config_name: Minimal example
+profile_ref:
+  profile_key: example_minimal
+work_mode:
+  accepted_modes: [REMOTE, HYBRID]
+  preference_order: [REMOTE, HYBRID]
+  office_days:
+    accepted: [0, 1, 2]
+    without_stated_days: ACCEPT
+  home_base:
+    country: NL
+  remote_accepted_from:
+    scope: HOME_COUNTRY
+lane_intent:
+  schema_version: "1.0.0"
+  lane_weights:
+    CORE_AI_DATA: 40
+    LEGAL_REGTECH: 10
+    UNIVERSITY_AI_RESEARCH: 10
+    HEALTH_BIO_PHARMA: 10
+    INVESTMENT_MARKETS_FINTECH: 10
+    SOCIAL_IMPACT_MULTILATERAL: 20
+roles:
+  unknown_role_status: NEUTRAL
+  never_title_phrases: []
+  management_without_hands_on: KEEP
+  stakeholder_heavy_min_mentions: 3
+  role_types:
+    - key: ANY_TECHNICAL
+      label: Any technical role
+      priority: 1
+      status: TARGET
+      ordering: STANDARD
+      kinds:
+        - AI_ENGINEERING
+        - ARCHITECTURE
+        - RESEARCH_ENGINEERING
+        - DATA_ML
+        - SOFTWARE
+        - PRODUCT
+        - DELIVERY_MANAGEMENT
+        - AI_STRATEGY_LEADERSHIP
+        - ENGINEERING_MANAGEMENT
+        - FORWARD_DEPLOYED

@@ -27,7 +27,7 @@ const Name = z.string().trim().min(1);
 const Status = z.enum(["TARGET", "NEUTRAL", "TRANSITION", "NEVER"]);
 export type RoleStatus = z.infer<typeof Status>;
 
-const RoleTypeSchema = z.object({
+export const RoleTypeSchema = z.object({
   key: z.string().regex(/^[A-Z][A-Z0-9_]*$/),
   label: Name,
   priority: z.number().int().positive(),
@@ -50,8 +50,8 @@ const RoleTypeSchema = z.object({
 }).strict();
 export type RoleType = z.infer<typeof RoleTypeSchema>;
 
-export const RankingDesignSchema = z.object({
-  schema_version: z.literal("ranking_design_v1"),
+/** The sector fields of a design, shared by the ranking design and the `sectors` section of a user config. */
+export const sectorFields = {
   industries: z.object({ preferred: z.array(Name).min(1), neutral: z.array(Name), never: z.array(Name) }).strict(),
   /** config/companies.yml tag to industry, for the tags that really name the employer's industry. */
   company_tag_industries: z.record(Name, Name),
@@ -66,6 +66,67 @@ export const RankingDesignSchema = z.object({
   employer_override: z.object({ approved: z.boolean(), industry: Name, employers: z.array(Name).min(1) }).strict().optional(),
   consulting: z.object({ employers: z.array(Name), employer_name_words: z.array(Name) }).strict(),
   top_technology_employers: z.array(Name),
+};
+
+/** The list-size fields, shared by the ranking design and the `lists` section of a user config. */
+export const listFields = {
+  size: z.number().int().positive(),
+  overall_size: z.number().int().positive(),
+  comparison_size: z.number().int().nonnegative(),
+  /** How many of the comparison jobs have an unknown role type; the rest have a known one. */
+  comparison_unknown_role_size: z.number().int().nonnegative(),
+  comparison_band: z.tuple([z.number().min(0).max(1), z.number().min(0).max(1)]),
+  /**
+   * No longer a choice: the overall list always takes saved jobs. `false` is still accepted from a design that states
+   * it; `true` is refused.
+   */
+  overall_from_unsaved_only: z.literal(false).optional(),
+  seed: Name,
+};
+
+type Fail = (message: string) => void;
+type Sectors = z.infer<ReturnType<typeof z.object<typeof sectorFields>>>;
+
+/** Industries are declared once and used only if declared; a function tag is never an industry. */
+export function refineSectors(sectors: Sectors, fail: Fail): void {
+  const declared = [...sectors.industries.preferred, ...sectors.industries.neutral, ...sectors.industries.never];
+  if (new Set(declared).size !== declared.length) fail("An industry is listed twice in `industries`.");
+  const referenced = [
+    ...Object.values(sectors.company_tag_industries),
+    ...sectors.employers.map((entry) => entry.industry),
+    ...sectors.employer_name_words.map((entry) => entry.industry),
+    ...(sectors.employer_override ? [sectors.employer_override.industry] : []),
+  ];
+  if (referenced.some((industry) => !declared.includes(industry))) fail("An industry is used but not declared in `industries`.");
+  for (const tag of Object.keys(sectors.company_tag_industries)) {
+    if (FUNCTION_TAGS.includes(tag)) fail(`Tag ${tag} describes the role, not the employer's industry.`);
+  }
+}
+
+/** Each role kind belongs to exactly one role type; keys and priorities are unique. */
+export function refineRoleTypes(roleTypes: readonly { key: string; priority: number; kinds: readonly string[] }[],allKinds: readonly string[], fail: Fail): void {
+  const kinds: string[] = roleTypes.flatMap((type) => type.kinds);
+  for (const kind of allKinds) {
+    const uses = kinds.filter((value) => value === kind).length;
+    if (uses !== 1) fail(`Role kind ${kind} must belong to exactly one role type (found ${uses}).`);
+  }
+  for (const field of ["key", "priority"] as const) {
+    if (new Set(roleTypes.map((type) => type[field])).size !== roleTypes.length) {
+      fail(`Role type ${field} values must be unique.`);
+    }
+  }
+}
+
+export function refineLists(lists: { comparison_band: [number, number]; comparison_size: number; comparison_unknown_role_size: number }, fail: Fail): void {
+  if (lists.comparison_band[0] >= lists.comparison_band[1]) fail("lists.comparison_band must be increasing.");
+  if (lists.comparison_unknown_role_size > lists.comparison_size) {
+    fail("lists.comparison_unknown_role_size cannot exceed lists.comparison_size.");
+  }
+}
+
+export const RankingDesignSchema = z.object({
+  schema_version: z.literal("ranking_design_v1"),
+  ...sectorFields,
   /** Title words or phrases that put a role out of every list. */
   never_role_title_phrases: z.array(Name),
   /** A people-management role, or an engineering-management title, whose posting shows no hands-on work. */
@@ -74,48 +135,12 @@ export const RankingDesignSchema = z.object({
   /** An unknown role never leaves the pool, so it cannot be NEVER. */
   unknown_role_status: z.enum(["TARGET", "NEUTRAL", "TRANSITION"]),
   stakeholder_heavy_min_mentions: z.number().int().positive(),
-  lists: z.object({
-    size: z.number().int().positive(),
-    overall_size: z.number().int().positive(),
-    comparison_size: z.number().int().nonnegative(),
-    /** How many of the comparison jobs have an unknown role type; the rest have a known one. */
-    comparison_unknown_role_size: z.number().int().nonnegative(),
-    comparison_band: z.tuple([z.number().min(0).max(1), z.number().min(0).max(1)]),
-    /**
-     * No longer a choice: the overall list always takes saved jobs. `false` is still accepted from a design that states
-     * it; `true` is refused.
-     */
-    overall_from_unsaved_only: z.literal(false).optional(),
-    seed: Name,
-  }).strict(),
+  lists: z.object(listFields).strict(),
 }).strict().superRefine((design, context) => {
   const fail = (message: string) => context.addIssue({ code: "custom", message });
-  const declared = [...design.industries.preferred, ...design.industries.neutral, ...design.industries.never];
-  if (new Set(declared).size !== declared.length) fail("An industry is listed twice in `industries`.");
-  const referenced = [
-    ...Object.values(design.company_tag_industries),
-    ...design.employers.map((entry) => entry.industry),
-    ...design.employer_name_words.map((entry) => entry.industry),
-    ...(design.employer_override ? [design.employer_override.industry] : []),
-  ];
-  if (referenced.some((industry) => !declared.includes(industry))) fail("An industry is used but not declared in `industries`.");
-  for (const tag of Object.keys(design.company_tag_industries)) {
-    if (FUNCTION_TAGS.includes(tag)) fail(`Tag ${tag} describes the role, not the employer's industry.`);
-  }
-  const kinds = design.role_types.flatMap((type) => type.kinds);
-  for (const kind of ROLE_KINDS) {
-    const uses = kinds.filter((value) => value === kind).length;
-    if (uses !== 1) fail(`Role kind ${kind} must belong to exactly one role type (found ${uses}).`);
-  }
-  for (const field of ["key", "priority"] as const) {
-    if (new Set(design.role_types.map((type) => type[field])).size !== design.role_types.length) {
-      fail(`Role type ${field} values must be unique.`);
-    }
-  }
-  if (design.lists.comparison_band[0] >= design.lists.comparison_band[1]) fail("lists.comparison_band must be increasing.");
-  if (design.lists.comparison_unknown_role_size > design.lists.comparison_size) {
-    fail("lists.comparison_unknown_role_size cannot exceed lists.comparison_size.");
-  }
+  refineSectors(design, fail);
+  refineRoleTypes(design.role_types, ROLE_KINDS, fail);
+  refineLists(design.lists, fail);
 });
 export type RankingDesign = z.infer<typeof RankingDesignSchema>;
 

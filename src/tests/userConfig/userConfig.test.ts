@@ -1,0 +1,493 @@
+import fs from "node:fs";
+import path from "node:path";
+import * as yaml from "js-yaml";
+import { describe, expect, it } from "vitest";
+
+import {
+  checkUserConfigDocument,
+  checkUserConfigText,
+  findForbiddenKeys,
+  findStrippedKeys,
+  loadCatalogues,
+  runUserConfigCheck,
+  type UserConfigCatalogues,
+} from "../../app/userConfig/index.js";
+import { ROLE_KINDS } from "../../modules/decision/index.js";
+import {
+  TIMEZONE_REGIONS,
+  TOLERANCE_OPTIONS,
+  buildLocationReference,
+  buildTitleRulesSchema,
+  mainRoleOf,
+  regexProblem,
+  titleRuleRejects,
+} from "../../modules/policy/index.js";
+import { TimezoneRegionSchema, ToleranceOptionSchema } from "../../policy/stage3Contracts.js";
+
+const ROOT = path.resolve(__dirname, "../../..");
+const EXAMPLES = path.join(ROOT, "config/user_config/examples");
+const SECRET = "SENTINEL_VALUE_9f3a";
+
+const catalogues: UserConfigCatalogues = loadCatalogues();
+const example = (name: string): Record<string, any> => yaml.load(fs.readFileSync(path.join(EXAMPLES, name), "utf8"), { schema: yaml.JSON_SCHEMA }) as Record<string, any>;
+const minimal = () => structuredClone(example("minimal.yml"));
+const locations = () => structuredClone(example("hybrid-locations-freshness.yml"));
+const errorsOf = (document: unknown) => checkUserConfigDocument(document, catalogues).errors;
+const mentions = (document: unknown, needle: string) => errorsOf(document).some((error) => error.includes(needle));
+
+describe("starter files", () => {
+  const files = fs.readdirSync(EXAMPLES).filter((name) => name.endsWith(".yml"));
+  it("has at least three starter files", () => expect(files.length).toBeGreaterThanOrEqual(3));
+  it.each(files)("%s is valid", (name) => {
+    const result = checkUserConfigText(fs.readFileSync(path.join(EXAMPLES, name), "utf8"), catalogues);
+    expect(result.errors).toEqual([]);
+    expect(result.ok).toBe(true);
+  });
+});
+
+describe("strictness", () => {
+  it("refuses an unknown top-level key and an unknown nested key", () => {
+    const a = minimal();
+    a.extra = 1;
+    expect(mentions(a, "(file): unknown key: extra")).toBe(true);
+    const b = minimal();
+    b.work_mode.home_base.planet = "x";
+    expect(mentions(b, "work_mode.home_base: unknown key: planet")).toBe(true);
+  });
+  it("refuses a missing required section", () => {
+    for (const section of ["profile_ref", "work_mode", "lane_intent", "roles", "schema_version", "config_name"]) {
+      const document = minimal();
+      delete document[section];
+      expect(mentions(document, `${section}:`), section).toBe(true);
+    }
+  });
+  it("refuses a wrong schema version", () => {
+    const document = minimal();
+    document.schema_version = "user_config_v2";
+    expect(mentions(document, "schema_version:")).toBe(true);
+  });
+  it("refuses a key stage3 does not know, which the stored schema would drop silently", () => {
+    const document = locations();
+    document.stage3.compensation = { commercial_min_annual_sgd: 1, bonus_hint: 2 };
+    expect(mentions(document, "stage3.compensation.bonus_hint")).toBe(true);
+  });
+  it("lists the stripped keys of a nested structure", () => {
+    expect(findStrippedKeys({ a: { b: 1, c: [{ d: 1, e: 2 }] } }, { a: { b: 1, c: [{ d: 1 }] } })).toEqual([["a", "c", 0, "e"]]);
+  });
+});
+
+describe("work_mode", () => {
+  it("accepts office days as a set, not contiguous, 0 to 5", () => {
+    const document = locations();
+    document.work_mode.office_days.accepted = [0, 2, 5];
+    expect(errorsOf(document)).toEqual([]);
+  });
+  it("refuses an office day outside 0-5, a duplicate and an empty set", () => {
+    for (const accepted of [[6], [-1], [1, 1], [], [1.5]]) {
+      const document = locations();
+      document.work_mode.office_days.accepted = accepted;
+      expect(mentions(document, "work_mode.office_days.accepted"), JSON.stringify(accepted)).toBe(true);
+    }
+  });
+  it("requires preference_order to be a permutation of accepted_modes", () => {
+    const document = locations();
+    document.work_mode.preference_order = ["REMOTE"];
+    expect(mentions(document, "work_mode.preference_order")).toBe(true);
+    document.work_mode.preference_order = ["REMOTE", "ONSITE"];
+    expect(mentions(document, "work_mode.preference_order")).toBe(true);
+  });
+  it("refuses an unknown mode and a mode listed twice", () => {
+    const document = locations();
+    document.work_mode.accepted_modes = ["REMOTE", "REMOTE"];
+    expect(mentions(document, "work_mode.accepted_modes")).toBe(true);
+    document.work_mode.accepted_modes = ["REMOTE", "NOWHERE"];
+    expect(mentions(document, "work_mode.accepted_modes.1")).toBe(true);
+  });
+  it("accepts only ISO 3166-1 alpha-2 codes for places", () => {
+    for (const [field, value] of [["home_base.country", "XX"], ["home_base.country", "Germany"], ["home_base.country", "de"], ["home_base.country", "DEU"]] as const) {
+      const document = locations();
+      document.work_mode.home_base.country = value;
+      expect(mentions(document, `work_mode.${field}`), `${field}=${value}`).toBe(true);
+    }
+    const document = locations();
+    document.work_mode.preferred_locations = ["PT", "ZZ"];
+    expect(mentions(document, "work_mode.preferred_locations.1")).toBe(true);
+    document.work_mode.preferred_locations = ["PT", "PT"];
+    expect(mentions(document, "work_mode.preferred_locations")).toBe(true);
+    const authorisation = locations();
+    authorisation.work_mode.work_authorization = { ZZ: "PERMIT" };
+    expect(mentions(authorisation, "work_mode.work_authorization")).toBe(true);
+    const value = locations();
+    value.work_mode.work_authorization = { PT: "MAYBE" };
+    expect(mentions(value, "work_mode.work_authorization.PT")).toBe(true);
+  });
+  it("needs no authorisation entry for the home country and allows none at all", () => {
+    const document = locations();
+    delete document.work_mode.work_authorization;
+    expect(errorsOf(document)).toEqual([]);
+  });
+  it("requires a REGION scope to name a region that contains the home country", () => {
+    const document = locations();
+    document.work_mode.remote_accepted_from = { scope: "REGION" };
+    expect(mentions(document, "work_mode.remote_accepted_from.region")).toBe(true);
+    document.work_mode.remote_accepted_from = { scope: "REGION", region: "142" };
+    expect(mentions(document, "must contain the home base country")).toBe(true);
+    document.work_mode.remote_accepted_from = { scope: "REGION", region: "999" };
+    expect(mentions(document, "work_mode.remote_accepted_from.region")).toBe(true);
+    document.work_mode.remote_accepted_from = { scope: "HOME_COUNTRY", region: "150" };
+    expect(mentions(document, "allowed only with the REGION scope")).toBe(true);
+    document.work_mode.remote_accepted_from = { scope: "REGION", region: "001" };
+    expect(errorsOf(document)).toEqual([]);
+  });
+  it("accepts a sub-region and an intermediate region that contain the home country", () => {
+    const document = locations();
+    document.work_mode.remote_accepted_from = { scope: "REGION", region: "155" };
+    expect(errorsOf(document)).toEqual([]);
+  });
+  it("checks living-travel entries against both catalogues and refuses an overlap", () => {
+    const document = locations();
+    document.work_mode.living_travel.excluded = ["QQ"];
+    expect(mentions(document, "work_mode.living_travel.excluded.0")).toBe(true);
+    document.work_mode.living_travel.excluded = ["150"];
+    expect(mentions(document, "both acceptable and excluded")).toBe(true);
+  });
+  it("warns, without failing, about office days that cannot apply", () => {
+    const document = locations();
+    document.work_mode.accepted_modes = ["REMOTE"];
+    document.work_mode.preference_order = ["REMOTE"];
+    const result = checkUserConfigDocument(document, catalogues);
+    expect(result.ok).toBe(true);
+    expect(result.warnings.join("\n")).toContain("HYBRID is not accepted");
+  });
+  it("has no field for the fixed engine rules", () => {
+    for (const key of ["unknown_work_mode", "unknown_work_authorization_needs_verification", "remote_without_territory_allowed", "reject_explicit_foreign_territory"]) {
+      const document = locations();
+      document.work_mode[key] = true;
+      expect(mentions(document, `work_mode: unknown key: ${key}`), key).toBe(true);
+    }
+  });
+  it("keeps the tolerance and time-zone values equal to the stage3 schema", () => {
+    expect([...TOLERANCE_OPTIONS]).toEqual(ToleranceOptionSchema.options);
+    expect([...TIMEZONE_REGIONS]).toEqual(TimezoneRegionSchema.options);
+  });
+});
+
+describe("freshness", () => {
+  it("accepts max_posting_age_days and list_age_limit_days, both optional", () => {
+    const document = locations();
+    expect(document.stage3.freshness.list_age_limit_days).toBeDefined();
+    expect(errorsOf(document)).toEqual([]);
+    delete document.stage3.freshness.list_age_limit_days;
+    delete document.stage3.freshness.max_posting_age_days;
+    expect(errorsOf(document)).toEqual([]);
+  });
+  it("refuses a limit that is not a positive whole number", () => {
+    for (const value of [0, -3, 2.5, "30"]) {
+      const document = locations();
+      document.stage3.freshness.list_age_limit_days = value;
+      expect(mentions(document, "stage3.freshness.list_age_limit_days"), String(value)).toBe(true);
+    }
+  });
+  it("refuses the retired fields, so age can never reject", () => {
+    for (const key of ["stale_gate_disposition", "freshness_ranking_weight"]) {
+      const document = locations();
+      document.stage3.freshness[key] = key === "stale_gate_disposition" ? "HARD_REJECT" : 10;
+      expect(mentions(document, `stage3.freshness.${key}: Retired`), key).toBe(true);
+    }
+  });
+  it("refuses stage3.mobility, which moved to work_mode", () => {
+    const document = locations();
+    document.stage3.mobility = { travel_max_pct: 10 };
+    expect(mentions(document, "stage3.mobility: Moved")).toBe(true);
+  });
+  it("keeps the priority weights rule of the stage3 schema", () => {
+    const document = locations();
+    document.stage3.application_priority_weights.freshness_pct = 10;
+    expect(mentions(document, "stage3.application_priority_weights")).toBe(true);
+  });
+});
+
+describe("catalogue references", () => {
+  it("refuses a role kind that is not in the role-kind catalogue", () => {
+    const document = minimal();
+    document.roles.role_types[0].kinds.push("MADE_UP_KIND");
+    expect(mentions(document, "roles.role_types.0.kinds.10")).toBe(true);
+  });
+  it("requires every role kind to belong to exactly one role type", () => {
+    const missing = minimal();
+    missing.roles.role_types[0].kinds.pop();
+    expect(mentions(missing, "must belong to exactly one role type (found 0)")).toBe(true);
+    const twice = locations();
+    twice.roles.role_types[1].kinds.push("SOFTWARE");
+    expect(mentions(twice, "(found 2)")).toBe(true);
+  });
+  it("refuses duplicate role keys and priorities", () => {
+    const document = locations();
+    document.roles.role_types[1].key = document.roles.role_types[0].key;
+    document.roles.role_types[1].priority = document.roles.role_types[0].priority;
+    expect(mentions(document, "key values must be unique")).toBe(true);
+    expect(mentions(document, "priority values must be unique")).toBe(true);
+  });
+  it("refuses an unknown reason code, an unknown template and an unknown source plugin", () => {
+    const document = example("ai-data-engineer.yml");
+    document.title_rules[0].reason_code = "MADE_UP";
+    document.title_rules[0].template = "made_up";
+    expect(mentions(document, "title_rules.0.reason_code")).toBe(true);
+    expect(mentions(document, "title_rules.0.template")).toBe(true);
+    const sources = locations();
+    sources.sources.plugins[0].id = "made_up_plugin";
+    expect(mentions(sources, "sources.plugins.0.id")).toBe(true);
+  });
+  it("keeps the role-kind catalogue equal to the engine's role kinds", () => {
+    expect(catalogues.roleKinds.role_kinds.map((kind) => kind.id)).toEqual([...ROLE_KINDS]);
+  });
+  it("only offers reason codes the gate emits", () => {
+    const gate = fs.readFileSync(path.join(ROOT, "src/pipeline/hardGate.ts"), "utf8") + fs.readFileSync(path.join(ROOT, "src/pipeline/gateReasonCodes.ts"), "utf8");
+    for (const reason of catalogues.rejectRules.reason_codes) expect(gate).toContain(reason.code);
+  });
+});
+
+describe("ISO and M49 catalogues", () => {
+  const places = buildLocationReference(catalogues.iso, catalogues.m49);
+  it("holds the 249 assigned ISO 3166-1 codes with names", () => {
+    expect(catalogues.iso.countries).toHaveLength(249);
+    for (const code of ["SG", "DE", "US", "GB", "CI", "NA", "TW"]) expect(places.isCountry(code), code).toBe(true);
+    for (const code of ["XX", "UK", "EU", "AC", "ZZ", "sg"]) expect(places.isCountry(code), code).toBe(false);
+    expect(places.countryName("SG")).toBe("Singapore");
+  });
+  it("places a country in its regions", () => {
+    expect([...places.regionsContaining("DE")].sort()).toEqual(["001", "150", "155"]);
+    expect(places.regionsContaining("ZZ").size).toBe(0);
+    expect([...places.regionsContaining("AQ")]).toEqual(["001"]);
+  });
+  it("names provenance and licence in each catalogue file", () => {
+    for (const meta of [catalogues.iso._meta, catalogues.m49._meta]) {
+      expect(meta.sources.every((source) => source.licence.length > 0 && source.url.startsWith("https://"))).toBe(true);
+    }
+    expect(fs.existsSync(path.join(ROOT, "config/reference/NOTICE-unicode-cldr.txt"))).toBe(true);
+  });
+});
+
+describe("title rules", () => {
+  const schema = buildTitleRulesSchema(catalogues.rejectRules);
+  const rule = (overrides: Record<string, unknown> = {}) => ({
+    id: "infra",
+    effect: "HARD_REJECT",
+    reason_code: "NON_TARGET_ROLE_FAMILY",
+    scope: "TITLE_MAIN_ROLE",
+    match: { kind: "PHRASES", any: ["infrastructure architect"] },
+    examples: { reject: ["Senior Infrastructure Architect"], keep: ["Cloud Architect"] },
+    ...overrides,
+  });
+  const problems = (rules: unknown[]) => {
+    const result = schema.safeParse(rules);
+    return result.success ? [] : result.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`);
+  };
+
+  it("every catalogue template passes the same validator as a user rule", () => {
+    for (const template of catalogues.rejectRules.templates) {
+      expect(problems([{ ...template, id: template.id, effect: "HARD_REJECT", template: template.id, label: undefined, description: undefined }].map(({ label, description, ...rest }) => rest)), template.id).toEqual([]);
+    }
+  });
+  it("runs the examples: a reject example that is kept and a keep example that is rejected both fail", () => {
+    expect(problems([rule()])).toEqual([]);
+    expect(problems([rule({ examples: { reject: ["Cloud Architect"], keep: ["Cloud Architect"] } })]).join("\n")).toContain("examples.reject.0");
+    expect(problems([rule({ examples: { reject: ["Senior Infrastructure Architect"], keep: ["Infrastructure Architect"] } })]).join("\n")).toContain("examples.keep.0");
+  });
+  it("applies the exception and the scope", () => {
+    const withUnless = { scope: "TITLE_MAIN_ROLE" as const, match: { kind: "PHRASES" as const, any: ["devops"] }, unless: { kind: "PHRASES" as const, any: ["governance"] } };
+    expect(titleRuleRejects(withUnless, "DevOps Engineer")).toBe(true);
+    expect(titleRuleRejects(withUnless, "DevOps Governance Lead")).toBe(false);
+    expect(titleRuleRejects(withUnless, "Program Lead, DevOps")).toBe(false);
+    expect(titleRuleRejects({ ...withUnless, scope: "TITLE" as const }, "Program Lead, DevOps")).toBe(true);
+    expect(mainRoleOf("Lead Engineer, Platform - Berlin")).toBe("Lead Engineer");
+  });
+  it("matches phrases as whole words", () => {
+    const phrases = { scope: "TITLE" as const, match: { kind: "PHRASES" as const, any: ["it support"] } };
+    expect(titleRuleRejects(phrases, "IT Support Analyst")).toBe(true);
+    expect(titleRuleRejects(phrases, "Digital Support")).toBe(false);
+  });
+  it("refuses a bad pattern, a long pattern, a nested quantifier and a back-reference", () => {
+    for (const pattern of ["(", "(a+)+", "(.*)*x", "(a)\\1", "a".repeat(201)]) {
+      expect(regexProblem(pattern), pattern).not.toBeNull();
+    }
+    expect(regexProblem("\\b(hardware|firmware)\\s+engineer\\b")).toBeNull();
+    expect(problems([rule({ match: { kind: "REGEX", pattern: "(a+)+" } })]).join("\n")).toContain("match.pattern");
+  });
+  it("refuses an effect other than HARD_REJECT, a duplicate id, an empty phrase and a bad id", () => {
+    expect(problems([rule({ effect: "DEFER" })]).length).toBeGreaterThan(0);
+    expect(problems([rule(), rule()]).join("\n")).toContain("A rule id is used twice");
+    expect(problems([rule({ match: { kind: "PHRASES", any: ["!!!"] } })]).join("\n")).toContain("match.any.0");
+    expect(problems([rule({ id: "Bad Id" })]).length).toBeGreaterThan(0);
+  });
+  it("never repeats a phrase, a pattern or an example in an error", () => {
+    const text = JSON.stringify(problems([rule({ match: { kind: "REGEX", pattern: `(${SECRET}+)+` }, examples: { reject: [SECRET], keep: ["x"] } })]));
+    expect(text).not.toContain(SECRET);
+  });
+});
+
+describe("other sections", () => {
+  it("checks the AI budget caps", () => {
+    const document = example("ai-data-engineer.yml");
+    document.ai_budget.requirements.per_pass_cap = 500;
+    expect(mentions(document, "ai_budget.requirements.per_pass_cap")).toBe(true);
+    const evaluation = example("ai-data-engineer.yml");
+    evaluation.ai_budget.evaluation.daily_cap = -1;
+    expect(mentions(evaluation, "ai_budget.evaluation.daily_cap")).toBe(true);
+  });
+  it("has no field for the AI switch", () => {
+    const document = example("ai-data-engineer.yml");
+    document.ai_budget.enabled = true;
+    expect(mentions(document, "ai_budget: unknown key: enabled")).toBe(true);
+  });
+  it("checks model routes and providers", () => {
+    const document = minimal();
+    document.ai_models = { evaluation_default: { primary_provider: "gemini", primary_model: "m1", fallback_provider: "openai", fallback_model: "m2" } };
+    expect(errorsOf(document)).toEqual([]);
+    document.ai_models.evaluation_default.primary_provider = "other";
+    expect(mentions(document, "ai_models.evaluation_default.primary_provider")).toBe(true);
+    document.ai_models = { made_up_route: {} };
+    expect(errorsOf(document).length).toBeGreaterThan(0);
+  });
+  it("checks the schedule", () => {
+    const document = locations();
+    document.schedule.nightly_pipeline.active_hours_utc = { start: 3, end: 3 };
+    expect(mentions(document, "schedule.nightly_pipeline.active_hours_utc")).toBe(true);
+    document.schedule.nightly_pipeline.min_interval_minutes = 0;
+    expect(mentions(document, "schedule.nightly_pipeline.min_interval_minutes")).toBe(true);
+  });
+  it("keeps the lane weights rule and the lane keys of lane_intent", () => {
+    const document = minimal();
+    document.lane_intent.lane_weights.CORE_AI_DATA = 50;
+    expect(mentions(document, "lane_intent.lane_weights")).toBe(true);
+    const unknown = minimal();
+    unknown.lane_intent.lane_weights.MADE_UP_LANE = 0;
+    expect(mentions(unknown, "lane_intent.lane_weights")).toBe(true);
+  });
+  it("keeps the sector rules of the ranking design", () => {
+    const document = example("ai-data-engineer.yml");
+    document.sectors.employers[0].industry = "Undeclared";
+    expect(mentions(document, "used but not declared")).toBe(true);
+  });
+  it("keeps the list rules of the ranking design", () => {
+    const document = example("ai-data-engineer.yml");
+    document.lists.comparison_band = [0.8, 0.2];
+    expect(mentions(document, "comparison_band must be increasing")).toBe(true);
+  });
+  it("refuses a link or markup in a name", () => {
+    const document = locations();
+    document.work_mode.home_base.city = "https://example.invalid";
+    expect(mentions(document, "work_mode.home_base.city")).toBe(true);
+    document.work_mode.home_base.city = "Berlin";
+    document.work_mode.exceptions.employer_exceptions = ["<b>x</b>"];
+    expect(mentions(document, "work_mode.exceptions.employer_exceptions.0")).toBe(true);
+  });
+});
+
+describe("keys named like a secret", () => {
+  it("finds them anywhere and allows only profile_key and role type keys", () => {
+    expect(findForbiddenKeys({ a: { api_key: 1, b: [{ token: 2 }] }, connection_string: 3, db_url: 4, client_secret: 5, password: 6 }).sort()).toEqual(
+      ["a.api_key", "a.b.0.token", "client_secret", "connection_string", "db_url", "password"].sort(),
+    );
+    expect(findForbiddenKeys(minimal())).toEqual([]);
+    expect(findForbiddenKeys({ key: 1 })).toEqual(["key"]);
+  });
+  it("is an error in a config, whatever the section", () => {
+    const document = minimal();
+    document.work_mode.api_key = SECRET;
+    document.sources = { gmail: { enabled: true, password: SECRET } };
+    const errors = errorsOf(document);
+    expect(errors).toContain("work_mode.api_key: a key named like a secret or an address is not allowed in this file");
+    expect(errors).toContain("sources.gmail.password: a key named like a secret or an address is not allowed in this file");
+  });
+});
+
+describe("the checker command", () => {
+  const run = (args: string[]) => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = runUserConfigCheck(args, { out: (line) => out.push(line), err: (line) => err.push(line) });
+    return { code, out: out.join("\n"), err: err.join("\n") };
+  };
+  const tmp = (name: string, text: string) => {
+    const dir = fs.mkdtempSync(path.join(ROOT, "node_modules", ".uc-test-"));
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, text);
+    return { file, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  };
+
+  it("exits 0 for each starter file", () => {
+    for (const name of fs.readdirSync(EXAMPLES)) {
+      const result = run([path.join(EXAMPLES, name)]);
+      expect(result.code, name).toBe(0);
+      expect(result.out).toContain("valid");
+    }
+  });
+  it("exits 1 with paths for an invalid file", () => {
+    const document = minimal();
+    document.work_mode.home_base.country = "XX";
+    const { file, cleanup } = tmp("bad.yml", yaml.dump(document));
+    try {
+      const result = run([file]);
+      expect(result.code).toBe(1);
+      expect(result.err).toContain("error: work_mode.home_base.country:");
+    } finally {
+      cleanup();
+    }
+  });
+  it("exits 2 for usage errors, a missing file, a directory and an oversized file", () => {
+    expect(run([]).code).toBe(2);
+    expect(run(["a", "b"]).code).toBe(2);
+    expect(run(["--fix", path.join(EXAMPLES, "minimal.yml")]).code).toBe(2);
+    expect(run([path.join(ROOT, "no-such-file.yml")]).code).toBe(2);
+    expect(run([EXAMPLES]).code).toBe(2);
+    const { file, cleanup } = tmp("big.yml", "a: " + "x".repeat(1_000_100));
+    try {
+      expect(run([file]).code).toBe(2);
+    } finally {
+      cleanup();
+    }
+  });
+  it("reports a YAML syntax error by position and prints no line of the file", () => {
+    const { file, cleanup } = tmp("broken.yml", `config_name: ${SECRET}\nwork_mode: [unclosed ${SECRET}\n  x: y\n`);
+    try {
+      const result = run([file]);
+      expect(result.code).toBe(1);
+      expect(result.err).toContain("not valid YAML");
+      expect(result.err + result.out).not.toContain(SECRET);
+    } finally {
+      cleanup();
+    }
+  });
+  it("never prints the value of any field, whatever the error", () => {
+    const document = minimal();
+    document.api_key = SECRET;
+    document.profile_ref.profile_key = SECRET;
+    document.config_name = `${SECRET} https://${SECRET}.invalid`;
+    document.work_mode.accepted_modes = [SECRET];
+    document.work_mode.home_base.country = SECRET;
+    document.work_mode.remote_accepted_from = { scope: SECRET };
+    document.lane_intent.lane_weights.CORE_AI_DATA = SECRET;
+    document.roles.role_types[0].kinds = [SECRET];
+    document.roles.role_types[0].status = SECRET;
+    document.sectors = { industries: SECRET };
+    document.stage3 = { compensation: { target_salary_basis: SECRET }, leaked: SECRET };
+    document.title_rules = [{ id: SECRET, effect: SECRET, reason_code: SECRET, match: { kind: SECRET }, examples: SECRET }];
+    document.sources = { gmail: { enabled: SECRET, token: SECRET } };
+    document.ai_models = { evaluation_default: { primary_provider: SECRET } };
+    document.ai_budget = { password: SECRET };
+    const { file, cleanup } = tmp("secrets.yml", yaml.dump(document));
+    try {
+      const result = run([file]);
+      expect(result.code).toBe(1);
+      expect(result.err.length).toBeGreaterThan(200);
+      expect(result.err + result.out).not.toContain("9f3a");
+    } finally {
+      cleanup();
+    }
+  });
+  it("opens no database connection", () => {
+    const sources = ["src/app/userConfig/check.ts", "src/app/userConfig/schema.ts", "scripts/check_user_config.ts"].map((file) => fs.readFileSync(path.join(ROOT, file), "utf8")).join("\n");
+    expect(sources).not.toMatch(/from ["'](pg|dotenv)["']|persistence|db\/|process\.env|DATABASE_URL/);
+  });
+});
