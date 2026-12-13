@@ -37,6 +37,10 @@ on:
         default: "500"
         required: true
 
+# Least privilege: the workflow only reads the repository; jobs that need more declare it themselves.
+permissions:
+  contents: read
+
 concurrency:
   group: job-decision-daily-archiving
   cancel-in-progress: false
