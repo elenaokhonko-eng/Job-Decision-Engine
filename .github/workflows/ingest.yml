@@ -11,6 +11,10 @@ on:
         required: false
         default: false
 
+# Least privilege: the workflow only reads the repository; jobs that need more declare it themselves.
+permissions:
+  contents: read
+
 concurrency:
   # Ingestion and pipeline processing share durable leases and the same
   # database-backed task worker. A newer dispatch must wait for the active

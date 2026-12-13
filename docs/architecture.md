@@ -248,6 +248,10 @@ Order of work:
 - If lane routing finds no lane, the job becomes `UNMATCHED` and stops. If routing could not run for a technical reason, the job becomes `ROUTING_DEFERRED` and goes to stage 9.
 - Stage 10 follows stage 9 only when eligibility is `ELIGIBLE` and the outcome is `PRIORITY` or `REVIEW`, and only when the owner's AI switch allows it (below).
 
+### Manual comparison and the requirement set
+
+`POST /api/v2/application-drafts/compare-existing` (`src/api/v2/manualApplicationRouter.ts`) opens a job the pipeline holds. Its stage 3 run stays deterministic-only, because a quoted run in the pipeline's mode would replace `job_versions.active_requirement_set_id` and make the match stale. When the active set has no `COMPLETED` `LLM_QUOTED` run, the comparison instead calls `runManualQuotedRequirementExtraction` (`src/pipeline/requirementsExtractor.ts`, owner `requirements`). It writes a new requirement set (identity `quoted_extractor_version = manual_quoted_provider_<schema>`, next revision) with its own `requirement_extraction_runs` rows, and never changes the active pointer, the pipeline state or events, or any row of the active set. The draft, approval and document run bind to the new set through their stored `requirement_set_id` (`resolveManualRequirementSet` derives it from stored rows, so approve and generate read the same set). The manual documents do not use `currentContext.ts` or `provenanceCurrentness.ts`; those compare against the active set and are unchanged. It runs only when `REQUIREMENTS_ENABLE_QUOTED` is not `false` and a model provider is set; a failure is a `FAILED` run row and a comparison warning, never a rejection; a completed run is not repeated.
+
 ### The owner's AI switch
 
 Explanation and evaluation work fails closed. It is queued and run only when all three are set (`src/platform/config/aiWorkConfig.ts`), with no defaults:
@@ -621,6 +625,15 @@ All four stop when the repository variable `WORKFLOW_KILL_SWITCH` is `true`.
 | Commands | `scripts/` | Through modules (target) | Through modules (target) |
 | Desktop app | `desktop/`, `src/desktop/` | The HTTP API | The HTTP API |
 | MCP server and SDK | `src/mcp/`, `src/sdk/` | The HTTP API | The HTTP API |
+
+### The local launcher (`npm run workspace`)
+
+`scripts/start_local_workspace.ts` starts the HTTP API and Streamlit on `127.0.0.1` and is the only supported local launcher. The script holds no rule and no database access; its wiring is in `src/app/localWorkspace/`.
+
+- **Environments (`environment.ts`).** Each child gets an allow-list built from scratch: operating-system basics, `DATABASE_URL`, the session token, host and port, the workspace keys, and for the API the model, provider, embedding and document-writer settings and the four provider keys the document generation reads. Streamlit gets no provider key, only the names of the models it shows, `JDEC_API_BASE_URL`, `JDEC_API_TOKEN` and `NO_PROXY=127.0.0.1,localhost`. Not passed: `AI_EVALUATION_*`, `GMAIL_*`, `SEARCHAPI_*`, `LINKEDIN_*`, `JOB_ARCHIVING_*`, `GITHUB_*`/`GH_TOKEN`, workflow switches, `DATABASE_URL_UNPOOLED`, `REPLAY_*` and proxy variables. Both children load `.env` and `.env.local` themselves without overriding, so every name those files hold that the child may not have is passed as an empty string. A name that is added to a list needs a reason in the pull request.
+- **Streamlit browser checks.** The launcher passes `--server.enableCORS true --server.enableXsrfProtection true` (the command line overrides `.streamlit/config.toml`, which keeps `false` for the hosted app behind its proxy), `--server.address 127.0.0.1`, `--server.headless true` and `--browser.gatherUsageStats false`.
+- **Preflight (`preflight.ts`), before anything starts.** A `secrets.toml` in `~/.streamlit` or in the checkout's `.streamlit` refuses the start (`streamlit_app.py` copies its values into the environment). A `DATABASE_URL` that is a local PostgreSQL is not connected to. Any other database needs `--expect-branch=<br-id>` (or `JDEC_WORKSPACE_EXPECT_BRANCH`); the launcher connects once on the direct endpoint through `withReadOnlySession` (read-only session, `BEGIN ... READ ONLY`, `ROLLBACK`), requires `neon.branch_id` to equal that branch and the default workspace and user keys to resolve to an `ACTIVE` membership (`resolveWorkspaceContext`), and creates nothing. A mismatch exits non-zero; no message prints the URL or host.
+- **Health.** Streamlit starts only after `/api/v2/health` answers `ok: true` for the session token.
 
 ## 14. As built
 
