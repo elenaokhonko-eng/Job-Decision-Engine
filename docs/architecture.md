@@ -248,6 +248,10 @@ Order of work:
 - If lane routing finds no lane, the job becomes `UNMATCHED` and stops. If routing could not run for a technical reason, the job becomes `ROUTING_DEFERRED` and goes to stage 9.
 - Stage 10 follows stage 9 only when eligibility is `ELIGIBLE` and the outcome is `PRIORITY` or `REVIEW`, and only when the owner's AI switch allows it (below).
 
+### Manual comparison and the requirement set
+
+`POST /api/v2/application-drafts/compare-existing` (`src/api/v2/manualApplicationRouter.ts`) opens a job the pipeline holds. Its stage 3 run stays deterministic-only, because a quoted run in the pipeline's mode would replace `job_versions.active_requirement_set_id` and make the match stale. When the active set has no `COMPLETED` `LLM_QUOTED` run, the comparison instead calls `runManualQuotedRequirementExtraction` (`src/pipeline/requirementsExtractor.ts`, owner `requirements`). It writes a new requirement set (identity `quoted_extractor_version = manual_quoted_provider_<schema>`, next revision) with its own `requirement_extraction_runs` rows, and never changes the active pointer, the pipeline state or events, or any row of the active set. The draft, approval and document run bind to the new set through their stored `requirement_set_id` (`resolveManualRequirementSet` derives it from stored rows, so approve and generate read the same set). The manual documents do not use `currentContext.ts` or `provenanceCurrentness.ts`; those compare against the active set and are unchanged. It runs only when `REQUIREMENTS_ENABLE_QUOTED` is not `false` and a model provider is set; a failure is a `FAILED` run row and a comparison warning, never a rejection; a completed run is not repeated.
+
 ### The owner's AI switch
 
 Explanation and evaluation work fails closed. It is queued and run only when all three are set (`src/platform/config/aiWorkConfig.ts`), with no defaults:
