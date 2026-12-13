@@ -702,6 +702,9 @@ export async function runRecommendationDecider(
         // match that compared nothing is a real result, so its outcome is decided normally.
         const storedScore = asNumber(job.recommendation_requirement_score);
         const storedCoverage = asNumber(job.recommendation_coverage_score);
+        // The evidence columns follow the SCORE alone: carried with a carried score, fresh with a fresh one, empty without one
+        // (a carried coverage does not carry them).
+        const scoreCarried = requirementScore === null && storedScore !== null;
         const carriesScore = (requirementScore === null && storedScore !== null)
           || (coverageScore === null && storedCoverage !== null);
         // A restored or lifted job keeps its outcome also when it never had a score (a skipped or ineligible job).
@@ -1389,10 +1392,23 @@ export async function runRecommendationDecider(
         // still carries the evidence confidence and the role signals.
         const updateRes = preserveStoredOutcome
           ? await client.query<{ id: string }>(
+            // Outcome, eligibility and score stay as stored. Evidence columns without a stored score are not a stored result
+            // (check evidenceWithoutScore): they are cleared here, so a reassessment repairs rows an older decider left behind.
             `UPDATE canonical_jobs c
-                SET latest_deterministic_decision_id = $3
+                SET latest_deterministic_decision_id = $3,
+                    recommendation_score_policy = CASE WHEN c.recommendation_requirement_score IS NULL THEN NULL ELSE c.recommendation_score_policy END,
+                    recommendation_degree_asked_for = CASE WHEN c.recommendation_requirement_score IS NULL THEN NULL ELSE c.recommendation_degree_asked_for END,
+                    recommendation_role_signals = CASE WHEN c.recommendation_requirement_score IS NULL THEN '[]'::jsonb ELSE c.recommendation_role_signals END,
+                    recommendation_evidence_confidence = CASE WHEN c.recommendation_requirement_score IS NULL THEN NULL ELSE c.recommendation_evidence_confidence END
               WHERE c.workspace_id = $1 AND c.id = $2 AND c.archived_at IS NULL
-                AND c.latest_deterministic_decision_id IS DISTINCT FROM $3
+                AND (
+                  c.latest_deterministic_decision_id IS DISTINCT FROM $3
+                  OR (c.recommendation_requirement_score IS NULL
+                      AND (c.recommendation_score_policy IS NOT NULL
+                           OR c.recommendation_degree_asked_for IS NOT NULL
+                           OR c.recommendation_evidence_confidence IS NOT NULL
+                           OR c.recommendation_role_signals <> '[]'::jsonb))
+                )
               RETURNING c.id`,
             [ctx.workspaceId, job.canonical_job_id, decisionId],
           )
@@ -1440,13 +1456,13 @@ export async function runRecommendationDecider(
             decisionId,
             job.canonical_job_id,
             job.job_version_id,
-            carriesScore ? job.recommendation_score_policy
+            scoreCarried ? job.recommendation_score_policy
               : requirementScore === null ? null : `${job.match_policy_version ?? "unknown_match_policy"}|${shape.policy_version}`,
-            carriesScore ? job.recommendation_degree_asked_for
+            scoreCarried ? job.recommendation_degree_asked_for
               : requirementScore === null ? null
               : shape.signals.find((signal) => signal.code === "DEGREE_GAP_FLAGGED")?.quote ?? null,
-            JSON.stringify(carriesScore ? job.recommendation_role_signals ?? [] : requirementScore === null ? [] : shape.signals),
-            carriesScore ? job.recommendation_evidence_confidence : requirementScore === null ? null : confidence.level,
+            JSON.stringify(scoreCarried ? job.recommendation_role_signals ?? [] : requirementScore === null ? [] : shape.signals),
+            scoreCarried ? job.recommendation_evidence_confidence : requirementScore === null ? null : confidence.level,
           ]
         );
 
