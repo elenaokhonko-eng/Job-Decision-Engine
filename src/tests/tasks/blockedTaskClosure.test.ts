@@ -8,7 +8,7 @@ import type { BlockedTaskOnDecidedJobRow } from "../../tasks/integrityZeroChecks
 const row = (over: Partial<BlockedTaskOnDecidedJobRow> = {}): BlockedTaskOnDecidedJobRow => ({
   taskId: "t1", taskType: "ROUTE_LANE", waitsOn: "JOB_CONTENT", blockedOnEmpty: false, cutoffWait: false,
   canonicalJobId: "job-1", ownership: "VERSION", taskJobVersionId: "v-old", observationId: null,
-  latestJobVersionId: "v-new", decisionNeedsMatch: false, processingState: "UNMATCHED", contentComplete: true, ...over,
+  latestJobVersionId: "v-new", decisionNeedsMatch: false, processingState: "UNMATCHED", contentComplete: true, laneRoutingWaitingOnContent: false, ...over,
 });
 
 describe("host classification", () => {

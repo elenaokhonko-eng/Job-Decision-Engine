@@ -245,7 +245,7 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     const check = await blockedTasksOnDecidedJobs(s().db, s().ctx.workspaceId);
     const expected = [...world.group1, world.group2Linkedin, world.group2Employer, ...world.group3, ...world.unclassified];
     expect(check.total).toBe(expected.length);
-    expect(check.reportedNotCounted).toEqual({ ai_score_cutoff_wait: 1 });
+    expect(check.reportedNotCounted).toEqual({ ai_score_cutoff_wait: 1, lane_routing_waiting_on_content: 0 });
     // The check reports a sample of 10; the rows it reads are the whole set.
     const counted = new Set((await listBlockedTasksOnDecidedJobs(s().db, s().ctx.workspaceId)).filter((row) => !row.cutoffWait).map((row) => row.taskId));
     expect([...counted].sort()).toEqual([...expected].sort());
