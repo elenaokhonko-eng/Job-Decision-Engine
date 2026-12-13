@@ -33,8 +33,16 @@ const URL_CASES: ReadonlyArray<readonly [string, string]> = [
   ["passfile", "passfile=/tmp/secretfile"],
   ["sslpassfile", "sslpassfile=/tmp/secretfile"],
   ["host", "host=other.invalid"],
+  ["hostaddr", "hostaddr=10.9.8.7"],
+  ["port", "port=6543"],
+  ["PORT".toLowerCase(), "PORT=6543"],
+  ["user", "user=secretfile"],
+  ["password", "password=secretfile"],
+  ["options", "options=-c%20secretfile%3D1"],
+  ["options", "%6fptions=-c%20secretfile%3D1"],
 ];
-const ENV_CASES = ["PGSERVICE", "PGSERVICEFILE", "PGPASSFILE"] as const;
+const EMPTY_HOST = "postgres:///neondb";
+const ENV_CASES = ["PGSERVICE", "PGSERVICEFILE", "PGPASSFILE", "PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGUSER"] as const;
 
 function withQuery(query: string): string {
   return `${PLAIN}?${query}`;
@@ -51,6 +59,11 @@ describe("connectionRedirectRefusal (shared helper)", () => {
   });
   it.each(ENV_CASES)("names %s from the environment without its value", (name) => {
     expectNamed(connectionRedirectRefusal(PLAIN, { [name]: "/tmp/secretfile" }) ?? "", name);
+  });
+  it("refuses an empty host and says why, without a value", () => {
+    const text = connectionRedirectRefusal(EMPTY_HOST, {}) ?? "";
+    expect(text).toMatch(/has no host/);
+    expect(text).not.toContain("neondb");
   });
   it("accepts a normal URL and an empty variable", () => {
     expect(connectionRedirectRefusal(`${PLAIN}?sslmode=require`, { PGSERVICE: "  " })).toBeNull();
@@ -82,6 +95,10 @@ describe("the deactivation command refuses a redirect before it connects", () =>
   it.each(ENV_CASES)("replay and production refuse %s in the environment", async (name) => {
     await refused(["--target=replay"], { ...replayEnv, [name]: "/tmp/secretfile" }, name);
     await refused(productionArgv, { ...productionEnv, [name]: "/tmp/secretfile" }, name);
+  });
+  it("replay and production refuse an empty host", async () => {
+    await refused(["--target=replay"], { ...replayEnv, REPLAY_DATABASE_URL: EMPTY_HOST }, "no host");
+    await refused(productionArgv, { DATABASE_URL_UNPOOLED: EMPTY_HOST }, "no host");
   });
   it("a normal URL proceeds as far as the connection", async () => {
     const result = await runDeactivationCommand(["--target=replay"], replayEnv, { primary: () => ({}) as never });
@@ -123,6 +140,10 @@ describe("the review-lists tool refuses a redirect before it connects", () => {
     expectNamed(message(() => chooseDatabase(parse(productionArgs), { DATABASE_URL_UNPOOLED: PLAIN, [name]: "/tmp/secretfile" })), name);
     expect(sessions.withReadOnlySession).not.toHaveBeenCalled();
   });
+  it("refuses an empty host", () => {
+    expectNamed(message(() => chooseDatabase(parse(replayArgs), { ...replayEnv, REPLAY_DATABASE_URL: EMPTY_HOST })), "no host");
+    expectNamed(message(() => chooseDatabase(parse(productionArgs), { DATABASE_URL_UNPOOLED: EMPTY_HOST })), "no host");
+  });
   it("a normal URL is chosen", () => {
     expect(new URL(chooseDatabase(parse(productionArgs), { DATABASE_URL_UNPOOLED: PLAIN }).url).hostname).toBe("db.invalid");
     expect(new URL(chooseDatabase(parse(replayArgs), replayEnv).url).hostname).toBe("db.invalid");
@@ -135,6 +156,9 @@ describe("requireReplayDatabaseUrl refuses a redirect", () => {
   });
   it.each(ENV_CASES)("refuses %s in the environment", (name) => {
     expectNamed(message(() => requireReplayDatabaseUrl(PLAIN, { [name]: "/tmp/secretfile" })), name);
+  });
+  it("refuses an empty host", () => {
+    expectNamed(message(() => requireReplayDatabaseUrl(EMPTY_HOST, {})), "no host");
   });
   it("accepts a normal URL", () => {
     expect(requireReplayDatabaseUrl(PLAIN, {})).toBe(PLAIN);

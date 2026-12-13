@@ -141,7 +141,7 @@ export async function verifyWorkspaceDatabase(
   // (~/.pg_service.conf) and credentials from a `passfile`, so those keys are refused too. searchParams decodes
   // percent-encoded keys before the test.
   if (redirectingQueryKey(parsed) !== null) {
-    throw new WorkspacePreflightError("DATABASE_URL must not set the host, service or password file in its query.");
+    throw new WorkspacePreflightError("DATABASE_URL must not set a host, port, user, password, options, service or password file entry in its query.");
   }
   if (isStrictlyLocalHostname(parsed.hostname)) {
     return ["Database: local PostgreSQL; the production-branch check does not apply and nothing was connected to."];

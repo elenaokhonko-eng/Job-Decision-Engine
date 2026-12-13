@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { assertNoConnectionRedirect } from "../../db/connectionRedirect.js";
 import { resolveMigrationTarget, KNOWN_PRODUCTION_BRANCH_ID, MigrationTargetError, type ResolvedMigrationTarget } from "../../db/migrationTarget.js";
 import { requireReplayDatabaseUrl } from "../../reporting/replayGuard.js";
 import { ProductionRunRefusal } from "./checkout.js";
@@ -147,12 +148,20 @@ export function parseRunArguments(argv: readonly string[], env: Readonly<Record<
     throw error;
   }
   assertPlainConnectionUrl(database.databaseUrl, target === "replay" ? "REPLAY_DATABASE_URL" : "DATABASE_URL_UNPOOLED");
+  // Environment variables and an empty host that redirect the connection, on both targets. The message names the
+  // variable or parameter, never a value.
+  assertNoConnectionRedirect(
+    database.databaseUrl,
+    env,
+    (message) => new ProductionRunRefusal(message),
+    target === "replay" ? "REPLAY_DATABASE_URL" : "DATABASE_URL_UNPOOLED",
+  );
   if (target === "replay") {
     try {
       requireReplayDatabaseUrl(database.databaseUrl, env);
     } catch {
-      // The guard's message is about the URL; this command prints neither it nor the host.
-      throw new ProductionRunRefusal("REPLAY_DATABASE_URL is not usable for a replay target (not a postgres URL, a host override, or a known production host).");
+      // Redirects were refused above, with their names. What is left is the URL's shape or a production host; this command prints neither it nor the host.
+      throw new ProductionRunRefusal("REPLAY_DATABASE_URL is not usable for a replay target (not a postgres URL or a known production host).");
     }
   }
 
