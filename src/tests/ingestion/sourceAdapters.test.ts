@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { JobicyAdapter } from "../../ingestion/adapters/jobicyAdapter.js";
+import { JOBICY_MAX_PAGE_SIZE, JobicyAdapter } from "../../ingestion/adapters/jobicyAdapter.js";
 import { GREENHOUSE_MAX_RESPONSE_BYTES, GreenhouseAdapter } from "../../ingestion/adapters/greenhouseAdapter.js";
 import { MAX_SOURCE_RESPONSE_BYTES } from "../../ingestion/adapters/baseAdapter.js";
 import { LeverAdapter } from "../../ingestion/adapters/leverAdapter.js";
@@ -197,6 +197,51 @@ describe("public source adapters", () => {
       "ashby-no-address": "Remote",
       "ashby-no-label": "Saudi Arabia",
     });
+  });
+
+  it("sends only count to Jobicy on a fresh traversal and caps it at the documented 100", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ jobs: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    await new JobicyAdapter("https://jobicy.example/api").fetchJobs({ limit: 200, cursor: null });
+    const url = new URL(String((fetchMock.mock.calls as unknown as unknown[][])[0][0]));
+    expect([...url.searchParams.keys()]).toEqual(["count"]);
+    expect(url.searchParams.get("count")).toBe(String(JOBICY_MAX_PAGE_SIZE));
+  });
+
+  it("does not send a snapshot cursor to Jobicy", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ jobs: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    await new JobicyAdapter("https://jobicy.example/api").fetchJobs({ limit: 10, cursor: "after:42" });
+    expect(new URL(String((fetchMock.mock.calls as unknown as unknown[][])[0][0])).searchParams.has("cursor")).toBe(false);
+  });
+
+  it("starts a new traversal once when Jobicy rejects an expired cursor with HTTP 400", async () => {
+    const fetchMock = vi.fn(async (input: unknown) => new URL(String(input)).searchParams.has("cursor")
+      ? jsonResponse({ success: false, error: "Cursor expired" }, 400)
+      : jsonResponse({ jobs: [{ id: 7, companyName: "Example AI", jobTitle: "Data Engineer", url: "https://jobicy.example/jobs/7", jobDescription: "Build data pipelines remotely." }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await new JobicyAdapter("https://jobicy.example/api").fetchJobs({ limit: 10, cursor: "expired-server-cursor" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(new URL(String((fetchMock.mock.calls as unknown as unknown[][])[0][0])).searchParams.get("cursor")).toBe("expired-server-cursor");
+    expect(new URL(String((fetchMock.mock.calls as unknown as unknown[][])[1][0])).searchParams.has("cursor")).toBe(false);
+    expect(result.success).toBe(true);
+    expect(result.jobs).toHaveLength(1);
+  });
+
+  it("keeps a Jobicy HTTP 400 visible as a failure, with the provider message", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ success: false, error: "count must be an integer" }, 400));
+    vi.stubGlobal("fetch", fetchMock);
+    const withoutCursor = await new JobicyAdapter("https://jobicy.example/api").fetchJobs({ limit: 10 });
+    expect(withoutCursor.success).toBe(false);
+    expect(withoutCursor.jobs).toHaveLength(0);
+    expect(withoutCursor.error).toContain("HTTP 400");
+    expect(withoutCursor.error).toContain("count must be an integer");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const withCursor = await new JobicyAdapter("https://jobicy.example/api").fetchJobs({ limit: 10, cursor: "stale" });
+    expect(withCursor.success).toBe(false);
+    expect(withCursor.error).toContain("HTTP 400");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("quarantines malformed Jobicy records", async () => {

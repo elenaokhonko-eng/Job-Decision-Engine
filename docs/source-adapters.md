@@ -17,7 +17,7 @@ npm run sources:sync
 - Greenhouse, Ashby, Lever, Workable, SmartRecruiters: employer ATS boards. Workable reads the public careers widget (one request per board, full snapshot paged locally). SmartRecruiters reads the documented Posting API: one list page of `items_per_run` (max 100) per company per run, then one sequential detail request per listed posting (1 s apart) for the job-ad sections; an unknown company identifier (HTTP 200, `totalFound: 0`) and any list or detail failure fail the source run without advancing the checkpoint.
 - Workday: employer career sites (Roche, Thomson Reuters, LSEG, ...) through the public CXS JSON that powers each site; see below.
 - Himalayas: public remote job API.
-- Jobicy: public remote job API; attribution retained.
+- Jobicy: public remote job API; attribution retained. `count` is capped at the documented 100. A stored server cursor is valid for 24 hours; if Jobicy answers HTTP 400 to a request that carried one, the adapter starts a new traversal once without it. Any other 400 fails the source run with the provider message.
 - Remotive: public remote job API; link-back attribution and 24-hour feed delay recorded.
 - We Work Remotely: attributed RSS feed.
 - Hacker News (`hacker_news`, source `HACKER_NEWS`): the monthly "Ask HN: Who is hiring?" thread through the official HN Firebase API (free, no key). See below.
