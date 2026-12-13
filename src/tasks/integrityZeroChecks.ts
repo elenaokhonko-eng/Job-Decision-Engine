@@ -24,6 +24,8 @@ import {
   ROUTABLE_VERIFICATION_SQL,
   currentMatchForVersionSql,
   decisionRequiresMatchSql,
+  rematchBlockedOnIncompleteContentSql,
+  type RematchBlockedContentPart,
   supersededProfileMatchSql,
 } from "./stageTaskWorker.js";
 import { ROUTABLE_WORKABILITY_VERIFICATION_CODES, STATES_PAST_GATE } from "../pipeline/verificationRouting.js";
@@ -38,6 +40,8 @@ export interface ZeroCheckResult {
   readonly detail?: Record<string, number>;
   /** Cases the check leaves out on purpose, by name, so they are still seen. */
   readonly reportedNotCounted?: Record<string, number>;
+  /** Up to SAMPLE ids per reportedNotCounted key (printed as 8-character prefixes). */
+  readonly reportedNotCountedSample?: Record<string, readonly string[]>;
   /** Set when the check could not run. Its total of 0 is then not a pass. */
   readonly notEvaluated?: string;
 }
@@ -296,6 +300,20 @@ export async function reportedDecisionCounts(db: Queryable, workspaceId: string)
   };
 }
 
+/** The two disjoint reasons a re-match waits on content: each a named line of the matcher arm (reported, never a stop). */
+const REMATCH_BLOCKED_KEYS: Readonly<Record<string, RematchBlockedContentPart>> = {
+  rematch_blocked_on_incomplete_content: "DESCRIPTION_NOT_COMPLETE",
+  rematch_blocked_complete_description_no_source_evidence: "COMPLETE_DESCRIPTION_NO_SOURCE_EVIDENCE",
+};
+
+/** The matcher arm of the stale-stage check; `filter` is the one clause that differs between the counted and the named set. */
+const matcherArmSql = (filter: string): string => `SELECT c.id::text AS id
+              FROM canonical_jobs c
+              JOIN match_runs mr ON mr.workspace_id = c.workspace_id AND mr.id = c.latest_match_run_id
+             WHERE c.workspace_id = $1::uuid AND NOT c.is_test_fixture
+               AND ${supersededProfileMatchSql()}
+               ${filter}`;
+
 /**
  * A stage result the version-reopen seeds in stageTaskWorker.ts would reopen, per stage: narrower than "any
  * older version", it equals the seed conditions (the matcher check reuses supersededProfileMatchSql, the lane
@@ -323,16 +341,11 @@ export async function staleStageResults(db: Queryable, workspaceId: string): Pro
       params: [DETERMINISTIC_EXTRACTOR_VERSION],
     },
     // Exactly the jobs the MATCH_PROFILE_EVIDENCE re-match seed selects: the seed's own predicates
-    // (eligible, routed, PRIORITY/REVIEW/TRACK, unique active profile, complete description with source
-    // content, latest match under another profile or policy version). Not a filter of its own.
-    matcher: {
-      sql: `SELECT c.id::text AS id
-              FROM canonical_jobs c
-              JOIN match_runs mr ON mr.workspace_id = c.workspace_id AND mr.id = c.latest_match_run_id
-             WHERE c.workspace_id = $1::uuid AND NOT c.is_test_fixture
-               AND ${supersededProfileMatchSql()}`,
-      params: [],
-    },
+    // (eligible, routed, PRIORITY/REVIEW/TRACK, unique active profile, latest match under another profile
+    // or policy version). The one thing the seed leaves alone besides is a re-match blocked on JOB_CONTENT
+    // while the content is still incomplete (rematchBlockedOnIncompleteContentSql, like the extractor arm);
+    // once the content is complete the seed reopens that re-match, so it is counted and must drain to zero.
+    matcher: { sql: matcherArmSql(`AND NOT ${rematchBlockedOnIncompleteContentSql()}`), params: [] },
     // Only what a router RULE-version bump reopens in the ROUTE_LANE seed: PREQUALIFIED, routable
     // verification, ROUTING_DEFERRED (technical) and UNMATCHED with POLICY_NO_MATCH, each with a published
     // job-version embedding and not blocked on missing content. LANE_ROUTED, MATCHED and DEFERRED_BUDGET are
@@ -405,7 +418,16 @@ export async function staleStageResults(db: Queryable, workspaceId: string): Pro
     detail[stage] = rows.length;
     ids.push(...rows.map((row) => `${stage}:${row.id}`));
   }
-  return result("stage_result_older_than_rule_version", ids, detail);
+  // The named line for the matcher exclusion: the matcher arm's SQL with the exclusion as the filter, once per reason (the
+  // reasons are disjoint and together are exactly the excluded set), so no job is left out without being listed.
+  const reportedNotCounted: Record<string, number> = {};
+  const reportedNotCountedSample: Record<string, string[]> = {};
+  for (const [key, part] of Object.entries(REMATCH_BLOCKED_KEYS)) {
+    const { rows } = await db.query<{ id: string }>(matcherArmSql(`AND ${rematchBlockedOnIncompleteContentSql(part)}`), [workspaceId]);
+    reportedNotCounted[key] = rows.length;
+    reportedNotCountedSample[key] = rows.slice(0, SAMPLE).map((row) => row.id);
+  }
+  return { ...result("stage_result_older_than_rule_version", ids, detail), reportedNotCounted, reportedNotCountedSample };
 }
 
 /** Every list and queue a job can be ranked, shortlisted or evaluated from. A lead must be in none of them. */
@@ -638,9 +660,14 @@ export function describeZeroCheck(check: ZeroCheckResult): { status: "OK" | "FAI
 }
 
 /** What a check left out on purpose and found, or an empty string. */
-export function reportedNotCountedLine(check: Pick<ZeroCheckResult, "name" | "reportedNotCounted">): string {
+export function reportedNotCountedLine(check: Pick<ZeroCheckResult, "name" | "reportedNotCounted" | "reportedNotCountedSample">): string {
   const found = Object.entries(check.reportedNotCounted ?? {}).filter(([, count]) => count > 0);
-  return found.length === 0 ? "" : `Reported, not counted by ${check.name}: ${found.map(([key, count]) => `${key}=${count}`).join(", ")}.`;
+  if (found.length === 0) return "";
+  const text = found.map(([key, count]) => {
+    const ids = (check.reportedNotCountedSample?.[key] ?? []).map((id) => id.slice(0, 8));
+    return `${key}=${count}${ids.length ? ` (first ids: ${ids.join(", ")})` : ""}`;
+  }).join(", ");
+  return `Reported, not counted by ${check.name}: ${text}.`;
 }
 
 export function zeroChecksExitCode(results: readonly Pick<ZeroCheckResult, "total">[]): 0 | 1 {

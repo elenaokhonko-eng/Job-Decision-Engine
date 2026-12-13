@@ -132,6 +132,8 @@ export interface StateSnapshot {
   readonly state: RescoreState;
   /** Up to ten ids per check that is not zero. */
   readonly zeroSamples: Readonly<Record<string, readonly string[]>>;
+  /** What a check leaves out on purpose, by check then name (counts above zero only). Reported, never a stop. */
+  readonly reportedNotCounted: Readonly<Record<string, Readonly<Record<string, number>>>>;
   readonly leftBehind: readonly string[];
 }
 
@@ -155,6 +157,11 @@ export async function readStateSnapshot(db: DecisionQueryable, workspaceId: stri
   return {
     state,
     zeroSamples: Object.fromEntries(checks.filter((check) => check.total > 0).map((check) => [check.name, check.sample])),
+    reportedNotCounted: Object.fromEntries(
+      checks
+        .map((check) => [check.name, Object.fromEntries(Object.entries(check.reportedNotCounted ?? {}).filter(([, n]) => n > 0))] as const)
+        .filter(([, found]) => Object.keys(found).length > 0),
+    ),
     leftBehind: await selectLeftBehindJobIds(db, workspaceId, ["NORMALIZE_OBSERVATION", ...BASE_TASK_TYPES]),
   };
 }

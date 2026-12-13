@@ -1158,3 +1158,298 @@ export async function runRequirementsExtraction(
 
   return summary;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Manual comparison: AI quoted extraction on top of a rules-only active set, without activating it
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Identity marker of a requirement set the manual comparison built. It differs from the pipeline's
+ * quoted identity, so a manual set is never mistaken for, or reused as, the pipeline's own set.
+ */
+export const MANUAL_QUOTED_EXTRACTOR_VERSION = `manual_quoted_provider_${REQUIREMENTS_SCHEMA_VERSION}`;
+
+export interface ManualRequirementSetResolution {
+  /** The set the manual comparison reads, pairs and fingerprints. */
+  requirementSetId: string;
+  /**
+   * ACTIVE_QUOTED: the pipeline's active set already has a completed AI run.
+   * MANUAL_QUOTED: a set built for the manual comparison carries the latest AI run (any status).
+   * ACTIVE_RULES_ONLY: neither; the active set built by rules only.
+   */
+  source: 'ACTIVE_QUOTED' | 'MANUAL_QUOTED' | 'ACTIVE_RULES_ONLY';
+  /** Status of the latest LLM_QUOTED run on the resolved set, if any. */
+  quotedRunStatus: string | null;
+}
+
+/**
+ * Which requirement set the manual comparison binds to for one job version. Read-only and derived from
+ * stored rows alone, so compare, approve and generate resolve the same set. The pipeline's
+ * `active_requirement_set_id` is never changed: when the active set is rules-only and a manual
+ * AI run exists for this version and content hash, the comparison reads that set instead.
+ */
+export async function resolveManualRequirementSet(
+  client: { query: pg.PoolClient['query'] },
+  workspaceId: string,
+  jobVersionId: string,
+  activeRequirementSetId: string,
+): Promise<ManualRequirementSetResolution> {
+  const latestQuotedRun = async (setId: string) => (await client.query<{ status: string }>(
+    `SELECT status FROM requirement_extraction_runs
+     WHERE workspace_id = $1 AND job_version_id = $2 AND requirement_set_id = $3 AND run_type = 'LLM_QUOTED'
+     ORDER BY started_at DESC, id DESC LIMIT 1`,
+    [workspaceId, jobVersionId, setId],
+  )).rows[0]?.status ?? null;
+  const activeCompleted = await client.query(
+    `SELECT 1 FROM requirement_extraction_runs
+     WHERE workspace_id = $1 AND job_version_id = $2 AND requirement_set_id = $3
+       AND run_type = 'LLM_QUOTED' AND status = 'COMPLETED' LIMIT 1`,
+    [workspaceId, jobVersionId, activeRequirementSetId],
+  );
+  if (activeCompleted.rows.length > 0) {
+    return { requirementSetId: activeRequirementSetId, source: 'ACTIVE_QUOTED', quotedRunStatus: 'COMPLETED' };
+  }
+  const manual = await client.query<{ id: string }>(
+    `SELECT rs.id
+     FROM requirement_sets rs
+     JOIN requirement_set_identities ri ON ri.workspace_id = rs.workspace_id AND ri.id = rs.requirement_identity_id
+     JOIN job_versions jv ON jv.workspace_id = rs.workspace_id AND jv.id = rs.job_version_id
+     WHERE rs.workspace_id = $1 AND rs.job_version_id = $2
+       AND ri.quoted_extractor_version = $3
+       AND ri.job_content_hash = jv.content_hash
+       AND EXISTS (
+         SELECT 1 FROM requirement_extraction_runs rer
+         WHERE rer.workspace_id = rs.workspace_id AND rer.requirement_set_id = rs.id AND rer.run_type = 'LLM_QUOTED'
+       )
+     ORDER BY rs.revision_number DESC LIMIT 1`,
+    [workspaceId, jobVersionId, MANUAL_QUOTED_EXTRACTOR_VERSION],
+  );
+  const manualSetId = manual.rows[0]?.id;
+  if (manualSetId) {
+    return { requirementSetId: manualSetId, source: 'MANUAL_QUOTED', quotedRunStatus: await latestQuotedRun(manualSetId) };
+  }
+  return { requirementSetId: activeRequirementSetId, source: 'ACTIVE_RULES_ONLY', quotedRunStatus: await latestQuotedRun(activeRequirementSetId) };
+}
+
+export interface ManualQuotedRequirementOptions {
+  context: WorkspaceContext;
+  jobVersionId: string;
+  /** Test seam; defaults to the quoted requirement provider. */
+  quotedExtractor?: RequirementExtractionStageOptions['quotedExtractor'];
+}
+
+export interface ManualQuotedRequirementResult {
+  /**
+   * COMPLETED: a manual set now carries a completed AI run (including "rules found enough items").
+   * FAILED: the provider or the quote validation failed; the failure is an audit row, never a rejection.
+   * SKIPPED: nothing to do (the version already has a completed AI run, or has no active set).
+   */
+  status: 'COMPLETED' | 'FAILED' | 'SKIPPED';
+  reason: string;
+  requirementSetId: string | null;
+  quotedInserted: number;
+}
+
+/**
+ * Runs the AI quoted extraction for a job version whose active requirement set was built by rules only
+ * (no COMPLETED LLM_QUOTED run on it), for the manual comparison.
+ *
+ * It writes a NEW requirement set (identity `MANUAL_QUOTED_EXTRACTOR_VERSION`, next revision number) with
+ * the deterministic requirements and the validated quoted ones, plus its own audit rows. It does not
+ * touch `job_versions.active_requirement_set_id`, the pipeline's stage state or events, or any row of
+ * the active set: every pipeline currentness check (match, decision, profile-match currency, document
+ * currentness, stale-stage zero checks) compares against the active set and so sees no change.
+ *
+ * Idempotent: a version that already has a completed AI run (on its active set, or on a manual set for
+ * its content hash) is skipped. A FAILED attempt is retried on the same manual set, adding a run row.
+ * Quote validation is the pipeline's (`validateQuotedRequirements`); the AI never sets a gate or score.
+ */
+export async function runManualQuotedRequirementExtraction(
+  pool: pg.Pool,
+  options: ManualQuotedRequirementOptions,
+): Promise<ManualQuotedRequirementResult> {
+  const { context: ctx, jobVersionId } = options;
+  const quotedExtractor = options.quotedExtractor ?? runDefaultQuotedRequirementProvider;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // One manual extraction per version at a time: a concurrent compare waits, then sees the finished run.
+    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`manual_quoted_requirements:${ctx.workspaceId}:${jobVersionId}`]);
+    const versionRes = await client.query<{
+      canonical_job_id: string; content_hash: string; description_text: string | null; active_requirement_set_id: string | null;
+    }>(
+      `SELECT canonical_job_id, content_hash, description_text, active_requirement_set_id
+       FROM job_versions WHERE workspace_id = $1 AND id = $2`,
+      [ctx.workspaceId, jobVersionId],
+    );
+    const version = versionRes.rows[0];
+    if (!version || !version.active_requirement_set_id || !version.description_text) {
+      await client.query('COMMIT');
+      return { status: 'SKIPPED', reason: 'NO_ACTIVE_REQUIREMENT_SET', requirementSetId: version?.active_requirement_set_id ?? null, quotedInserted: 0 };
+    }
+    const resolution = await resolveManualRequirementSet(client, ctx.workspaceId, jobVersionId, version.active_requirement_set_id);
+    if (resolution.source === 'ACTIVE_QUOTED' || (resolution.source === 'MANUAL_QUOTED' && resolution.quotedRunStatus === 'COMPLETED')) {
+      await client.query('COMMIT');
+      return { status: 'SKIPPED', reason: 'ALREADY_EXTRACTED', requirementSetId: resolution.requirementSetId, quotedInserted: 0 };
+    }
+
+    const deterministic = extractDeterministicRequirements({
+      canonical_job_id: version.canonical_job_id,
+      job_version_id: jobVersionId,
+      description_text: version.description_text,
+    });
+    const deterministicRequirements = deterministic.requirements.map((req) =>
+      JobRequirementSchema.parse({ ...req, extractor_type: 'DETERMINISTIC', extractor_version: DETERMINISTIC_VERSION }),
+    );
+
+    let requirementSetId: string;
+    if (resolution.source === 'MANUAL_QUOTED') {
+      // An earlier attempt failed: retry on the same manual set.
+      requirementSetId = resolution.requirementSetId;
+    } else {
+      const identityHash = crypto.createHash('sha256').update([
+        version.content_hash || '', DETERMINISTIC_VERSION, MANUAL_QUOTED_EXTRACTOR_VERSION, QUOTED_PROMPT_HASH, NORMALIZER_HASH, '1',
+      ].join('|')).digest('hex');
+      const identityRes = await client.query<{ id: string }>(
+        `INSERT INTO requirement_set_identities (
+           workspace_id, canonical_job_id, identity_hash, job_content_hash, deterministic_extractor_version,
+           quoted_extractor_version, quoted_prompt_hash, normalizer_hash, quoted_enabled
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE)
+         ON CONFLICT (workspace_id, canonical_job_id, identity_hash) DO UPDATE SET identity_hash = EXCLUDED.identity_hash
+         RETURNING id`,
+        [ctx.workspaceId, version.canonical_job_id, identityHash, version.content_hash || '', DETERMINISTIC_VERSION,
+          MANUAL_QUOTED_EXTRACTOR_VERSION, QUOTED_PROMPT_HASH, NORMALIZER_HASH],
+      );
+      const revision = (await client.query<{ next_revision: number }>(
+        `SELECT (COALESCE(MAX(revision_number), 0) + 1)::int AS next_revision
+         FROM requirement_sets WHERE workspace_id = $1 AND job_version_id = $2`,
+        [ctx.workspaceId, jobVersionId],
+      )).rows[0]?.next_revision ?? 1;
+      const setRes = await client.query<{ id: string }>(
+        `INSERT INTO requirement_sets (
+           workspace_id, requirement_identity_id, canonical_job_id, job_version_id, revision_number, source_type,
+           base_requirement_set_id, created_by_user_id
+         ) VALUES ($1, $2, $3, $4, $5, 'EXTRACTED', NULL, NULL)
+         RETURNING id`,
+        [ctx.workspaceId, identityRes.rows[0].id, version.canonical_job_id, jobVersionId, revision],
+      );
+      requirementSetId = setRes.rows[0].id;
+      // NOTE: job_versions.active_requirement_set_id is deliberately not updated.
+      const detInserted = await persistRequirements(client, ctx.workspaceId, requirementSetId, deterministicRequirements);
+      await client.query(
+        `INSERT INTO requirement_extraction_runs (
+           workspace_id, canonical_job_id, job_version_id, requirement_set_id, run_type, provider, model, status,
+           requirements_extracted, response_payload, started_at, completed_at
+         ) VALUES ($1, $2, $3, $4, 'DETERMINISTIC', NULL, NULL, 'COMPLETED', $5, $6, NOW(), NOW())`,
+        [ctx.workspaceId, version.canonical_job_id, jobVersionId, requirementSetId, detInserted,
+          { manual_comparison: true, built_beside_requirement_set_id: version.active_requirement_set_id,
+            posting_item_count: deterministic.postingItemCount }],
+      );
+    }
+
+    const insertRun = async (status: 'STARTED' | 'COMPLETED', provider: string | null, model: string | null, payload: unknown) => (await client.query<{ id: string }>(
+      `INSERT INTO requirement_extraction_runs (
+         workspace_id, canonical_job_id, job_version_id, requirement_set_id, run_type, provider, model, status,
+         requirements_extracted, response_payload, started_at, completed_at
+       ) VALUES ($1, $2, $3, $4, 'LLM_QUOTED', $5, $6, $7, $8, $9, NOW(), $10)
+       RETURNING id`,
+      [ctx.workspaceId, version.canonical_job_id, jobVersionId, requirementSetId, provider, model, status,
+        0, payload ?? null, status === 'COMPLETED' ? new Date() : null],
+    )).rows[0].id;
+
+    // Rules first: the AI is asked only when they found too few items in the posting (as in the pipeline).
+    if (!shouldRequestAiFallback({ postingItemCount: deterministic.postingItemCount })) {
+      await insertRun('COMPLETED', 'RULES', 'AI_NOT_NEEDED', { skipped: 'rules_found_enough_items', posting_item_count: deterministic.postingItemCount });
+      await client.query('COMMIT');
+      return { status: 'COMPLETED', reason: 'AI_NOT_NEEDED', requirementSetId, quotedInserted: 0 };
+    }
+
+    const runId = await insertRun('STARTED', null, null, null);
+    const fail = async (message: string, provider: string | null, model: string | null, payload: unknown): Promise<ManualQuotedRequirementResult> => {
+      await client.query(
+        `UPDATE requirement_extraction_runs
+         SET status = 'FAILED', provider = COALESCE($2, provider), model = COALESCE($3, model),
+             error_message = $4, response_payload = $5, completed_at = NOW()
+         WHERE id = $1`,
+        [runId, provider, model, message, payload ?? null],
+      );
+      await client.query('COMMIT');
+      return { status: 'FAILED', reason: message, requirementSetId, quotedInserted: 0 };
+    };
+    let quotedResult: QuotedExtractorResult | null = null;
+    let validated: ReturnType<typeof validateQuotedRequirements> | null = null;
+    let quotedRequirements: Array<ReturnType<typeof JobRequirementSchema.parse>> = [];
+    try {
+      quotedResult = await quotedExtractor({
+        canonicalJobId: version.canonical_job_id,
+        jobVersionId,
+        descriptionText: version.description_text,
+        clientOrPool: client,
+        workspaceContext: ctx,
+        workspaceId: ctx.workspaceId,
+        interactive: true,
+      });
+      if (quotedResult?.payload) {
+        // Strict schema and quote validation: only quotes found in the posting are kept.
+        validated = validateQuotedRequirements(version.description_text, quotedResult.payload);
+        const startIndex = deterministicRequirements.length + 1;
+        quotedRequirements = validated.requirements.map((req, idx) =>
+          JobRequirementSchema.parse({
+            canonical_job_id: version.canonical_job_id,
+            job_version_id: jobVersionId,
+            requirement_key: nextRequirementKey(startIndex + idx),
+            requirement_type: req.requirement_type,
+            importance: req.importance,
+            requirement_text: req.requirement_text,
+            quote_text: req.quote_text,
+            quote_start_offset: req.quote_start_offset,
+            quote_end_offset: req.quote_end_offset,
+            structured_value: req.structured_value ?? null,
+            extractor_type: 'LLM_QUOTED',
+            extractor_version: quotedResult?.extractorVersion || QUOTED_VERSION,
+            confidence: req.confidence,
+          }),
+        );
+      }
+    } catch (error) {
+      // A provider, schema or validation failure is non-blocking: it is recorded and shown as a warning,
+      // never as a rejection of the job.
+      return fail(publicErrorSummary(error, 'evaluation'), quotedResult?.provider ?? null, quotedResult?.model ?? null, quotedResult?.payload ?? null);
+    }
+    if (!quotedResult?.payload || !validated) {
+      await client.query(
+        `UPDATE requirement_extraction_runs SET status = 'COMPLETED', requirements_extracted = 0, completed_at = NOW() WHERE id = $1`,
+        [runId],
+      );
+      await client.query('COMMIT');
+      return { status: 'COMPLETED', reason: 'NO_PAYLOAD', requirementSetId, quotedInserted: 0 };
+    }
+    const provider = quotedResult.provider;
+    const model = quotedResult.model;
+    if (!validated.valid && validated.requirements.length === 0) {
+      return fail(
+        validated.issues.map((issue) => `${issue.requirement_key}: ${issue.message}`).join('; ') || 'quote validation failed',
+        provider, model, quotedResult.payload,
+      );
+    }
+    const quotedInserted = await persistRequirements(client, ctx.workspaceId, requirementSetId, quotedRequirements);
+    await client.query(
+      `UPDATE requirement_extraction_runs
+       SET status = 'COMPLETED', provider = $2, model = $3, requirements_extracted = $4, response_payload = $5, completed_at = NOW()
+       WHERE id = $1`,
+      [runId, provider, model, quotedInserted, quotedResult.payload],
+    );
+    await client.query('COMMIT');
+    return {
+      status: 'COMPLETED',
+      reason: validated.valid ? 'EXTRACTED' : `dropped_unverified_quotes: ${validated.issues.length}`,
+      requirementSetId,
+      quotedInserted,
+    };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
