@@ -320,6 +320,8 @@ export interface SeedPipelineTasksSummary {
   selectedCandidates?: SeedSelectedCandidate[];
   /** `selectOnly` only: the seed types whose read returned SELECT_ONLY_READ_LIMIT rows, so a candidate beyond the limit could be missed. */
   selectLimitHits?: PipelineStageTaskType[];
+  /** `selectOnly` only: the row limit of each seed read (SELECT_ONLY_READ_LIMIT unless a test lowers it). */
+  selectOnlyReadLimit?: number;
   inserted: number;
   existing: number;
   deferredByBudget: number;
@@ -1090,11 +1092,12 @@ async function selectAndEnqueue(
     : applyLiveJobScope(sql, params, { includeTestFixtures });
   if (summary.selectedCandidates) {
     // Select only: the same query, scope and builder as the real seed, read once and never enqueued.
-    const limited = withSeedLimit(liveQuery.sql, liveQuery.params, SELECT_ONLY_READ_LIMIT);
-    const scopedQuery = scopeSeedQuery(limited.sql, limited.params, seedScope, SELECT_ONLY_READ_LIMIT);
+    const readLimit = summary.selectOnlyReadLimit ?? SELECT_ONLY_READ_LIMIT;
+    const limited = withSeedLimit(liveQuery.sql, liveQuery.params, readLimit);
+    const scopedQuery = scopeSeedQuery(limited.sql, limited.params, seedScope, readLimit);
     const { rows } = await client.query<Record<string, unknown>>(scopedQuery.sql, scopedQuery.params);
     for (const row of rows) summary.selectedCandidates.push({ taskType, ...build(row) });
-    if (rows.length >= SELECT_ONLY_READ_LIMIT && !(summary.selectLimitHits ??= []).includes(taskType)) summary.selectLimitHits.push(taskType);
+    if (rows.length >= readLimit && !(summary.selectLimitHits ??= []).includes(taskType)) summary.selectLimitHits.push(taskType);
     return;
   }
   let skippedArchived = 0;
@@ -1255,6 +1258,8 @@ export async function seedRecoverablePipelineTasks(
      * registry, as in a real run.
      */
     selectOnly?: boolean;
+    /** With `selectOnly`: a lower read limit per seed than SELECT_ONLY_READ_LIMIT (tests only). */
+    selectOnlyReadLimit?: number;
     /** The running gate version; defaults to GATE_VERSION. Injectable so the unparseable-version path is testable. */
     gateVersion?: string;
   } = {}
@@ -1269,7 +1274,7 @@ export async function seedRecoverablePipelineTasks(
     timeBudgetExceeded: false,
     skippedArchived: 0,
     byType: {},
-    ...(options.selectOnly ? { selectedCandidates: [] } : {}),
+    ...(options.selectOnly ? { selectedCandidates: [], selectOnlyReadLimit: options.selectOnlyReadLimit ?? SELECT_ONLY_READ_LIMIT } : {}),
   };
   const maxPerType = options.maxSeedPerType ?? 200;
   const timeBudgetMs = Math.max(1, Math.min(options.timeBudgetMs ?? 15_000, 60_000));

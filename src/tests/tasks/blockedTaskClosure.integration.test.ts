@@ -6,6 +6,7 @@ import { DRY_RUN_FIRST_LINE, runClosureCommand } from "../../app/staleBlockedTas
 import { isLocalPostgresConnectionString } from "../../db/pgSsl.js";
 import { selectObservationSourceUrls } from "../../platform/persistence/sourcing/index.js";
 import {
+  isAllowedInDryRun,
   CLOSURE_REPAIR_ACTION,
   ClosureRegressionError,
   applyBlockedTaskClosure,
@@ -293,6 +294,9 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     expect(result.lines[0]).toMatch(/ALWAYS rolled back; nothing is written/);
     const text = result.lines.join("\n");
     expect(text).toContain("mode=DRY RUN max_tasks=100");
+    // Every statement the real dry run issued through the connection passes the allow-list (the final ROLLBACK is the session's own).
+    const issued = statements.filter((statement) => statement !== "BEGIN" && statement !== "ROLLBACK" && !/^SELECT current_database\(\)/.test(statement));
+    expect(issued.filter((statement) => !isAllowedInDryRun(statement))).toEqual([]);
     expect(statements).toContain("SET LOCAL lock_timeout = '5s'");
     expect(statements).toContain("SET LOCAL statement_timeout = '120s'");
     expect(text).toMatch(/duration: \d+\.\ds \(lock_timeout 5s, statement_timeout 120s; run with the workers stopped\)/);
@@ -635,6 +639,58 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     expect(await query(`SELECT * FROM lane_active_revisions ORDER BY 1, 2`)).toEqual(lanesBefore);
     expect({ ...(await fingerprint()), tasks: await taskRows() }).toEqual(fingerprintBefore);
     await query(`DELETE FROM pipeline_tasks WHERE id = $1`, [closable]);
+  });
+
+  it("tasks that are left out do not use up the cap: --max-tasks=1 closes the one task that can be closed", async () => {
+    // Two tasks a seed would select again, sorted before the closable one (explicit ids), and one group 3 task that is fine.
+    const seedJobs = [await policyNoMatchJob("capseed1"), await policyNoMatchJob("capseed2")];
+    const excludedIds = ["00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"];
+    for (const [index, job] of seedJobs.entries()) {
+      await query(
+        `INSERT INTO pipeline_tasks (id, workspace_id, task_type, task_key, payload, status, blocked_on, blocked_reason)
+         VALUES ($1, $2, 'ROUTE_LANE', $3, $4::jsonb, 'BLOCKED_DEPENDENCY', 'JOB_CONTENT', 'waiting')`,
+        [excludedIds[index], s().ctx.workspaceId, `cap-seed-${index}`, JSON.stringify({ canonical_job_id: job.canonicalJobId, job_version_id: job.jobVersionId })],
+      );
+    }
+    const fine = await blockedTask("ROUTE_LANE", "cap-fine", { canonical_job_id: world.jobs.unmatched.canonicalJobId, job_version_id: world.jobs.unmatched.jobVersionId }, "JOB_CONTENT");
+    const applied = await command(["--apply", `--confirm-workspace=${s().ctx.workspaceId}`, "--max-tasks=1"]);
+    expect(applied.exitCode).toBe(0);
+    const text = applied.lines.join("\n");
+    expect(text).toContain("closed 1 task(s) of 1 planned (0 skipped");
+    expect(text).toContain("seed re-selection: 2 closable task(s)");
+    expect(text).not.toContain("TRUNCATED");
+    expect(await statusOf(fine)).toBe("COMPLETED");
+    for (const id of excludedIds) expect(await statusOf(id)).toBe("BLOCKED_DEPENDENCY");
+    await query(`DELETE FROM pipeline_tasks WHERE id = ANY($1::uuid[])`, [[...excludedIds, fine]]);
+    await query(`UPDATE canonical_jobs SET is_test_fixture = TRUE WHERE id = ANY($1::uuid[])`, [seedJobs.map((job) => job.canonicalJobId)]);
+  });
+
+  it("a seed read that hits its row limit is reported by the dry run and refused by apply", async () => {
+    const target = await policyNoMatchJob("limit");
+    const closable = await blockedTask("ROUTE_LANE", "x-limit", { canonical_job_id: target.canonicalJobId, job_version_id: await olderVersion(target) }, "JOB_CONTENT");
+    const client = s().db;
+    await client.query("BEGIN");
+    try {
+      const result = await simulateBlockedTaskClosure(client, s().ctx.workspaceId, { readSourceUrls: selectObservationSourceUrls, seedReadLimit: 1 });
+      expect(result.seedLimitHits).toContain("ROUTE_LANE");
+      expect(result.closedTaskIds).toEqual([closable]);
+    } finally {
+      await client.query("ROLLBACK");
+    }
+    await client.query("BEGIN");
+    try {
+      await expect(
+        applyBlockedTaskClosure(client, s().ctx.workspaceId, { readSourceUrls: selectObservationSourceUrls, seedReadLimit: 1 }),
+      ).rejects.toThrow(/seed_read_limit_reached:[A-Z_+]*ROUTE_LANE/);
+    } finally {
+      await client.query("ROLLBACK");
+    }
+    expect(await statusOf(closable)).toBe("BLOCKED_DEPENDENCY");
+    // With the real limit nothing is hit and the same task closes.
+    const dry = (await command([])).lines.join("\n");
+    expect(dry).not.toContain("hit its row limit");
+    await query(`DELETE FROM pipeline_tasks WHERE id = $1`, [closable]);
+    await query(`UPDATE canonical_jobs SET is_test_fixture = TRUE WHERE id = $1`, [target.canonicalJobId]);
   });
 
   it("a task that changed after the plan is skipped and reported, not closed", async () => {
