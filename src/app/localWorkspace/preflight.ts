@@ -24,6 +24,7 @@ import {
   safeErrorText,
   type ConnectedIdentity,
 } from "../../db/migrationTarget.js";
+import { redirectingQueryKey } from "../../db/connectionRedirect.js";
 import { pgConnectionConfig } from "../../db/pgSsl.js";
 import { withReadOnlySession, type SessionQueryable } from "../../platform/persistence/index.js";
 import {
@@ -139,7 +140,7 @@ export async function verifyWorkspaceDatabase(
   // libpq (Streamlit's psycopg2 fallback reads the same URL) also takes host settings from a `service` entry
   // (~/.pg_service.conf) and credentials from a `passfile`, so those keys are refused too. searchParams decodes
   // percent-encoded keys before the test.
-  if ([...parsed.searchParams.keys()].some((key) => /^(host|hostaddr|service|passfile)$/i.test(key))) {
+  if (redirectingQueryKey(parsed) !== null) {
     throw new WorkspacePreflightError("DATABASE_URL must not set the host, service or password file in its query.");
   }
   if (isStrictlyLocalHostname(parsed.hostname)) {

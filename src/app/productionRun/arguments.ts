@@ -149,7 +149,7 @@ export function parseRunArguments(argv: readonly string[], env: Readonly<Record<
   assertPlainConnectionUrl(database.databaseUrl, target === "replay" ? "REPLAY_DATABASE_URL" : "DATABASE_URL_UNPOOLED");
   if (target === "replay") {
     try {
-      requireReplayDatabaseUrl(database.databaseUrl);
+      requireReplayDatabaseUrl(database.databaseUrl, env);
     } catch {
       // The guard's message is about the URL; this command prints neither it nor the host.
       throw new ProductionRunRefusal("REPLAY_DATABASE_URL is not usable for a replay target (not a postgres URL, a host override, or a known production host).");
