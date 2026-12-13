@@ -12,7 +12,7 @@ import { createApiV2Router } from "../../api/v2/router.js";
 
 import { runMigrations } from "../../db/migrate.js";
 import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
-import { CLOSING_DATE_STREAMLIT_LISTS, closingDateJobsInListOrQueue } from "../../tasks/integrityZeroChecks.js";
+import { CLOSING_DATE_STREAMLIT_LISTS, LEAD_FREE_MEMBERSHIPS, closingDateJobsInListOrQueue } from "../../tasks/integrityZeroChecks.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
 import { blockedLinkReason, loadJobBoardHosts } from "../../ingestion/availabilityCheckLinks.js";
 import { findRecheckCandidate } from "../../tasks/availabilityRecheck.js";
@@ -259,7 +259,7 @@ async function seedJob(options: SeedOptions): Promise<{ canonicalJobId: string; 
  * Gives a seeded, matched job a current AI evaluation and a Stage 3 ranking snapshot with the given overall rank, so
  * v_apply_now_jobs_stage3_scoped exposes a non-null overall_rank_score for it.
  */
-async function seedRankingSnapshot(canonicalJobId: string, overallRank: number): Promise<void> {
+async function seedRankingSnapshot(canonicalJobId: string, overallRank: number, topTenReady = false): Promise<void> {
   const database = db();
   const { workspaceId } = workspace();
   const context = await database.query<{
@@ -287,11 +287,15 @@ async function seedRankingSnapshot(canonicalJobId: string, overallRank: number):
     `INSERT INTO job_ranking_snapshots (
        workspace_id, canonical_job_id, job_version_id, profile_version_id, match_run_id,
        deterministic_decision_id, ai_evaluation_id, ranking_policy_version, context_fingerprint,
-       overall_rank_score, ranking_confidence
+       overall_rank_score, ranking_confidence,
+       requirement_fit_score, requirement_coverage_score, evidence_completeness_score, lane_confidence_score,
+       is_top_ten_ready, policy_recheck_required
      ) VALUES ($1, $2, $3, $4, $5, $6, $7,
-       (SELECT MAX(policy_version) FROM ranking_policies WHERE workspace_id = $1), $8, $9, 90)`,
+       (SELECT MAX(policy_version) FROM ranking_policies WHERE workspace_id = $1), $8, $9, 90,
+       CASE WHEN $10::boolean THEN 80 END, CASE WHEN $10::boolean THEN 80 END, CASE WHEN $10::boolean THEN 80 END,
+       CASE WHEN $10::boolean THEN 80 END, $10::boolean, NOT $10::boolean)`,
     [workspaceId, canonicalJobId, row.job_version_id, profileVersionId, row.match_run_id, row.decision_id,
-      evaluation.rows[0]!.id, row.context_fingerprint, overallRank],
+      evaluation.rows[0]!.id, row.context_fingerprint, overallRank, topTenReady],
   );
 }
 
@@ -782,4 +786,109 @@ describe.skipIf(skipReal)("Streamlit review and verification read-model queries 
     await database.query(`UPDATE job_versions SET source_expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1`, [dated.jobVersionId]);
     expect(await counts()).toEqual({ awaiting_count: before.awaiting_count + expectedCount, closing_date_count: before.closing_date_count + 1 });
   }, 60_000);
+
+  // The proof behind the narrowing of the "listed" ranking integrity checks (src/pipeline/rankingIntegrity.ts): a job the owner removed
+  // keeps its old outcome (REVIEW) and score, and is in no list, ranking or open queue row.
+  it("a manually removed job with outcome REVIEW and a score is in no list or ranking, while it was in them before the removal", async () => {
+    const database = db();
+    const { workspaceId } = workspace();
+    const ready = await seedJob({
+      title: "Removal Proof Ready", gate: "PASS", eligibility: "ELIGIBLE", outcome: "REVIEW", readiness: "READY", scores: { adjusted: 0.81, raw: 72 },
+    });
+    await seedRankingSnapshot(ready.canonicalJobId, 88, true);
+    const verify = await seedJob({
+      title: "Removal Proof Verify", gate: "NEEDS_VERIFICATION", gateCodes: ["GATE_UNKNOWN_WORK_MODE"], eligibility: "VERIFY",
+      outcome: "REVIEW", readiness: "NEEDS_VERIFICATION", scores: { adjusted: 0.7, raw: 66 },
+    });
+    const track = await seedJob({
+      title: "Removal Proof Track", gate: "PASS", eligibility: "VERIFY", outcome: "TRACK", readiness: "NEEDS_VERIFICATION", scores: { adjusted: 0.5, raw: 55 },
+    });
+    const removedIds = [ready.canonicalJobId, verify.canonicalJobId, track.canonicalJobId];
+
+    const idsOf = async (sql: string, params: unknown[]) =>
+      new Set((await database.query<{ canonical_job_id: string }>(sql, params)).rows.map((row) => row.canonical_job_id));
+    /** Every list, ranking, queue and bucket the owner can see a job in; the REJECTED and REMOVED buckets are the audit list. */
+    const memberships = async (): Promise<Record<string, Set<string>>> => {
+      const found: Record<string, Set<string>> = {};
+      for (const [label, sql] of Object.entries(LEAD_FREE_MEMBERSHIPS)) found[`zero-check ${label}`] = await idsOf(sql, [workspaceId]);
+      for (const name of ["REVIEW_JOBS_QUERY", "APPLY_NOW_JOBS_QUERY", "VERIFY_THEN_APPLY_JOBS_QUERY", "TRACK_JOBS_QUERY", "TOP_TEN_READY_QUERY"]) {
+        found[name] = await idsOf(streamlitQuery(name), [workspaceId]);
+      }
+      found.SHORTLIST_READ_MODEL_QUERY = await idsOf(streamlitQuery("SHORTLIST_READ_MODEL_QUERY"), [workspaceId, 5000]);
+      for (const bucket of ["APPLY_NOW", "REVIEW_AWAITING_AI", "REVIEW_EVALUATED_NOT_READY", "TRACK", "NEEDS_VERIFICATION", "PROCESSING", "SKIP", "TECHNICAL_ERROR", "UNMATCHED"]) {
+        found[`bucket ${bucket}`] = await idsOf(streamlitQuery("STATUS_BUCKET_JOBS_QUERY"), [workspaceId, bucket, 5000, 0]);
+      }
+      // The application materializer ranks the rows of v_apply_now_jobs_scoped into Top 10.
+      found["materializer input v_apply_now_jobs_scoped"] = await idsOf(`SELECT canonical_job_id FROM v_apply_now_jobs_scoped WHERE workspace_id = $1`, [workspaceId]);
+      found["v_top_ten_ready_jobs_scoped"] = await idsOf(`SELECT canonical_job_id FROM v_top_ten_ready_jobs_scoped WHERE workspace_id = $1`, [workspaceId]);
+      return found;
+    };
+
+    // Control: before the removal the jobs are in the lists, so the absence below is not vacuous.
+    const before = await memberships();
+    expect(before["REVIEW_JOBS_QUERY"]).toContain(ready.canonicalJobId);
+    expect(before["REVIEW_JOBS_QUERY"]).toContain(verify.canonicalJobId);
+    expect(before["zero-check shortlist"]).toContain(ready.canonicalJobId);
+    expect(before["zero-check apply_now"]).toContain(ready.canonicalJobId);
+    expect(before["zero-check top_10"]).toContain(ready.canonicalJobId);
+    expect(before["zero-check track"]).toContain(track.canonicalJobId);
+    expect(before["APPLY_NOW_JOBS_QUERY"]).toContain(ready.canonicalJobId);
+    expect(before["TOP_TEN_READY_QUERY"]).toContain(ready.canonicalJobId);
+    expect(before["VERIFY_THEN_APPLY_JOBS_QUERY"]).toContain(verify.canonicalJobId);
+    expect(before["TRACK_JOBS_QUERY"]).toContain(track.canonicalJobId);
+    expect(before["SHORTLIST_READ_MODEL_QUERY"]).toContain(ready.canonicalJobId);
+    expect(before["bucket APPLY_NOW"]).toContain(ready.canonicalJobId);
+    expect(before["materializer input v_apply_now_jobs_scoped"]).toContain(ready.canonicalJobId);
+    const rankingBefore = (await database.query(`SELECT canonical_job_id FROM v_job_ranking_scoped WHERE workspace_id = $1`, [workspaceId])).rows.map((row) => row.canonical_job_id);
+    expect(rankingBefore).toEqual(expect.arrayContaining(removedIds));
+
+    // The owner removes the three jobs (the SQL of POST /api/v2/jobs/:id/remove, src/api/v2/router.ts).
+    await database.query(
+      `UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED',
+              rejection_reason = 'Manually removed via /api/v2', updated_at = NOW()
+        WHERE workspace_id = $1 AND id = ANY($2::uuid[])`,
+      [workspaceId, removedIds],
+    );
+    // They keep their stored outcome and score: only the state changed.
+    const kept = await database.query(
+      `SELECT recommendation_outcome, recommendation_requirement_score FROM canonical_jobs WHERE workspace_id = $1 AND id = $2`,
+      [workspaceId, ready.canonicalJobId],
+    );
+    expect(kept.rows[0]).toMatchObject({ recommendation_outcome: "REVIEW" });
+    expect(Number(kept.rows[0].recommendation_requirement_score)).toBeCloseTo(0.81, 3);
+
+    const after = await memberships();
+    for (const [name, members] of Object.entries(after)) {
+      for (const id of removedIds) expect(members.has(id), `${name} holds a manually removed job`).toBe(false);
+    }
+    // The audit list: the REMOVED bucket carries the job with no outcome, in its removed state.
+    const removedBucket = await database.query<{ canonical_job_id: string; recommendation_outcome: string | null; processing_state: string }>(
+      streamlitQuery("STATUS_BUCKET_JOBS_QUERY"), [workspaceId, "REMOVED", 5000, 0],
+    );
+    for (const id of removedIds) {
+      const row = removedBucket.rows.find((candidate) => candidate.canonical_job_id === id);
+      expect(row, "the REMOVED audit bucket keeps the job").toBeDefined();
+      expect(row!.recommendation_outcome).toBeNull();
+      expect(row!.processing_state).toBe("MANUALLY_REMOVED");
+    }
+    // v_job_ranking_scoped still holds the row; no list reads from it as its driving table (static check below), so it is not a list.
+    const rankingAfter = (await database.query(`SELECT canonical_job_id FROM v_job_ranking_scoped WHERE workspace_id = $1`, [workspaceId])).rows.map((row) => row.canonical_job_id);
+    expect(rankingAfter).toEqual(expect.arrayContaining(removedIds));
+  }, 60_000);
+
+  it("every use of v_job_ranking_scoped in the Streamlit app is a LEFT JOIN onto a list the scoped views drive; the Top 10 materializer and the AI enqueue exclude removed jobs", () => {
+    const app = readFileSync(streamlitAppPath, "utf8");
+    const uses = [...app.matchAll(/v_job_ranking_scoped/g)];
+    const joined = [...app.matchAll(/LEFT JOIN v_job_ranking_scoped/g)];
+    expect(uses.length).toBeGreaterThan(0);
+    expect(joined.length).toBe(uses.length);
+    const root = path.resolve(path.dirname(streamlitAppPath));
+    const materializer = readFileSync(path.join(root, "src/services/applicationRankingMaterializer.ts"), "utf8");
+    expect(materializer).toContain("FROM v_apply_now_jobs_scoped AS shortlist");
+    expect(materializer).not.toMatch(/FROM canonical_jobs|FROM v_job_ranking_scoped/);
+    // Rows enter evaluation_queue only from states that leave out MANUALLY_REMOVED, and the enqueuer names the exclusion.
+    const enqueuer = readFileSync(path.join(root, "src/pipeline/explanationQueueEnqueuer.ts"), "utf8");
+    expect(enqueuer).toContain("IN ('LANE_ROUTED', 'MATCHED', 'QUEUED_FOR_AI', 'DEFERRED_BUDGET')");
+    expect(enqueuer).toContain("COALESCE(c.processing_state, c.processing_status) <> 'MANUALLY_REMOVED'");
+  });
 });

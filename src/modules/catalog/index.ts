@@ -30,3 +30,16 @@ export {
   type OwnerHoldReport,
   type OwnerHoldReportRow,
 } from "./handlers/ownerHolds.js";
+export {
+  DEFAULT_EVIDENCE_REPAIR_MAX,
+  EvidenceRepairInputError,
+  MAX_EVIDENCE_REPAIR_MAX,
+  assertEvidenceClearRequested,
+  parseEvidenceRepairMax,
+} from "./domain/rankingEvidence.js";
+export {
+  clearUnscoredRankingEvidence,
+  reportUnscoredRankingEvidence,
+  type EvidenceRepairInput,
+  type EvidenceRepairReport,
+} from "./handlers/rankingEvidence.js";

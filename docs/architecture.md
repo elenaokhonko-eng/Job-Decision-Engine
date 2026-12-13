@@ -295,6 +295,7 @@ After the stages:
 | Ranking of Apply Now jobs into Top 10 Ready | `scripts/materialize_application_rankings.ts`, `src/services/applicationRankingMaterializer.ts` | `decision` |
 | Archiving of rejected and aged jobs | `scripts/archive_jobs.ts`, `src/services/jobArchive.ts` | `catalog` |
 | Holds on an owner's list of jobs against archiving | `scripts/hold_jobs_from_list.ts`, `src/modules/catalog/`, `src/app/ownerArchiveHolds/` | `catalog` |
+| Clearing of ranking evidence that has no score on jobs the decider cannot reach | `scripts/clear_unscored_ranking_evidence.ts`, `src/modules/catalog/`, `src/app/rankingEvidenceRepair/` | `catalog` |
 
 ### Ranking composite (policy version 5.5.0, migration 122)
 
@@ -390,6 +391,25 @@ Worked example: fit 80, coverage 60, evidence 70, lane 100 gives (80 x 37.5 + 60
 - **Target**, as for the migration command (`src/db/migrationTarget.ts`): `--target replay` (the connection must report `REPLAY_BRANCH_ID`; the production branch is refused) or `--target production --confirm-production --confirm-workspace=<uuid> --expect-branch=<production branch id>` (`DATABASE_URL_UNPOOLED` only; the connection must report the known production branch). The branch is compared before anything else is read. It prints `target=... branch=<id>`, never a host.
 - **Dry run by default**, in a read-only transaction that is rolled back. It lists the active non-fallback spaces with their published and raw vector counts.
 - **`--apply`** also needs `EMBEDDING_SPACE_DEACTIVATE_ALLOWED=true` and `--confirm-workspace`. It deactivates only an active, non-fallback space that is not the configured primary and holds no vector row at all, and refuses unless the configured primary is active and holds published vectors. It prints a JSON report (space ids, counts before and after); there is no audit table.
+
+### Ranking integrity: removed jobs and evidence the decider cannot reach
+
+Two leftovers of the stored ranking score (`src/pipeline/rankingIntegrity.ts`, checks that fail the backlog reconcile):
+
+- **A manually removed job is not "listed".** A job the owner removed (`processing_state` `MANUALLY_REMOVED`, not archived) keeps its old outcome (for example `REVIEW`) and score, but it is in no list or ranking: `v_canonical_shortlist` leaves out `HARD_REJECTED` and `MANUALLY_REMOVED` jobs (migration 055) and every list view reads from it (`v_canonical_shortlist_scoped`, `v_apply_now_jobs_scoped` and its stage 3 view, `v_top_ten_ready_jobs_scoped`, `v_track_jobs_scoped`, the status buckets); the Top 10 materializer reads `v_apply_now_jobs_scoped`; the AI enqueue takes only `LANE_ROUTED`, `MATCHED`, `QUEUED_FOR_AI` and `DEFERRED_BUDGET` jobs. The status buckets show the job only in the REMOVED audit bucket, with no outcome. `v_job_ranking_scoped` still holds the row, but Streamlit only joins it onto those lists. The checks "listed without an adjusted score", "listed without a score policy" and "listed outside the majority policy" therefore leave removed jobs out. `evidenceWithoutScore` does not: a removed job with evidence and no score still counts. The regression guard is `src/tests/readModels/streamlitReviewQueries.integration.test.ts` (a removed job with a score is in none of those lists, while it was in them before the removal).
+- **Evidence on a job the decider cannot reach.** From decider v8 the decider clears the four evidence columns when it re-decides a job, but only the jobs in `deciderReachableSql` (`src/tasks/seedQueryScope.ts`) are re-decided. A job outside it (for example an `UNMATCHED` job without a current match run, written by decider v7) kept the stale columns, so `evidenceWithoutScore` stayed above zero. `scripts/clear_unscored_ranking_evidence.ts` clears exactly `recommendation_score_policy`, `recommendation_degree_asked_for`, `recommendation_role_signals` and `recommendation_evidence_confidence` (NULL, NULL, `[]`, NULL) of live, non-fixture jobs with no adjusted score and at least one of them set, and not in `deciderReachableSql`; it bumps `updated_at` and changes no score, outcome, eligibility, state or decision. Jobs the decider can reach are left to its v8 re-decision.
+
+| Part | Where |
+|---|---|
+| Rules (pure): `--max`, the apply conditions, counts by state | `src/modules/catalog/domain/rankingEvidence.ts` |
+| Use cases: report (read only), clear (one transaction, checked before commit) | `src/modules/catalog/handlers/rankingEvidence.ts` |
+| Wiring: arguments, target choice, session, before and after check | `src/app/rankingEvidenceRepair/` |
+| Queries (the writer of the four columns of this repair; `canonical_jobs` belongs to `catalog`) | `src/platform/persistence/catalog/rankingEvidence.ts` |
+
+- **Target**, as for the stale embedding space command: `--target replay` or `--target production --confirm-production --confirm-workspace=<uuid> --expect-branch=<production branch id>`. The branch is compared before anything is read.
+- **Dry run by default**, in a read-only transaction that is rolled back. It prints `evidenceWithoutScore` before, the number of candidates, the number this run takes (`--max`, default 100, at most 5000), counts by processing state and 8-character job id prefixes, never a title or posting text.
+- **`--apply`** needs `--confirm-workspace=<uuid>` equal to the resolved workspace and `RANKING_EVIDENCE_CLEAR_ALLOWED=true` in the caller's environment (a value in `.env` is ignored). It clears the selected jobs in one transaction; the statement tests each job again, and the run refuses and rolls back if any selected job changed meanwhile. It prints `evidenceWithoutScore` before and after. A re-run takes nothing.
+- It adds no state, table or writer of a job status column.
 
 ## 10. Job states, decisions and status
 

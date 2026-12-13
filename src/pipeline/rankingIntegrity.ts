@@ -3,6 +3,9 @@
  *
  *  1. A listed job (outcome REVIEW or PRIORITY: the score decides entry) with a decision but no adjusted score:
  *     every list orders by recommendation_requirement_score, so such a job has no place in the order.
+ *     A job the owner manually removed (MANUALLY_REMOVED) is in no list, so it is not "listed" and is left out of checks 1
+ *     and 3 only. The proof is src/tests/readModels/streamlitReviewQueries.integration.test.ts ("a manually removed job is in no
+ *     list"); check 2 still counts it, because stale evidence is wrong on any live job.
  *  2. A live job with no adjusted score that still holds a score policy or role-shape evidence (a clear missed a column).
  *  3. Listed jobs whose score comes from more than one score policy: the scores are on different scales, so an order
  *     across them is meaningless. The minority policy's jobs are counted (all of them when the split is even).
@@ -10,6 +13,14 @@
 import type pg from "pg";
 
 type Queryable = Pick<pg.PoolClient, "query">;
+
+/**
+ * The jobs the lists can show: live, not a fixture, outcome REVIEW or PRIORITY, and not manually removed. The removed job keeps its old
+ * outcome but every list and ranking reads it out (see the note above and the regression test named there). Alias `job` = canonical_jobs.
+ */
+const LISTED_JOB_SQL = `job.archived_at IS NULL AND job.is_test_fixture IS NOT TRUE
+        AND COALESCE(job.processing_state, job.processing_status) IS DISTINCT FROM 'MANUALLY_REMOVED'
+        AND job.recommendation_outcome IN ('REVIEW', 'PRIORITY')`;
 
 export interface RankingIntegrityReport {
   readonly listedWithoutAdjustedScore: number;
@@ -44,8 +55,7 @@ export async function reportRankingIntegrity(client: Queryable, workspaceId: str
   const missing = await client.query<{ n: number }>(
     `SELECT COUNT(*)::int AS n
        FROM canonical_jobs job
-      WHERE job.workspace_id = $1 AND job.archived_at IS NULL AND job.is_test_fixture IS NOT TRUE
-        AND job.recommendation_outcome IN ('REVIEW', 'PRIORITY')
+      WHERE job.workspace_id = $1 AND ${LISTED_JOB_SQL}
         AND job.latest_deterministic_decision_id IS NOT NULL
         AND job.recommendation_requirement_score IS NULL`,
     [workspaceId],
@@ -64,8 +74,7 @@ export async function reportRankingIntegrity(client: Queryable, workspaceId: str
   const policies = await client.query<{ policy: string | null; count: number }>(
     `SELECT job.recommendation_score_policy AS policy, COUNT(*)::int AS count
        FROM canonical_jobs job
-      WHERE job.workspace_id = $1 AND job.archived_at IS NULL AND job.is_test_fixture IS NOT TRUE
-        AND job.recommendation_outcome IN ('REVIEW', 'PRIORITY')
+      WHERE job.workspace_id = $1 AND ${LISTED_JOB_SQL}
         AND job.recommendation_requirement_score IS NOT NULL
       GROUP BY 1`,
     [workspaceId],
