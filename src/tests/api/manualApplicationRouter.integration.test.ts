@@ -28,7 +28,8 @@ import type { EvidencePairer, EvidencePairingInput } from "../../documents/manua
 import { resetManualDocuments } from "../../../scripts/reset_manual_documents.js";
 import { ManualFlowError, prepareComparisonForExistingJobVersion } from "../../documents/manualExistingJobComparison.js";
 import { runNormalization } from "../../pipeline/normalize.js";
-import { runRequirementsExtraction } from "../../pipeline/requirementsExtractor.js";
+import { runRequirementsExtraction, type QuotedExtractorInvocation, type QuotedExtractorResult } from "../../pipeline/requirementsExtractor.js";
+import { runZeroChecks } from "../../tasks/integrityZeroChecks.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL || "";
 const skipReal = !databaseUrl || !isLocalPostgresConnectionString(databaseUrl);
@@ -151,6 +152,8 @@ let pairerImpl: EvidencePairer | undefined;
 const pairerCalls: EvidencePairingInput[] = [];
 let writerImpl: CoverLetterWriter | undefined;
 const writerCalls: CoverLetterWriterInput[] = [];
+let quotedImpl: ((input: QuotedExtractorInvocation) => Promise<QuotedExtractorResult | null>) | undefined;
+const quotedCalls: QuotedExtractorInvocation[] = [];
 let summaryImpl: SummaryWriter | undefined;
 const summaryCalls: CoverLetterWriterInput[] = [];
 
@@ -294,6 +297,11 @@ describe.skipIf(skipReal)("manual application router (PostgreSQL)", () => {
         pairerCalls.push(input);
         if (!pairerImpl) throw new Error("No evidence pairer is configured for this test.");
         return pairerImpl(input);
+      },
+      quotedRequirementExtractor: async (input) => {
+        quotedCalls.push(input);
+        if (!quotedImpl) throw new Error("No quoted requirement extractor is configured for this test.");
+        return quotedImpl(input);
       },
       summaryWriter: async (input) => {
         summaryCalls.push(input);
@@ -935,46 +943,194 @@ describe.skipIf(skipReal)("manual application router (PostgreSQL)", () => {
     }
   });
 
-  it("opening a pipeline job keeps the requirement set its match was built on, even when AI extraction is available", async () => {
-    if (!pool || !context || !profile) throw new Error("The manual router test pool is not initialized.");
-    const job = await ingestPipelineJob(pool, context, "pipeline-requirements-1",
-      "https://careers.example.test/pipeline/market-data-lead", "Market Data Lead", [
-        "About the role: Example Bank is hiring a Market Data Lead in Singapore.",
-        "Responsibilities: lead market and reference data programmes across trading and risk.",
-        "Requirements: at least 8 years of experience in market data or investment technology.",
-        "You must have a bachelor's degree in finance, economics or computer science.",
-      ]);
-    // The pipeline's deterministic stage, which its match and Apply Now currentness are tied to.
-    await runRequirementsExtraction(pool, { context, jobVersionIds: [job.jobVersionId], quotedMode: "deterministic_only" });
-    const requirementState = async () => (await pool!.query<{ active_requirement_set_id: string; quoted_runs: string }>(
-      `SELECT version.active_requirement_set_id,
-              (SELECT count(*) FROM requirement_extraction_runs run
-               WHERE run.workspace_id = version.workspace_id AND run.job_version_id = version.id AND run.run_type = 'LLM_QUOTED') AS quoted_runs
-       FROM job_versions version WHERE version.workspace_id = $1 AND version.id = $2`,
-      [context!.workspaceId, job.jobVersionId])).rows[0];
-    const before = await requirementState();
-    expect(before.active_requirement_set_id).toBeTruthy();
+  describe("AI quoted extraction for a job whose active requirement set is rules-only", () => {
+    const DESCRIPTION = (role: string) => [
+      `About the role: Example Bank is hiring a ${role} in Singapore.`,
+      "Responsibilities: lead market and reference data programmes across trading and risk.",
+      "Requirements: at least 8 years of experience in market data or investment technology.",
+      "You must have a bachelor's degree in finance, economics or computer science.",
+    ];
+    const QUOTE_ONE = "lead market and reference data programmes across trading and risk";
+    const QUOTE_TWO = "at least 8 years of experience in market data or investment technology";
+    const quotedPayload = (quotes: string[]) => ({
+      schema_version: "2.2.0",
+      requirements: quotes.map((quote, index) => ({
+        requirement_key: `R-${String(index + 1).padStart(3, "0")}`, requirement_type: "FUNCTION", importance: "MUST",
+        requirement_text: `Invented requirement ${index + 1}`, quote_text: quote, confidence: 0.9,
+      })),
+    });
+    const validProvider = (quotes = [QUOTE_ONE, QUOTE_TWO]) => async (): Promise<QuotedExtractorResult> =>
+      ({ payload: quotedPayload(quotes), provider: "fake-provider", model: "fake-model" });
 
-    const savedEnv = Object.fromEntries(MODEL_KEY_ENV.map((key) => [key, process.env[key]]));
-    for (const key of MODEL_KEY_ENV) delete process.env[key];
-    // A key the manual route would use for quoted extraction; no request may reach a provider.
-    process.env.GEMINI_API_KEY = "test-key-never-sent";
-    try {
-      expect(manualQuotedRequirementMode()).toBe("with_quoted");
-      const opened = await post("/compare-existing", {
-        schema_version: "manual_application_v1",
-        canonical_job_id: job.canonicalJobId,
-        job_version_id: job.jobVersionId,
-        candidate_profile_id: profile.candidateProfileId,
-      });
-      expect(opened.comparison.requirement_set_id).toBe(before.active_requirement_set_id);
-      expect(await requirementState()).toEqual({ active_requirement_set_id: before.active_requirement_set_id, quoted_runs: "0" });
-    } finally {
-      for (const key of MODEL_KEY_ENV) {
-        if (savedEnv[key] === undefined) delete process.env[key];
-        else process.env[key] = savedEnv[key];
-      }
+    async function pipelineJob(externalId: string, role: string) {
+      const job = await ingestPipelineJob(pool!, context!, externalId, `https://careers.example.test/pipeline/${externalId}`, role, DESCRIPTION(role));
+      // The pipeline's deterministic stage, which its match and Apply Now currentness are tied to.
+      await runRequirementsExtraction(pool!, { context: context!, jobVersionIds: [job.jobVersionId], quotedMode: "deterministic_only" });
+      return job;
     }
+    /** Every row the pipeline owns for the version: the active pointer, its set, runs, requirements, stage state, events, the job row. */
+    async function pipelineRecords(job: { canonicalJobId: string; jobVersionId: string }) {
+      const db = pool!;
+      const ws = context!.workspaceId;
+      const version = (await db.query<{ active_requirement_set_id: string }>(
+        `SELECT active_requirement_set_id FROM job_versions WHERE workspace_id = $1 AND id = $2`, [ws, job.jobVersionId])).rows[0];
+      const rows = async (sql: string, params: unknown[]) => (await db.query(sql, params)).rows;
+      return {
+        activeSetId: version.active_requirement_set_id,
+        set: await rows(`SELECT * FROM requirement_sets WHERE workspace_id = $1 AND id = $2`, [ws, version.active_requirement_set_id]),
+        runs: await rows(`SELECT * FROM requirement_extraction_runs WHERE workspace_id = $1 AND requirement_set_id = $2 ORDER BY id`, [ws, version.active_requirement_set_id]),
+        requirements: await rows(`SELECT * FROM job_requirements WHERE workspace_id = $1 AND requirement_set_id = $2 ORDER BY requirement_key`, [ws, version.active_requirement_set_id]),
+        pipelineState: await rows(`SELECT * FROM job_version_pipeline_state WHERE workspace_id = $1 AND job_version_id = $2 ORDER BY current_stage`, [ws, job.jobVersionId]),
+        events: await rows(`SELECT id FROM pipeline_stage_events WHERE workspace_id = $1 AND job_version_id = $2 ORDER BY id`, [ws, job.jobVersionId]),
+        jobVersion: await rows(`SELECT * FROM job_versions WHERE workspace_id = $1 AND id = $2`, [ws, job.jobVersionId]),
+        job: await rows(`SELECT * FROM canonical_jobs WHERE workspace_id = $1 AND id = $2`, [ws, job.canonicalJobId]),
+      };
+    }
+    const zeroChecks = async () => (await runZeroChecks(pool!, context!.workspaceId))
+      .map((check) => ({ name: check.name, total: check.total, sample: check.sample }));
+    const compareExisting = (job: { canonicalJobId: string; jobVersionId: string }) => post("/compare-existing", {
+      schema_version: "manual_application_v1", canonical_job_id: job.canonicalJobId, job_version_id: job.jobVersionId,
+      candidate_profile_id: profile!.candidateProfileId,
+    });
+    const quotedRuns = async (jobVersionId: string) => (await pool!.query<{ requirement_set_id: string; status: string; provider: string | null }>(
+      `SELECT requirement_set_id, status, provider FROM requirement_extraction_runs
+       WHERE workspace_id = $1 AND job_version_id = $2 AND run_type = 'LLM_QUOTED' ORDER BY started_at, id`,
+      [context!.workspaceId, jobVersionId])).rows;
+    const aiWarning = (comparison: { suitability_warnings: string[] }) => comparison.suitability_warnings.find((line) => line.startsWith("AI requirement extraction"));
+
+    it("runs the AI extraction into a new set the draft binds to, leaves every pipeline record as it was, and does not run twice", async () => {
+      await withModelEnv({ GEMINI_API_KEY: "test-key-never-sent" }, async () => {
+        const job = await pipelineJob("pipeline-quoted-1", "Market Data Lead");
+        const before = await pipelineRecords(job);
+        const zeroBefore = await zeroChecks();
+        expect(manualQuotedRequirementMode()).toBe("with_quoted");
+        expect(before.requirements.every((row: any) => row.extractor_type === "DETERMINISTIC")).toBe(true);
+        quotedCalls.length = 0;
+        quotedImpl = validProvider();
+
+        const first = await compareExisting(job);
+        expect(quotedCalls).toHaveLength(1);
+        expect(quotedCalls[0]).toMatchObject({ jobVersionId: job.jobVersionId, interactive: true });
+        const boundSetId = first.comparison.requirement_set_id as string;
+        expect(boundSetId).not.toBe(before.activeSetId);
+        const shown = first.comparison.requirements.map((row: { requirement_text: string }) => row.requirement_text).join("\n");
+        expect(shown).toContain("Invented requirement 1");
+        expect(shown).toContain("Invented requirement 2");
+        expect(aiWarning(first.comparison)).toBeUndefined();
+
+        // The new set and its audit rows, beside the pipeline's.
+        const stored = await pool!.query<{ extractor_type: string; n: string }>(
+          `SELECT extractor_type, count(*) AS n FROM job_requirements WHERE workspace_id = $1 AND requirement_set_id = $2 GROUP BY extractor_type`,
+          [context!.workspaceId, boundSetId]);
+        expect(Object.fromEntries(stored.rows.map((row) => [row.extractor_type, Number(row.n)]))).toMatchObject({ LLM_QUOTED: 2 });
+        expect(await quotedRuns(job.jobVersionId)).toEqual([{ requirement_set_id: boundSetId, status: "COMPLETED", provider: "fake-provider" }]);
+        const identity = await pool!.query<{ quoted_extractor_version: string; quoted_enabled: boolean }>(
+          `SELECT ri.quoted_extractor_version, ri.quoted_enabled FROM requirement_sets rs
+           JOIN requirement_set_identities ri ON ri.id = rs.requirement_identity_id WHERE rs.id = $1`, [boundSetId]);
+        expect(identity.rows[0]).toMatchObject({ quoted_enabled: true });
+        expect(identity.rows[0].quoted_extractor_version).toMatch(/^manual_quoted_provider_/);
+
+        // The pipeline's pointer, set, runs, requirements, stage state, events and job rows are as before,
+        // so no stage treats the job as stale and the zero checks read the same.
+        expect(await pipelineRecords(job)).toEqual(before);
+        expect(await zeroChecks()).toEqual(zeroBefore);
+
+        // A second comparison reuses the draft and the set; no second extraction, no second set.
+        const second = await compareExisting(job);
+        expect(quotedCalls).toHaveLength(1);
+        expect(second.draft_id).toBe(first.draft_id);
+        expect(second.comparison.requirement_set_id).toBe(boundSetId);
+        expect(await quotedRuns(job.jobVersionId)).toHaveLength(1);
+        const sets = await pool!.query(`SELECT id FROM requirement_sets WHERE workspace_id = $1 AND job_version_id = $2`, [context!.workspaceId, job.jobVersionId]);
+        expect(sets.rowCount).toBe(2);
+
+        // Approve and generate re-derive the same bound set from stored rows.
+        const approved = await post(`/${first.draft_id}/approve`, { approved: true, comparison_fingerprint: first.comparison_fingerprint });
+        expect((await generateDocuments(`/${first.draft_id}/documents`, { approval_id: approved.approval_id })).ok).toBe(true);
+        // The draft, the approval and the document run each persist the set they used: the new set, not the pipeline's.
+        for (const table of ["manual_application_drafts", "manual_application_preparation_approvals", "manual_application_document_runs"]) {
+          const used = await pool!.query<{ requirement_set_id: string }>(
+            `SELECT DISTINCT requirement_set_id FROM ${table} WHERE workspace_id = $1 AND job_version_id = $2`, [context!.workspaceId, job.jobVersionId]);
+          expect(used.rows.map((row) => row.requirement_set_id), table).toEqual([boundSetId]);
+        }
+        expect(await pipelineRecords(job)).toEqual(before);
+        expect(await zeroChecks()).toEqual(zeroBefore);
+      });
+    });
+
+    it("honours REQUIREMENTS_ENABLE_QUOTED=false: no AI call, the deterministic set, the existing warning", async () => {
+      await withModelEnv({ GEMINI_API_KEY: "test-key-never-sent", REQUIREMENTS_ENABLE_QUOTED: "false" }, async () => {
+        const job = await pipelineJob("pipeline-quoted-optout", "Market Data Analyst");
+        const before = await pipelineRecords(job);
+        quotedCalls.length = 0;
+        quotedImpl = validProvider();
+        expect(manualQuotedRequirementMode()).toBe("deterministic_only");
+        const opened = await compareExisting(job);
+        expect(quotedCalls).toHaveLength(0);
+        expect(opened.comparison.requirement_set_id).toBe(before.activeSetId);
+        expect(aiWarning(opened.comparison)).toContain("did not run");
+        expect(await quotedRuns(job.jobVersionId)).toHaveLength(0);
+        expect(await pipelineRecords(job)).toEqual(before);
+      });
+    });
+
+    it("records a provider failure as a FAILED run and the existing warning; the job keeps its state and the next comparison retries on the same set", async () => {
+      await withModelEnv({ GEMINI_API_KEY: "test-key-never-sent" }, async () => {
+        const job = await pipelineJob("pipeline-quoted-fail", "Reference Data Lead");
+        const before = await pipelineRecords(job);
+        const zeroBefore = await zeroChecks();
+        quotedCalls.length = 0;
+        quotedImpl = async () => { throw new Error("provider unavailable"); };
+        const failed = await compareExisting(job);
+        expect(quotedCalls).toHaveLength(1);
+        expect(aiWarning(failed.comparison)).toContain("AI requirement extraction failed");
+        // The deterministic requirements are still shown; nothing about the job is rejected or changed.
+        expect(failed.comparison.requirements.length).toBeGreaterThan(0);
+        const afterFailure = await pipelineRecords(job);
+        expect(afterFailure).toEqual(before);
+        expect(afterFailure.job[0].processing_state).not.toBe("HARD_REJECTED");
+        expect(await zeroChecks()).toEqual(zeroBefore);
+        const failedRuns = await quotedRuns(job.jobVersionId);
+        expect(failedRuns).toHaveLength(1);
+        expect(failedRuns[0].status).toBe("FAILED");
+
+        // A schema-invalid payload is a failure too, not an error.
+        quotedImpl = async () => ({ payload: { requirements: [] }, provider: "fake-provider", model: "fake-model" });
+        expect(aiWarning((await compareExisting(job)).comparison)).toContain("AI requirement extraction failed");
+        // A quote that is not in the posting fails validation: nothing from it is stored.
+        quotedImpl = async () => ({ payload: quotedPayload(["this sentence is not anywhere in the posting"]), provider: "fake-provider", model: "fake-model" });
+        const invalidQuote = await compareExisting(job);
+        expect(aiWarning(invalidQuote.comparison)).toContain("AI requirement extraction failed");
+        expect(invalidQuote.comparison.requirements.map((row: { requirement_text: string }) => row.requirement_text).join("\n")).not.toContain("Invented requirement");
+
+        // The provider recovers: the same manual set gets its quoted requirements.
+        quotedImpl = validProvider();
+        const recovered = await compareExisting(job);
+        expect(aiWarning(recovered.comparison)).toBeUndefined();
+        const runs = await quotedRuns(job.jobVersionId);
+        expect(runs.map((run) => run.status)).toEqual(["FAILED", "FAILED", "FAILED", "COMPLETED"]);
+        expect(new Set(runs.map((run) => run.requirement_set_id)).size).toBe(1);
+        expect(recovered.comparison.requirement_set_id).toBe(runs[0].requirement_set_id);
+        expect(await pipelineRecords(job)).toEqual(before);
+        expect(await zeroChecks()).toEqual(zeroBefore);
+      });
+    });
+
+    it("does not extract again when the pipeline's own active set already has a completed AI run", async () => {
+      await withModelEnv({ GEMINI_API_KEY: "test-key-never-sent" }, async () => {
+        const job = await ingestPipelineJob(pool!, context!, "pipeline-quoted-active", "https://careers.example.test/pipeline/quoted-active",
+          "Data Governance Lead", DESCRIPTION("Data Governance Lead"));
+        await runRequirementsExtraction(pool!, { context: context!, jobVersionIds: [job.jobVersionId], quotedMode: "with_quoted", quotedExtractor: validProvider() });
+        const before = await pipelineRecords(job);
+        expect((await quotedRuns(job.jobVersionId)).map((run) => run.status)).toEqual(["COMPLETED"]);
+        quotedCalls.length = 0;
+        quotedImpl = validProvider();
+        const opened = await compareExisting(job);
+        expect(quotedCalls).toHaveLength(0);
+        expect(opened.comparison.requirement_set_id).toBe(before.activeSetId);
+        expect(await pipelineRecords(job)).toEqual(before);
+      });
+    });
   });
 
   it("opens a pipeline job in the review screens over HTTP; concurrent first calls are retryable, a changed version is final", async () => {

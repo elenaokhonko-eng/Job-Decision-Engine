@@ -4,7 +4,12 @@ import pg from "pg";
 import { z, ZodError } from "zod";
 import type { WorkspaceContext } from "../../workspace/context.js";
 import { runNormalization } from "../../pipeline/normalize.js";
-import { runRequirementsExtraction } from "../../pipeline/requirementsExtractor.js";
+import {
+  resolveManualRequirementSet,
+  runManualQuotedRequirementExtraction,
+  runRequirementsExtraction,
+  type RequirementExtractionStageOptions,
+} from "../../pipeline/requirementsExtractor.js";
 import { checkModelRegistryPreflight } from "../../services/agent.js";
 import { loadProfileContactSnapshot, type DocumentContactInfo } from "../../documents/contactInfo.js";
 import {
@@ -520,11 +525,13 @@ async function loadCurrentInputs(
   if (!profile) throw new ManualFlowError(409, "APPROVAL_STALE", "The selected candidate has no active profile version in this workspace. Select an active candidate and compare again.");
 
   // Sequential: a PoolClient runs one query at a time, and queueing concurrent queries on it is deprecated in pg.
+  // The pipeline's active set, unless the AI run the comparison made beside it carries the requirements.
+  const requirementSetId = (await resolveManualRequirementSet(client, ctx.workspaceId, job.job_version_id, job.active_requirement_set_id)).requirementSetId;
   const requirementResult = await client.query<StoredRequirementRow>(
     `SELECT requirement_key, requirement_type, importance, requirement_text, extractor_type, quote_text
      FROM job_requirements WHERE workspace_id = $1 AND canonical_job_id = $2 AND job_version_id = $3
        AND requirement_set_id = $4 AND status <> 'REJECTED' ORDER BY requirement_key`,
-    [ctx.workspaceId, selected.canonicalJobId, selected.jobVersionId, job.active_requirement_set_id]);
+    [ctx.workspaceId, selected.canonicalJobId, selected.jobVersionId, requirementSetId]);
   const descriptionResult = await client.query<{ description_text: string | null }>(
     `SELECT description_text FROM job_versions WHERE workspace_id = $1 AND canonical_job_id = $2 AND id = $3`,
     [ctx.workspaceId, selected.canonicalJobId, selected.jobVersionId]);
@@ -541,7 +548,7 @@ async function loadCurrentInputs(
   const contactSnapshot = await loadProfileContactSnapshot(client, ctx.workspaceId, profile.profile_version_id, profile.candidate_name);
   const requirements: ManualRequirement[] = documentRequirements(requirementResult.rows, descriptionResult.rows[0]?.description_text ?? null);
   const warnings: string[] = [];
-  const quotedWarning = await quotedRequirementExtractionWarning(client, ctx.workspaceId, job.job_version_id, job.active_requirement_set_id);
+  const quotedWarning = await quotedRequirementExtractionWarning(client, ctx.workspaceId, job.job_version_id, requirementSetId);
   if (quotedWarning) warnings.push(quotedWarning);
   if (job.gate_status) warnings.push(`Automatic suitability gate: ${job.gate_status}${job.rejection_codes?.length ? ` (${job.rejection_codes.join(", ")})` : ""}.`);
   if (job.recommendation_outcome || job.recommendation_eligibility) {
@@ -555,7 +562,7 @@ async function loadCurrentInputs(
   const pairingResult = await client.query<{ status: "COMPLETED" | "FAILED"; pairs: EvidencePair[]; error_message: string | null }>(
     `SELECT status, pairs, error_message FROM manual_evidence_pairings
      WHERE workspace_id = $1 AND job_version_id = $2 AND requirement_set_id = $3 AND profile_version_id = $4 AND method = $5`,
-    [ctx.workspaceId, job.job_version_id, job.active_requirement_set_id, profile.profile_version_id, MANUAL_PAIRING_METHOD]);
+    [ctx.workspaceId, job.job_version_id, requirementSetId, profile.profile_version_id, MANUAL_PAIRING_METHOD]);
   const storedPairing = pairingResult.rows[0];
   const pairing = storedPairing?.status === "COMPLETED" ? { pairs: strongestPairs(storedPairing.pairs) } : null;
   if (!storedPairing) {
@@ -574,7 +581,7 @@ async function loadCurrentInputs(
     job_content_hash: job.content_hash,
     profile_version_id: profile.profile_version_id,
     candidate_profile_id: profile.candidate_profile_id,
-    requirement_set_id: job.active_requirement_set_id,
+    requirement_set_id: requirementSetId,
     requirements,
     evidence,
     profile_contact_fact_ids: contactFactIds,
@@ -679,6 +686,12 @@ async function stageComparisonDraft(
   selected: SelectedPostingIdentity,
   postingKeptNote: string,
   requirementMode: "with_quoted" | "deterministic_only",
+  /**
+   * For a job the pipeline already holds: when its active requirement set is rules-only, run the AI
+   * quoted extraction into a separate set the comparison binds to (the pipeline's active set is not
+   * changed). Off when REQUIREMENTS_ENABLE_QUOTED=false or no model provider is configured.
+   */
+  besideActiveSet?: { mode: "with_quoted" | "deterministic_only"; quotedExtractor?: RequirementExtractionStageOptions["quotedExtractor"] },
 ): Promise<StagedManualComparison> {
   // Requirement extraction only runs on COMPLETE descriptions; say why instead of failing later
   // with "no active requirement set".
@@ -700,6 +713,14 @@ async function stageComparisonDraft(
   const reqDetail = requirementSummary.details.find((item) => item.jobVersionId === selected.jobVersionId);
   if (reqDetail?.error) {
     throw new ManualFlowError(503, "DEPENDENCY_UNAVAILABLE", `Deterministic requirement extraction failed; the source observation remains durably staged. ${reqDetail.error}`);
+  }
+
+  // A provider failure is recorded as a FAILED run and shown as a warning; it never blocks or rejects the job.
+  if (besideActiveSet?.mode === "with_quoted") {
+    await runManualQuotedRequirementExtraction(pool, {
+      context: ctx, jobVersionId: selected.jobVersionId,
+      ...(besideActiveSet.quotedExtractor ? { quotedExtractor: besideActiveSet.quotedExtractor } : {}),
+    });
   }
 
   const preliminary = await loadCurrentInputs(pool, ctx, selected);
@@ -811,7 +832,7 @@ export async function prepareComparisonForExistingJobVersion(
   pool: pg.Pool,
   ctx: WorkspaceContext,
   request: ExistingJobComparisonRequest,
-  options: { evidencePairer?: EvidencePairer } = {},
+  options: { evidencePairer?: EvidencePairer; quotedExtractor?: RequirementExtractionStageOptions["quotedExtractor"] } = {},
 ): Promise<ExistingJobComparison> {
   if (!(await hasWritableMembership(pool, ctx))) {
     throw new ManualFlowError(403, "FORBIDDEN", "An active owner or member role is required to prepare application documents.");
@@ -840,11 +861,14 @@ export async function prepareComparisonForExistingJobVersion(
     sourceObservationId: version.source_observation_id,
     contentHash: version.content_hash,
   };
-  // The pipeline's own requirement set only. A quoted run here would make the version's requirement
-  // set newer than its match, dropping the job from Apply Now with no successor task queued; quoted
-  // enrichment stays with the pipeline's EXTRACT_QUOTED_REQUIREMENTS task, which re-matches after it.
+  // The pipeline's own extraction stays deterministic-only here: running it in the quoted mode would
+  // replace the version's active requirement set, make its match stale (MATCH_REQUIREMENT_SET_STALE)
+  // and drop the job from Apply Now with no successor task queued. The AI quoted extraction instead runs
+  // beside the active set (runManualQuotedRequirementExtraction) when that set is rules-only; the draft
+  // binds to the new set, and the pipeline's active pointer, stage state and match stay as they are.
   const staged = await stageComparisonDraft(pool, ctx, options.evidencePairer ?? pairEvidenceWithModel, selected,
-    "The job remains in the pipeline unchanged.", "deterministic_only");
+    "The job remains in the pipeline unchanged.", "deterministic_only",
+    { mode: manualQuotedRequirementMode(), ...(options.quotedExtractor ? { quotedExtractor: options.quotedExtractor } : {}) });
   return {
     ...staged,
     comparisonId: staged.draftId,
@@ -888,6 +912,8 @@ export interface ManualApplicationRouterDeps {
   resolveContext: (req: express.Request) => WorkspaceContext;
   /** Proposes requirement-to-evidence pairs; defaults to the extraction model route. */
   evidencePairer?: EvidencePairer;
+  /** Quoted requirement extractor for jobs the pipeline holds; defaults to the quoted requirement provider. Tests inject one. */
+  quotedRequirementExtractor?: RequirementExtractionStageOptions["quotedExtractor"];
   /** Writes the cover letter body; defaults to the document model route. */
   coverLetterWriter?: CoverLetterWriter;
   /** Writes the CV summary; defaults to the document model route. */
@@ -1353,7 +1379,7 @@ async function runManualDocumentJob(
 }
 
 export function createManualApplicationRouter({
-  pool, resolveContext, evidencePairer = pairEvidenceWithModel, coverLetterWriter = writeCoverLetterWithModel,
+  pool, resolveContext, evidencePairer = pairEvidenceWithModel, quotedRequirementExtractor, coverLetterWriter = writeCoverLetterWithModel,
   summaryWriter = writeSummaryWithModel,
   startDocumentJob = (run) => {
     // runManualDocumentJob records every failure on the job row; this only guards against a lost
@@ -1657,7 +1683,7 @@ export function createManualApplicationRouter({
         canonicalJobId: parsed.data.canonical_job_id,
         jobVersionId: parsed.data.job_version_id,
         candidateProfileId: parsed.data.candidate_profile_id,
-      }, { evidencePairer });
+      }, { evidencePairer, ...(quotedRequirementExtractor ? { quotedExtractor: quotedRequirementExtractor } : {}) });
     } catch (error) {
       if (isConcurrentWriteConflict(error)) {
         sendApiError(res, 409, "CONCURRENT_UPDATE", "This job is already being prepared in another request. Try again in a moment.",
