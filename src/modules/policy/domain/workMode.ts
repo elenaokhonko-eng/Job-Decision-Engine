@@ -42,13 +42,13 @@ export function buildWorkModeSchema(places: LocationReference) {
         company_gatherings: z.enum(TOLERANCE_OPTIONS).optional(),
       }).strict().optional(),
     }).strict(),
-    home_base: z.object({ country: Country, city: PlainName(1, 80).optional() }).strict(),
+    home_base: z.object({ country: Country, city: PlainName(1, 80).nullish() }).strict(),
     /** Ordered, best first. Ranks only; never gates. */
     preferred_locations: z.array(Country).refine(unique, { message: "A country is listed twice." }).optional(),
     remote_accepted_from: z.object({
       scope: z.enum(["HOME_COUNTRY", "REGION", "WORLDWIDE"]),
       /** A UN M49 region code; required for REGION and refused for the other scopes. */
-      region: Region.optional(),
+      region: Region.nullish(),
     }).strict(),
     /** Per country: what the user holds there. Optional and may be empty. */
     work_authorization: z.record(Country, z.enum(["CITIZEN", "PERMIT", "NEEDS_SPONSORSHIP"])).optional(),
@@ -83,13 +83,13 @@ export function buildWorkModeSchema(places: LocationReference) {
     }
     const { scope, region } = mode.remote_accepted_from;
     if (scope === "REGION") {
-      if (region === undefined) {
+      if (region == null) {
         fail(["remote_accepted_from", "region"], "A REGION scope needs a region.");
       } else if (places.isRegion(region) && places.isCountry(mode.home_base.country) &&
         !places.regionsContaining(mode.home_base.country).has(region)) {
         fail(["remote_accepted_from", "region"], "The region must contain the home base country.");
       }
-    } else if (region !== undefined) {
+    } else if (region != null) {
       fail(["remote_accepted_from", "region"], "A region is allowed only with the REGION scope.");
     }
     const acceptable = new Set(mode.living_travel?.acceptable_regions ?? []);

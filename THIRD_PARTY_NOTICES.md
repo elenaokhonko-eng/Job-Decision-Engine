@@ -35,3 +35,10 @@ Below is a summary of the primary open-source packages utilized by Job Decision 
 
 Each third-party library is copyrighted by its respective authors. The complete license texts for these open-source dependencies are bundled with the packaged software and can be inspected in the `node_modules` directory of the source repository.
 
+
+## Vendored reference data
+
+| Data | Purpose | License | Source |
+| :--- | :--- | :--- | :--- |
+| **Unicode CLDR** territory names and territory containment (`config/reference/iso3166-1.json`, `config/reference/m49-regions.json`; notice in `config/reference/NOTICE-unicode-cldr.txt`) | English country and region names; the region hierarchy of the UN M49 numbering | Unicode License v3 | https://github.com/unicode-org/cldr-json |
+| **ISO 3166-1 alpha-2 country codes** (`config/reference/iso3166-1.json`) | The list of assigned codes (facts; ISO allows free use of its country codes) | Not applicable | https://www.iso.org/iso-3166-country-codes.html |

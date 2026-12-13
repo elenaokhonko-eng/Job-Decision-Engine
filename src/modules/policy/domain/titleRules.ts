@@ -20,19 +20,120 @@ export type TitleMatch = z.infer<typeof Match>;
 const Id = z.string().regex(/^[a-z][a-z0-9_]{1,63}$/);
 const Example = z.string().trim().min(1).max(200);
 
-/** A group that holds a quantifier and is itself quantified: the shape of catastrophic backtracking. */
-const NESTED_QUANTIFIER = /\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\d*\})(?:[^()\\]|\\.)*\)(?:[+*]|\{\d+,?\d*\})/;
+const LARGE_REPEAT = 10;
+const MAX_UNBOUNDED_REPEATS = 3;
 
-/** `null` when the pattern is acceptable, else a message that does not repeat the pattern. */
+interface GroupState {
+  alternation: boolean;
+  quantified: boolean;
+}
+
+interface Quantifier {
+  end: number;
+  /** Can repeat more than a few times: `+`, `*`, `{n,}` or `{n,m}` with m above the limit. */
+  repeats: boolean;
+  /** Has no upper bound. */
+  unbounded: boolean;
+}
+
+/** The quantifier that starts at `index`, if there is one. */
+function readQuantifier(pattern: string, index: number): Quantifier | null {
+  const char = pattern[index];
+  if (char === "?") return { end: index + 1, repeats: false, unbounded: false };
+  if (char === "*" || char === "+") return { end: index + 1, repeats: true, unbounded: true };
+  if (char !== "{") return null;
+  const close = pattern.indexOf("}", index);
+  if (close < 0) return null;
+  const parts = pattern.slice(index + 1, close).split(",");
+  const valid = parts.length <= 2 && /^[0-9]{1,4}$/.test(parts[0]!) && (parts.length === 1 || parts[1] === "" || /^[0-9]{1,4}$/.test(parts[1]!));
+  if (!valid) return null;
+  const upper = parts.length === 1 ? Number(parts[0]) : parts[1] === "" ? Infinity : Number(parts[1]);
+  return { end: close + 1, repeats: upper > LARGE_REPEAT, unbounded: upper === Infinity };
+}
+
+/**
+ * Checks a pattern against a small grammar and never compiles it, so a dangerous pattern is judged as text and never
+ * reaches a regular-expression engine. Allowed: literals, `.`, `^`, `$`, the escapes \b \B \d \D \w \W \s \S \n \r \t
+ * and escaped punctuation, character classes, groups `( )` and `(?: )`, `|`, and the quantifiers `? * +`, `{n}`,
+ * `{n,}`, `{n,m}`. Refused: back-references, lookarounds, named groups, lazy quantifiers, a quantifier on nothing, an
+ * unbalanced group or class, more than three unbounded repeats, and any `+`, `*`, `{n,}` or `{n,m}` with m above 10
+ * applied to a group that holds `|` or another quantifier (the shapes `(a|aa)+`, `(a+)+`, `(a|a)*`). `null` when the
+ * pattern is acceptable, else a message that does not repeat the pattern.
+ */
 export function regexProblem(pattern: string): string | null {
   if (pattern.length > MAX_REGEX_LENGTH) return `A pattern is longer than ${MAX_REGEX_LENGTH} characters.`;
-  if (/\\[1-9]/.test(pattern)) return "A pattern may not use a back-reference.";
-  if (NESTED_QUANTIFIER.test(pattern)) return "A pattern repeats a repeated group, which can run for a very long time.";
-  try {
-    new RegExp(pattern, "i");
-  } catch {
-    return "A pattern is not a valid regular expression.";
+  const invalid = "A pattern is not in the allowed regular-expression grammar.";
+  const groups: GroupState[] = [];
+  let top: GroupState = { alternation: false, quantified: false };
+  let canQuantify = false;
+  let unbounded = 0;
+  let index = 0;
+  while (index < pattern.length) {
+    const char = pattern[index]!;
+    if (char === "\\") {
+      const next = pattern[index + 1];
+      if (next === undefined) return invalid;
+      if (/[0-9]/.test(next)) return "A pattern may not use a back-reference.";
+      if (/[A-Za-z]/.test(next) && !"bBdDwWsSnrt".includes(next)) return invalid;
+      index += 2;
+      canQuantify = !"bB".includes(next);
+    } else if (char === "[") {
+      let cursor = index + 1;
+      if (pattern[cursor] === "^") cursor += 1;
+      while (cursor < pattern.length && pattern[cursor] !== "]") cursor += pattern[cursor] === "\\" ? 2 : 1;
+      if (cursor >= pattern.length) return invalid;
+      index = cursor + 1;
+      canQuantify = true;
+    } else if (char === "(") {
+      if (pattern[index + 1] === "?") {
+        if (pattern[index + 2] !== ":") return "A pattern may not use a lookaround or a named group.";
+        index += 3;
+      } else {
+        index += 1;
+      }
+      groups.push(top);
+      top = { alternation: false, quantified: false };
+      canQuantify = false;
+    } else if (char === ")") {
+      const parent = groups.pop();
+      if (parent === undefined) return invalid;
+      const inner = top;
+      top = parent;
+      index += 1;
+      const quantifier = readQuantifier(pattern, index);
+      if (quantifier?.repeats && (inner.alternation || inner.quantified)) {
+        return "A pattern repeats a group that holds an alternative or another repeat, which can run for a very long time.";
+      }
+      top.alternation ||= inner.alternation;
+      top.quantified ||= inner.quantified || quantifier !== null;
+      if (quantifier !== null) {
+        if (quantifier.unbounded) unbounded += 1;
+        index = quantifier.end;
+        if (pattern[index] === "?" || pattern[index] === "+") return invalid;
+      }
+      canQuantify = quantifier === null;
+    } else if (char === "|") {
+      top.alternation = true;
+      index += 1;
+      canQuantify = false;
+    } else if (char === "?" || char === "*" || char === "+" || (char === "{" && readQuantifier(pattern, index) !== null)) {
+      const quantifier = readQuantifier(pattern, index)!;
+      if (!canQuantify) return invalid;
+      top.quantified = true;
+      if (quantifier.unbounded) unbounded += 1;
+      index = quantifier.end;
+      if (pattern[index] === "?" || pattern[index] === "+") return invalid;
+      canQuantify = false;
+    } else if (char === "^" || char === "$") {
+      index += 1;
+      canQuantify = false;
+    } else {
+      index += 1;
+      canQuantify = true;
+    }
   }
+  if (groups.length > 0) return invalid;
+  if (unbounded > MAX_UNBOUNDED_REPEATS) return `A pattern may repeat without a limit at most ${MAX_UNBOUNDED_REPEATS} times.`;
   return null;
 }
 

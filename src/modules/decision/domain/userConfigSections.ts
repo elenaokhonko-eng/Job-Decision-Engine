@@ -32,7 +32,7 @@ export function buildRolesSchema(catalogue: RoleKindCatalogue) {
     /** An unknown role never leaves the pool, so it cannot be NEVER. */
     unknown_role_status: z.enum(["TARGET", "NEUTRAL", "TRANSITION"]),
     role_types: z.array(RoleTypeSchema.extend({ kinds: z.array(z.string()).min(1) })).min(1),
-    /** Title words or phrases that put a role out of every list. Never a hard reject. */
+    /** Title words or phrases that put a role out of every list. Whether they also reject in the gate is pending ADR 0002 (owner question 14). */
     never_title_phrases: z.array(Name),
     management_without_hands_on: z.enum(["NEVER", "KEEP"]),
     stakeholder_heavy_min_mentions: z.number().int().positive(),

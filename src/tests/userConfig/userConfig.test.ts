@@ -49,10 +49,10 @@ describe("strictness", () => {
   it("refuses an unknown top-level key and an unknown nested key", () => {
     const a = minimal();
     a.extra = 1;
-    expect(mentions(a, "(file): unknown key: extra")).toBe(true);
+    expect(mentions(a, "(file): unknown key (1): extra")).toBe(true);
     const b = minimal();
     b.work_mode.home_base.planet = "x";
-    expect(mentions(b, "work_mode.home_base: unknown key: planet")).toBe(true);
+    expect(mentions(b, "work_mode.home_base: unknown key (1): planet")).toBe(true);
   });
   it("refuses a missing required section", () => {
     for (const section of ["profile_ref", "work_mode", "lane_intent", "roles", "schema_version", "config_name"]) {
@@ -163,7 +163,7 @@ describe("work_mode", () => {
     for (const key of ["unknown_work_mode", "unknown_work_authorization_needs_verification", "remote_without_territory_allowed", "reject_explicit_foreign_territory"]) {
       const document = locations();
       document.work_mode[key] = true;
-      expect(mentions(document, `work_mode: unknown key: ${key}`), key).toBe(true);
+      expect(mentions(document, `work_mode: unknown key (1): ${key}`), key).toBe(true);
     }
   });
   it("keeps the tolerance and time-zone values equal to the stage3 schema", () => {
@@ -308,11 +308,25 @@ describe("title rules", () => {
     expect(titleRuleRejects(phrases, "Digital Support")).toBe(false);
   });
   it("refuses a bad pattern, a long pattern, a nested quantifier and a back-reference", () => {
-    for (const pattern of ["(", "(a+)+", "(.*)*x", "(a)\\1", "a".repeat(201)]) {
-      expect(regexProblem(pattern), pattern).not.toBeNull();
-    }
-    expect(regexProblem("\\b(hardware|firmware)\\s+engineer\\b")).toBeNull();
-    expect(problems([rule({ match: { kind: "REGEX", pattern: "(a+)+" } })]).join("\n")).toContain("match.pattern");
+    // The validator judges the pattern as text. These strings are never compiled by the code under test.
+    const refused = [
+      "(", ")", "[ab", "a)", "*a", "a**", "a+?", "(?=a)", "(?<n>a)", "\\k", "\\u0041", "(a)\\1", "a".repeat(201),
+      "(a+)+", "(a|aa)+", "^(a|aa)+$", "(a|a)*", "(.*)*x", "(a*)*", "(a|b){1,50}", "(a+){2,}", "((a|b)c)+", "(a+)*",
+      "a*a*a*a*", "(a|b)+?",
+    ];
+    for (const pattern of refused) expect(regexProblem(pattern), pattern).not.toBeNull();
+    const accepted = [
+      "\\b(hardware|firmware)\\s+(engineer|technician)\\b", "^devops\\b", "(a|b)?", "(a|b){1,3}", "(ab)+", "(?:ab)+", "[a-z]+ engineer",
+      "x{2}", "\\bsite reliab\\w+", "a{",
+    ];
+    for (const pattern of accepted) expect(regexProblem(pattern), pattern).toBeNull();
+    expect(problems([rule({ match: { kind: "REGEX", pattern: "^(a|aa)+$" } })].map((entry) => ({ ...entry, examples: { reject: ["a".repeat(60) + "!"], keep: ["b"] } }))).join("\n")).toContain("match.pattern");
+  });
+  it("judges a dangerous pattern at once, whatever the example", () => {
+    const started = Date.now();
+    const result = problems([rule({ match: { kind: "REGEX", pattern: "^(a|aa)+$" }, examples: { reject: ["a".repeat(60) + "!"], keep: ["b"] } })]);
+    expect(result.join("\n")).toContain("match.pattern");
+    expect(Date.now() - started).toBeLessThan(500);
   });
   it("refuses an effect other than HARD_REJECT, a duplicate id, an empty phrase and a bad id", () => {
     expect(problems([rule({ effect: "DEFER" })]).length).toBeGreaterThan(0);
@@ -338,7 +352,7 @@ describe("other sections", () => {
   it("has no field for the AI switch", () => {
     const document = example("ai-data-engineer.yml");
     document.ai_budget.enabled = true;
-    expect(mentions(document, "ai_budget: unknown key: enabled")).toBe(true);
+    expect(mentions(document, "ai_budget: unknown key (1): enabled")).toBe(true);
   });
   it("checks model routes and providers", () => {
     const document = minimal();
@@ -387,18 +401,45 @@ describe("other sections", () => {
 describe("keys named like a secret", () => {
   it("finds them anywhere and allows only profile_key and role type keys", () => {
     expect(findForbiddenKeys({ a: { api_key: 1, b: [{ token: 2 }] }, connection_string: 3, db_url: 4, client_secret: 5, password: 6 }).sort()).toEqual(
-      ["a.api_key", "a.b.0.token", "client_secret", "connection_string", "db_url", "password"].sort(),
+      ["a.<key #1>", "a.b.0.<key #1>", "<key #2>", "<key #3>", "<key #4>", "<key #5>"].sort(),
     );
     expect(findForbiddenKeys(minimal())).toEqual([]);
-    expect(findForbiddenKeys({ key: 1 })).toEqual(["key"]);
+    expect(findForbiddenKeys({ key: 1 })).toEqual(["<key #1>"]);
   });
-  it("is an error in a config, whatever the section", () => {
+  it("is an error in a config, whatever the section, and the key name is not echoed", () => {
     const document = minimal();
     document.work_mode.api_key = SECRET;
     document.sources = { gmail: { enabled: true, password: SECRET } };
     const errors = errorsOf(document);
-    expect(errors).toContain("work_mode.api_key: a key named like a secret or an address is not allowed in this file");
-    expect(errors).toContain("sources.gmail.password: a key named like a secret or an address is not allowed in this file");
+    expect(errors.some((error) => /^work_mode\.<key #\d+>: a key named like a secret or an address is not allowed in this file$/.test(error))).toBe(true);
+    expect(errors).toContain("sources.gmail.<key #2>: a key named like a secret or an address is not allowed in this file");
+    expect(errors.join("\n")).not.toMatch(/api_key|password/);
+  });
+  it("accepts null for the optional city and region, as absent", () => {
+    const document = locations();
+    document.work_mode.home_base.city = null;
+    document.work_mode.remote_accepted_from = { scope: "HOME_COUNTRY", region: null };
+    expect(errorsOf(document)).toEqual([]);
+    document.work_mode.remote_accepted_from = { scope: "REGION", region: null };
+    expect(mentions(document, "work_mode.remote_accepted_from.region")).toBe(true);
+  });
+  it("prints a key name only when it is a plain identifier of at most 64 characters", () => {
+    const long = "k".repeat(3000);
+    const document = minimal();
+    document[long] = 1;
+    document.work_mode[`${SECRET} spaced name`] = 1;
+    document.work_mode.client_secret_value = 1;
+    document.work_mode.plain_unknown = 1;
+    document.work_mode.office_days.accepted = [9];
+    document.sectors = { company_tag_industries: { [long]: 1, "bad key": 2 } };
+    const text = errorsOf(document).join("\n");
+    expect(text).not.toContain(long);
+    expect(text).not.toContain("spaced name");
+    expect(text).not.toContain("client_secret_value");
+    expect(text).not.toContain(SECRET);
+    expect(text).toContain("plain_unknown");
+    expect(text).toContain("<key");
+    expect(text.length).toBeLessThan(5000);
   });
 });
 

@@ -19,7 +19,7 @@ import {
   unknownMembers,
   workModeWarnings,
 } from "../../modules/policy/index.js";
-import { buildUserConfigSchema, findForbiddenKeys, type UserConfigCatalogues } from "./schema.js";
+import { buildUserConfigSchema, findForbiddenKeys, printableKey, type UserConfigCatalogues } from "./schema.js";
 
 export const MAX_CONFIG_BYTES = 1_000_000;
 
@@ -30,7 +30,7 @@ export interface CheckResult {
 }
 
 function load(file: string): unknown {
-  const text = fs.readFileSync(file, "utf8").replace(/^﻿/, "");
+  const text = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
   return file.endsWith(".json") ? JSON.parse(text) : yaml.load(text, { schema: yaml.JSON_SCHEMA });
 }
 
@@ -64,10 +64,14 @@ export function loadCatalogues(): UserConfigCatalogues {
 }
 
 function render(path: readonly (string | number)[]): string {
-  return path.length === 0 ? "(file)" : path.map(String).join(".");
+  return path.length === 0 ? "(file)" : path.map((segment) => (typeof segment === "number" ? String(segment) : printableKey(segment))).join(".");
 }
 
-/** One line per issue. The wording is fixed or comes from this repository; it never repeats the file's own values. */
+/**
+ * One line per issue. The wording is fixed or comes from this repository; it never repeats a value of the file. A key
+ * name of the file is printed only when it is a plain identifier of at most 64 characters that is not named like a
+ * secret; any other key is written `<key>` (with its position among the unknown keys of the issue).
+ */
 export function describeIssue(issue: ZodIssue): string {
   switch (issue.code) {
     case "invalid_type":
@@ -77,7 +81,7 @@ export function describeIssue(issue: ZodIssue): string {
     case "invalid_literal":
       return "not the required fixed value";
     case "unrecognized_keys":
-      return `unknown key${issue.keys.length === 1 ? "" : "s"}: ${issue.keys.join(", ")}`;
+      return `unknown key${issue.keys.length === 1 ? "" : "s"} (${issue.keys.length}): ${issue.keys.map((key, index) => printableKey(key, index + 1)).join(", ")}`;
     case "invalid_union":
     case "invalid_union_discriminator":
       return "does not match any allowed shape";
@@ -103,7 +107,7 @@ export function checkUserConfigDocument(document: unknown, catalogues: UserConfi
 export function checkUserConfigText(text: string, catalogues: UserConfigCatalogues): CheckResult {
   let document: unknown;
   try {
-    document = yaml.load(text.replace(/^﻿/, ""), { schema: yaml.JSON_SCHEMA });
+    document = yaml.load(text.replace(/^\uFEFF/, ""), { schema: yaml.JSON_SCHEMA });
   } catch (error) {
     const mark = (error as { mark?: { line?: number; column?: number } }).mark;
     const where = mark?.line === undefined ? "" : ` at line ${mark.line + 1}, column ${(mark.column ?? 0) + 1}`;
