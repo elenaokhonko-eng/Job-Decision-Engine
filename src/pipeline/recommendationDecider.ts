@@ -1384,6 +1384,9 @@ export async function runRecommendationDecider(
           decisionsInserted += 1;
         }
 
+        // The score policy, degree label, role signals and confidence describe the stored score and exist only alongside it
+        // (the ranking-integrity check `evidenceWithoutScore`). Without a score they are NULL / []; the decision trace
+        // still carries the evidence confidence and the role signals.
         const updateRes = preserveStoredOutcome
           ? await client.query<{ id: string }>(
             `UPDATE canonical_jobs c
@@ -1440,9 +1443,10 @@ export async function runRecommendationDecider(
             carriesScore ? job.recommendation_score_policy
               : requirementScore === null ? null : `${job.match_policy_version ?? "unknown_match_policy"}|${shape.policy_version}`,
             carriesScore ? job.recommendation_degree_asked_for
+              : requirementScore === null ? null
               : shape.signals.find((signal) => signal.code === "DEGREE_GAP_FLAGGED")?.quote ?? null,
-            JSON.stringify(carriesScore ? job.recommendation_role_signals ?? [] : shape.signals),
-            carriesScore ? job.recommendation_evidence_confidence : confidence.level,
+            JSON.stringify(carriesScore ? job.recommendation_role_signals ?? [] : requirementScore === null ? [] : shape.signals),
+            carriesScore ? job.recommendation_evidence_confidence : requirementScore === null ? null : confidence.level,
           ]
         );
 

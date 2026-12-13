@@ -14,7 +14,9 @@
 // v6: a re-run never clears a result (owner decision): a job without a current match keeps its stored score and
 // outcome, lowered only by facts that do not depend on the score.
 // v7: a passed closing date is not a closure (owner decision): it needs verification and never changes the outcome.
-export const DECIDER_VERSION = "recommendation_decider_v7" as const;
+// v8: the score policy, degree label, role signals and evidence confidence are stored only with a score (ranking-integrity
+// check evidenceWithoutScore); an unscored decision writes NULL / [] for them. Outcomes are unchanged.
+export const DECIDER_VERSION = "recommendation_decider_v8" as const;
 
 /** SQL (alias `c` = canonical_jobs) true when the job's latest decision was made by another decider version. */
 export function deciderVersionRefreshSql(canonicalAlias = "c", options: { includeTestFixtures?: boolean } = {}): string {
