@@ -190,6 +190,8 @@ interface Baseline {
   readonly workspaceId: string;
   readonly commit: string;
   readonly state: RescoreState;
+  /** Not part of the compared state: what the checks left out on purpose when the run started. */
+  readonly reportedNotCounted?: Readonly<Record<string, Readonly<Record<string, number>>>>;
 }
 
 interface LastState {
@@ -285,6 +287,7 @@ async function execute(
     log(seedableObservationsLine(start.seedable!, args.includeNormalize));
     log(`live jobs due for the gate version refresh (gate version older than ${GATE_VERSION}, complete posting)=${start.versionDue}`);
     log(`zero checks not zero=${JSON.stringify(nonZero(state.zero))}`);
+    log(`reported, not counted (never a stop)=${JSON.stringify(start.snapshot.reportedNotCounted)}`);
     log(`dead letters=${state.deadLetterIds.length} processing errors=${state.processingError} saved or rated-yes already rejected=${state.protectedRejected.length}`);
     log(`passing the gate with no match or decision and no open task=${leftBehind.length}`);
     const { all, due } = start.pageReads;
@@ -359,7 +362,7 @@ async function apply(
   if (stored && Object.entries(binding).some(([key, value]) => stored[key as keyof typeof binding] !== value)) {
     throw new ProductionRunRefusal("This log folder belongs to a run of another target, branch, workspace or commit; use another --log-dir.");
   }
-  const baseline: Baseline = stored ?? { ...binding, state: current.state };
+  const baseline: Baseline = stored ?? { ...binding, state: current.state, reportedNotCounted: current.reportedNotCounted };
   if (!stored) writeJson(file("baseline.json"), baseline);
   const last = readStored<LastState>(file("last_state.json"));
   const taskTypes = taskTypesFor(args.includeNormalize);
@@ -535,6 +538,8 @@ async function apply(
     zero_before: baseline.state.zero,
     zero_after: state.zero,
     zero_sample_ids: snapshot.zeroSamples,
+    reported_not_counted_before: baseline.reportedNotCounted ?? null,
+    reported_not_counted_after: snapshot.reportedNotCounted,
     left_behind: { count: snapshot.leftBehind.length, ids: snapshot.leftBehind },
     saved_or_yes_newly_rejected_ids: state.protectedRejected.filter((id) => !baseRejected.has(id)),
     new_dead_letter_ids: state.deadLetterIds.filter((id) => !baseDead.has(id)),

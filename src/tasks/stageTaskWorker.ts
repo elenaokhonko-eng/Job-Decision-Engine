@@ -185,6 +185,48 @@ export const supersededProfileMatchSql = (): string => `(
 )`;
 
 /**
+ * The job's latest version has the content the matcher and requireCompleteJobContent need: a COMPLETE description and
+ * source-content evidence. Same predicates as the matcher arm of the stale-stage check (profileMatchSupersededSql).
+ */
+function jobContentCompleteSql(canonicalAlias: string): string {
+  return `(
+    ${canonicalAlias}.description_quality_status = 'COMPLETE'
+    AND ${sourceContentEvidencePredicate(`${canonicalAlias}.workspace_id`, `${canonicalAlias}.latest_job_version_id`)}
+  )`;
+}
+
+/**
+ * A re-match for the superseded match run `mr` of job `c` that is blocked on JOB_CONTENT while the job's content is still
+ * incomplete. The re-match seed leaves such a job alone (re-selecting cannot progress it), so the matcher stale-stage
+ * check leaves it out too, exactly as the extractor check leaves out versions blocked on JOB_CONTENT. The moment the
+ * content is complete the seed reopens the task and the job is counted again until the drain has re-matched it.
+ *
+ * The check reports what it leaves out, by name (reportedNotCounted), so no job is excluded without being listed. "Incomplete"
+ * has two disjoint reasons whose union is exactly the exclusion (jobContentCompleteSql = COMPLETE description AND source
+ * content evidence): DESCRIPTION_NOT_COMPLETE, and COMPLETE_DESCRIPTION_NO_SOURCE_EVIDENCE (the description is COMPLETE but
+ * the latest version has no source content evidence; v_job_content_state calls it complete, so no other line lists it).
+ */
+export type RematchBlockedContentPart = "ANY" | "DESCRIPTION_NOT_COMPLETE" | "COMPLETE_DESCRIPTION_NO_SOURCE_EVIDENCE";
+
+export function rematchBlockedOnIncompleteContentSql(part: RematchBlockedContentPart = "ANY"): string {
+  const incomplete =
+    part === "DESCRIPTION_NOT_COMPLETE" ? `c.description_quality_status IS DISTINCT FROM 'COMPLETE'`
+    : part === "COMPLETE_DESCRIPTION_NO_SOURCE_EVIDENCE"
+      ? `c.description_quality_status = 'COMPLETE' AND NOT ${sourceContentEvidencePredicate("c.workspace_id", "c.latest_job_version_id")}`
+      : `NOT ${jobContentCompleteSql("c")}`;
+  return `EXISTS (
+    SELECT 1
+    FROM pipeline_tasks rematch_blocked
+    WHERE rematch_blocked.workspace_id = c.workspace_id
+      AND rematch_blocked.task_type = 'MATCH_PROFILE_EVIDENCE'
+      AND rematch_blocked.task_key LIKE 'MATCH_PROFILE_EVIDENCE:%:rematch-' || mr.id::text || ':%'
+      AND rematch_blocked.status = 'BLOCKED_DEPENDENCY'
+      AND rematch_blocked.blocked_on = 'JOB_CONTENT'
+      AND (${incomplete})
+  )`;
+}
+
+/**
  * The latest match run of a job that is LANE_ROUTED although that run COMPLETED for its current version, or NULL.
  * The matcher never leaves a job LANE_ROUTED after a completed run, so a later route put it back and nothing else
  * moves it on. NULL while a match task for the version is still outstanding.
@@ -2057,9 +2099,12 @@ export async function seedRecoverablePipelineTasks(
     // Eligible jobs whose latest match used a superseded profile version are re-matched against
     // the active profile, PRIORITY and REVIEW first, then the strongest previous matches. The
     // re-match is ENSURE_CURRENT and keyed by the superseded match run, so it runs once per profile
-    // change and is bounded per pass. A re-match for that run that is no longer outstanding (for
-    // example blocked on incomplete job content) is skipped: re-selecting it cannot progress it
-    // and would take a bounded seed slot from a job that can.
+    // change and is bounded per pass. A re-match for that run that is no longer outstanding, or that is
+    // blocked on job content which is still incomplete, is skipped: re-selecting it cannot progress it
+    // and would take a bounded seed slot from a job that can. A re-match blocked on JOB_CONTENT whose
+    // version has since become complete (description COMPLETE and source-content evidence, the same
+    // predicates the matcher and requireCompleteJobContent use) is selected: the enqueue reopens the
+    // blocked row to PENDING, so the drain re-matches it and the matcher stale-stage check can reach zero.
     const matchCountsBefore = summary.byType.MATCH_PROFILE_EVIDENCE ?? { inserted: 0, existing: 0 };
     const matchSeenBefore = matchCountsBefore.inserted + matchCountsBefore.existing;
     await selectAndEnqueue(
@@ -2083,6 +2128,11 @@ export async function seedRecoverablePipelineTasks(
              AND rematch.task_type = 'MATCH_PROFILE_EVIDENCE'
              AND rematch.task_key LIKE 'MATCH_PROFILE_EVIDENCE:%:rematch-' || mr.id::text || ':%'
              AND rematch.status <> ALL (${RESELECTABLE_TASK_STATUSES_SQL})
+             AND NOT (
+               rematch.status = 'BLOCKED_DEPENDENCY'
+               AND rematch.blocked_on = 'JOB_CONTENT'
+               AND ${jobContentCompleteSql("c")}
+             )
          )
        ORDER BY CASE c.recommendation_outcome WHEN 'PRIORITY' THEN 0 WHEN 'REVIEW' THEN 1 ELSE 2 END,
                 mr.overall_match_score DESC NULLS LAST,
