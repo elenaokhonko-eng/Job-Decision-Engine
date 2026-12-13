@@ -36,7 +36,7 @@ export function routableWorkabilityVerificationSql(alias = "c"): string {
   if (!/^[a-z_][a-z0-9_]*$/i.test(alias)) {
     throw new Error(`Invalid SQL alias for workability verification filter: ${alias}`);
   }
-  const codes = `regexp_split_to_array(COALESCE(${alias}.rejection_reason, ''), E'\\\\s*,\\\\s*')`;
+  const codes = `regexp_split_to_array(COALESCE(${alias}.rejection_reason, ''), '\\s*,\\s*')`;
   const allowed = ROUTABLE_WORKABILITY_VERIFICATION_CODES.map((code) => `'${code}'`).join(", ");
   const required = [...REQUIRED_OPEN_FACT_CODES].map((code) => `'${code}'`).join(", ");
   return `(

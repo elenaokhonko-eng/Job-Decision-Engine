@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { DRY_RUN_FIRST_LINE, runClosureCommand } from "../../app/staleBlockedTaskClosure/run.js";
 import { isLocalPostgresConnectionString } from "../../db/pgSsl.js";
+import { routableWorkabilityVerificationSql } from "../../pipeline/verificationRouting.js";
 import { selectObservationSourceUrls } from "../../platform/persistence/sourcing/index.js";
 import {
   isAllowedInDryRun,
@@ -691,6 +692,15 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     expect(dry).not.toContain("hit its row limit");
     await query(`DELETE FROM pipeline_tasks WHERE id = $1`, [closable]);
     await query(`UPDATE canonical_jobs SET is_test_fixture = TRUE WHERE id = $1`, [target.canonicalJobId]);
+  });
+
+  it("the code splitter of the verification routing reads a plain string exactly as the E'' string it replaced (the dry-run guard refuses E'' strings)", async () => {
+    const [found] = await query<{ same: boolean }>(
+      `SELECT regexp_split_to_array('A, B ,C,,D\t,\nE', E'\\\\s*,\\\\s*') = regexp_split_to_array('A, B ,C,,D\t,\nE', '\\s*,\\s*') AS same`,
+    );
+    expect(found!.same).toBe(true);
+    expect(routableWorkabilityVerificationSql("c")).toContain(`'\\s*,\\s*'`);
+    expect(isAllowedInDryRun(`SELECT 1 FROM canonical_jobs c WHERE ${routableWorkabilityVerificationSql("c")}`)).toBe(true);
   });
 
   it("a task that changed after the plan is skipped and reported, not closed", async () => {

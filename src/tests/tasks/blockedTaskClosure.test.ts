@@ -126,11 +126,11 @@ describe("command arguments and report", () => {
       await expect(guarded.query(ok)).resolves.toBeDefined();
     }
     // Hidden behind comments, a second statement, a body or a call: an allow-list sees through them.
-    for (const bad of ["/* x */ COMMIT", "-- x\nCOMMIT", "SELECT 1; COMMIT", "select 1;commit;", "DO $$ BEGIN COMMIT; END $$", "CALL p()", "COPY t FROM STDIN", "CREATE TABLE t (a int)", "ALTER TABLE t ADD b int", "DROP TABLE t", "GRANT ALL ON t TO u", "VACUUM", "LISTEN c", "NOTIFY c", "SET statement_timeout = 0", "/* a */ /* b */ ROLLBACK", "SELECT 1 -- c\n; COMMIT", "UPDATE t SET a = 1; BEGIN"]) {
+    for (const bad of ["/* x */ COMMIT", "-- x\nCOMMIT", "SELECT 1; COMMIT", "select 1;commit;", "DO $$ BEGIN COMMIT; END $$", "CALL p()", "COPY t FROM STDIN", "CREATE TABLE t (a int)", "ALTER TABLE t ADD b int", "DROP TABLE t", "GRANT ALL ON t TO u", "VACUUM", "LISTEN c", "NOTIFY c", "SET statement_timeout = 0", "/* a */ /* b */ ROLLBACK", "SELECT 1 -- c\n; COMMIT", "UPDATE t SET a = 1; BEGIN", "SELECT E'\\''; COMMIT; --'", "SELECT \"a'b\"; COMMIT; SELECT 'c'", "SELECT 1 AS a$$; COMMIT; SELECT 1 AS b$$", "SELECT $q$ x $q$"]) {
       await expect(guarded.query(bad)).rejects.toBeInstanceOf(DryRunWriteEscapeError);
     }
     // A semicolon inside a string literal, a comment or a trailing one is not a second statement.
-    for (const ok of ["SELECT 'a; COMMIT'", "SELECT 1 /* ; COMMIT */", "-- COMMIT\nSELECT 1", "SELECT 1;", "WITH x AS (SELECT 1) SELECT * FROM x", "(SELECT 1)", "ROLLBACK TO blocked_closure_trial_2", "UPDATE t SET a = 'it''s; fine'"]) {
+    for (const ok of ["SELECT 'a; COMMIT'", "SELECT 1 /* ; COMMIT */", "-- COMMIT\nSELECT 1", "SELECT 1;", "WITH x AS (SELECT 1) SELECT * FROM x", "(SELECT 1)", "ROLLBACK TO blocked_closure_trial_2", "SELECT $$ x; COMMIT $$", "SELECT 1 -- a \"quoted\" word\n", "SELECT 1 /* it's \"x\" */ FROM t", "SELECT * FROM t WHERE a = $1 AND b = ANY($2::uuid[])", "UPDATE t SET a = 'it''s; fine'"]) {
       await expect(guarded.query(ok)).resolves.toBeDefined();
     }
     for (const bad of ["COMMIT", " commit ", "BEGIN", "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE", "START TRANSACTION", "END", "ABORT", "ROLLBACK", "PREPARE TRANSACTION 'x'", "SET TRANSACTION READ WRITE", "SET SESSION statement_timeout = 0", "RESET ALL", "DISCARD ALL"]) {

@@ -357,14 +357,75 @@ export class DryRunWriteEscapeError extends Error {
   }
 }
 
-/** Comments, string literals and dollar-quoted bodies removed, so that what is left is the statement's own keywords. */
-const COMMENTS_AND_LITERALS = /'(?:[^']|'')*'|\$([A-Za-z_]*)\$[\s\S]*?\$\1\$|\/\*[\s\S]*?\*\/|--[^\n]*/g;
 /** The only statements a dry run may issue: reads, writes (rolled back), savepoints and SET LOCAL. Everything else is refused. */
 const ALLOWED_FIRST_WORDS = /^\(*\s*(SELECT|WITH|INSERT|UPDATE|DELETE|VALUES|TABLE|LOCK|SAVEPOINT|RELEASE)\b|^ROLLBACK\s+TO\b|^SET\s+LOCAL\b/i;
+const IDENTIFIER_CHARACTER = /[A-Za-z0-9_]/;
 
-/** True when `text` is one statement of the allowed kinds (comments stripped, no second statement). */
+/**
+ * The statement's own text with comments, plain string literals and `$$` bodies replaced by blanks, or null when the text holds
+ * anything this small scanner could read differently from Postgres. It does not emulate the lexer, it FAILS CLOSED: an E'..'
+ * string (backslash escapes), a double-quoted identifier outside a comment or string (it may hold a quote or a semicolon), a
+ * tagged dollar quote, a `$` glued to an identifier character (`a$$` is part of the name), an unterminated comment or string.
+ * Everything it hides is hidden by Postgres too: a line comment ends at the first CR or LF, a block comment at the first star-slash (a
+ * nested comment makes Postgres hide MORE, never less), a string at the first lone quote (standard_conforming_strings is on and
+ * the guard refuses SET), a `$$` body at the next `$$`. Parameters (`$1`) pass.
+ */
+function visibleText(text: string): string | null {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i]!;
+    const pair = text.slice(i, i + 2);
+    if (pair === "--") {
+      const end = text.slice(i).search(/[\r\n]/);
+      if (end < 0) return out + " ";
+      out += " ";
+      i += end + 1;
+    } else if (pair === "/*") {
+      const end = text.indexOf("*/", i + 2);
+      if (end < 0) return null;
+      out += " ";
+      i = end + 2;
+    } else if (c === "'") {
+      // E'..' (and e'..'): the previous character is E and the one before it does not continue an identifier.
+      if (/[eE]/.test(text[i - 1] ?? "") && !IDENTIFIER_CHARACTER.test(text[i - 2] ?? "") && text[i - 2] !== "$") return null;
+      let end = i;
+      for (;;) {
+        end = text.indexOf("'", end + 1);
+        if (end < 0) return null;
+        if (text[end + 1] !== "'") break;
+        end += 1;
+      }
+      out += "''";
+      i = end + 1;
+    } else if (c === '"') {
+      return null;
+    } else if (c === "$") {
+      if (IDENTIFIER_CHARACTER.test(text[i - 1] ?? "")) return null;
+      if (text[i + 1] === "$") {
+        const end = text.indexOf("$$", i + 2);
+        if (end < 0) return null;
+        out += " ";
+        i = end + 2;
+      } else if (/[A-Za-z_]/.test(text[i + 1] ?? "")) {
+        return null; // a tagged dollar quote
+      } else {
+        out += c;
+        i += 1;
+      }
+    } else {
+      out += c;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/** True when `text` is one statement of the allowed kinds (see `visibleText` for what is read, and refused, before that). */
 export function isAllowedInDryRun(text: string): boolean {
-  const bare = text.replace(COMMENTS_AND_LITERALS, (match) => (match.startsWith("'") ? "''" : " ")).trim().replace(/;+\s*$/, "").trim();
+  const visible = visibleText(text);
+  if (visible === null) return false;
+  const bare = visible.trim().replace(/;+\s*$/, "").trim();
   if (bare.includes(";")) return false; // a second statement, whatever it is
   return ALLOWED_FIRST_WORDS.test(bare);
 }
