@@ -191,6 +191,44 @@ describe.skipIf(skipReal)("ranking read model, ordering consistency, must-be-zer
     expect(rankingIntegrityExitCode(after)).toBe(1);
   });
 
+  it("reconciler check: a manually removed job is in no list, so the listed checks skip it; the evidence check still counts it", async () => {
+    // The proof that a removed job is in no list: src/tests/readModels/streamlitReviewQueries.integration.test.ts.
+    const remove = (id: string) =>
+      db().query(`UPDATE canonical_jobs SET processing_state = 'MANUALLY_REMOVED', processing_status = 'MANUALLY_REMOVED' WHERE id = $1`, [id]);
+    const before = await reportRankingIntegrity(db(), context!.workspaceId);
+
+    // REVIEW with a decision and no score, removed: not "listed without a score".
+    const removedNoScore = await seedJob({ title: "Removed, No Score", outcome: "REVIEW", adjusted: null, raw: null, decision: true });
+    // The same job while it is live is counted (control), then it is removed.
+    const afterLive = await reportRankingIntegrity(db(), context!.workspaceId);
+    expect(afterLive.listedWithoutAdjustedScore).toBe(before.listedWithoutAdjustedScore + 1);
+    await remove(removedNoScore);
+    const afterRemoval = await reportRankingIntegrity(db(), context!.workspaceId);
+    expect(afterRemoval.listedWithoutAdjustedScore).toBe(before.listedWithoutAdjustedScore);
+
+    // A removed job with a score on its own policy: not a mixed-policy or policy-less listed job.
+    const livePolicies = (await reportRankingIntegrity(db(), context!.workspaceId)).scorePolicies;
+    const removedOtherPolicy = await seedJob({ title: "Removed, Other Policy", outcome: "PRIORITY", adjusted: 0.9, raw: 90, policy: "removed-only|role_shape_v1" });
+    const removedNoPolicy = await seedJob({ title: "Removed, No Policy", outcome: "REVIEW", adjusted: 0.9, raw: 90, policy: null });
+    const liveReport = await reportRankingIntegrity(db(), context!.workspaceId);
+    expect(liveReport.scorePolicies["removed-only|role_shape_v1"]).toBe(1);
+    expect(liveReport.listedWithoutScorePolicy).toBe(afterRemoval.listedWithoutScorePolicy + 1);
+    await remove(removedOtherPolicy);
+    await remove(removedNoPolicy);
+    const removedReport = await reportRankingIntegrity(db(), context!.workspaceId);
+    expect(removedReport.scorePolicies).toEqual(livePolicies);
+    expect(removedReport.listedWithoutScorePolicy).toBe(afterRemoval.listedWithoutScorePolicy);
+    expect(removedReport.mixedScorePolicyJobs).toBe(afterRemoval.mixedScorePolicyJobs);
+
+    // Evidence without a score is wrong on any live job, a removed one included: that check keeps its scope.
+    const evidenceBefore = removedReport.evidenceWithoutScore;
+    const removedEvidence = await seedJob({ title: "Removed, Stale Evidence", outcome: "REVIEW", adjusted: null, raw: null, policy: "m1|role_shape_v1", signals: [{ code: "CONTRACT_EMPLOYMENT", penalty: 0.05, source: "TITLE", quote: "x" }] });
+    await remove(removedEvidence);
+    expect((await reportRankingIntegrity(db(), context!.workspaceId)).evidenceWithoutScore).toBe(evidenceBefore + 1);
+    // Leave no unscored evidence behind for the tests that follow.
+    await db().query(`UPDATE canonical_jobs SET recommendation_score_policy = NULL, recommendation_role_signals = '[]'::jsonb WHERE id = $1`, [removedEvidence]);
+  });
+
   it("reconciler check: a job with no adjusted score that still holds role evidence is counted", async () => {
     const before = await reportRankingIntegrity(db(), context!.workspaceId);
     await seedJob({ title: "Cleared Score, Stale Evidence", outcome: "TRACK", adjusted: null, raw: null, policy: "m1|role_shape_v1", signals: [{ code: "CONTRACT_EMPLOYMENT", penalty: 0.05, source: "TITLE", quote: "x" }] });
