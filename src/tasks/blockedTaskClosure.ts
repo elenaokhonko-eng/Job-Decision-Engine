@@ -359,7 +359,8 @@ export class DryRunWriteEscapeError extends Error {
 
 /** The only statements a dry run may issue: reads, writes (rolled back), savepoints and SET LOCAL. Everything else is refused. */
 const ALLOWED_FIRST_WORDS = /^\(*\s*(SELECT|WITH|INSERT|UPDATE|DELETE|VALUES|TABLE|LOCK|SAVEPOINT|RELEASE)\b|^ROLLBACK\s+TO\b|^SET\s+LOCAL\b/i;
-const IDENTIFIER_CHARACTER = /[A-Za-z0-9_]/;
+/** Postgres treats every byte of 0x80 and above as an identifier character; so does this, and visibleText refuses such a character outright. */
+const IDENTIFIER_CHARACTER = /[A-Za-z0-9_\u0080-\uffff]/;
 
 /**
  * The statement's own text with comments, plain string literals and `$$` bodies replaced by blanks, or null when the text holds
@@ -414,6 +415,7 @@ function visibleText(text: string): string | null {
         i += 1;
       }
     } else {
+      if (c.charCodeAt(0) >= 0x80) return null; // a visible non-ASCII character: it may continue an identifier (`a$$` rule)
       out += c;
       i += 1;
     }
