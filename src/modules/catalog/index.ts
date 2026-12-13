@@ -9,7 +9,6 @@ export {
   listLeadJobsByDefinition,
   type LeadJobs,
 } from "./handlers/jobLead.js";
-export { readObservationSourceUrls } from "./handlers/observationSource.js";
 export { isClosingDatePassedJobVersion, listClosingDatePassedJobIds } from "./handlers/closingDate.js";
 export { normalizeJobIdentity, type JobIdentityNames } from "./domain/jobIdentity.js";
 export {

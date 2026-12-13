@@ -27,8 +27,8 @@
  */
 import type pg from "pg";
 
-import { readObservationSourceUrls } from "../modules/catalog/index.js";
 import { closeBlockedPipelineTasks, lockBlockedPipelineTasks } from "../platform/orchestration/index.js";
+import { seedRecoverablePipelineTasks, type PipelineStageTaskType } from "./stageTaskWorker.js";
 import { reportRankingIntegrity } from "../pipeline/rankingIntegrity.js";
 import { isLinkedInHostname } from "../platform/security/index.js";
 import {
@@ -95,6 +95,10 @@ export interface ClosableTask {
   readonly canonicalJobId: string;
   readonly group: ClosureGroup;
   readonly repairAction: string;
+  /** What the task waits on (blocked_on), for the report. */
+  readonly waitsOn: string;
+  /** The job version in the task's payload (stage tasks); null for a fetch task. */
+  readonly jobVersionId: string | null;
   /** FETCH_JOB_CONTENT tasks only: the host of the observation's source URL. */
   readonly host?: HostInfo;
 }
@@ -105,6 +109,8 @@ export interface UnclassifiedTask {
   readonly canonicalJobId: string | null;
   readonly waitsOn: string;
   readonly reason: string;
+  /** Why, in a few words: the checks a closure would raise, or the seeds that would select the task's version again. */
+  readonly detail?: string;
 }
 
 export interface ClosurePlan {
@@ -151,13 +157,30 @@ export function classifyBlockedTask(rows: readonly BlockedTaskOnDecidedJobRow[])
   return { group: "CONTENT_WAIT_ON_DECIDED_JOB" };
 }
 
+/**
+ * Reads the stored source URL of each observation (null when it has none). The reader belongs to the owner of
+ * `raw_job_observations` (`src/platform/persistence/sourcing/`), which only `src/app/` may reach, so the caller passes it in.
+ */
+export type ReadObservationSourceUrls = (
+  db: ClosureDb,
+  workspaceId: string,
+  observationIds: readonly string[],
+) => Promise<Map<string, string | null>>;
+
+/** What every entry point needs: the cap, and the reader of the source URLs (of which only the host is kept and printed). */
+export interface ClosureOptions {
+  readonly maxTasks?: number;
+  readonly readSourceUrls: ReadObservationSourceUrls;
+}
+
 /** The host of each observation's source URL. The URL is read here and dropped; only the host leaves. */
 async function hostsOfObservations(
   db: ClosureDb,
   workspaceId: string,
   observationIds: readonly string[],
+  readSourceUrls: ReadObservationSourceUrls,
 ): Promise<Map<string, HostInfo>> {
-  const urls = await readObservationSourceUrls(db, workspaceId, observationIds);
+  const urls = await readSourceUrls(db, workspaceId, observationIds);
   return new Map([...urls].map(([id, url]) => [id, classifyHost(url)]));
 }
 
@@ -165,7 +188,7 @@ async function hostsOfObservations(
 export async function planBlockedTaskClosure(
   db: ClosureDb,
   workspaceId: string,
-  options: { maxTasks?: number } = {},
+  options: ClosureOptions,
 ): Promise<ClosurePlan> {
   const maxTasks = options.maxTasks ?? DEFAULT_MAX_CLOSURES;
   if (!Number.isInteger(maxTasks) || maxTasks < 1) throw new Error("maxTasks must be a positive integer.");
@@ -190,6 +213,8 @@ export async function planBlockedTaskClosure(
         canonicalJobId: first.canonicalJobId,
         group: verdict.group,
         repairAction: CLOSURE_REPAIR_ACTION[verdict.group],
+        waitsOn: first.waitsOn,
+        jobVersionId: first.taskJobVersionId,
         observationId: verdict.group === "FETCH_NOT_NEEDED" ? first.observationId : null,
       });
     } else {
@@ -214,6 +239,7 @@ export async function planBlockedTaskClosure(
     db,
     workspaceId,
     chosen.flatMap((task) => (task.observationId ? [task.observationId] : [])),
+    options.readSourceUrls,
   );
   const selected: ClosableTask[] = chosen.map(({ observationId, ...task }) =>
     observationId ? { ...task, host: hosts.get(observationId) ?? { host: null, linkedIn: false } } : task,
@@ -230,19 +256,47 @@ export async function planBlockedTaskClosure(
   };
 }
 
-/** A closure that would make another zero check worse is refused, so the caller's transaction rolls back. */
+/** A closure that would make another zero check worse, or that a seed would undo, is refused, so the caller's transaction rolls back. */
 export class ClosureRegressionError extends Error {
   constructor(readonly checks: readonly string[]) {
-    super(`Refusing: closing these tasks would raise another zero check (${checks.join(", ")}); nothing was written.`);
+    super(`Refusing: closing these tasks would raise another zero check or be undone by a seed (${checks.join(", ")}); nothing was written.`);
     this.name = "ClosureRegressionError";
   }
 }
 
+/** Why a task the plan found closable is left out of the run. */
+export const CLOSURE_WOULD_RAISE_CHECK = "CLOSURE_WOULD_RAISE_CHECK";
+export const SEED_WOULD_REOPEN = "SEED_WOULD_REOPEN";
+
+export interface ExcludedTask {
+  readonly task: ClosableTask;
+  readonly reason: typeof CLOSURE_WOULD_RAISE_CHECK | typeof SEED_WOULD_REOPEN;
+  /** The checks closing this task alone would raise (CLOSURE_WOULD_RAISE_CHECK). */
+  readonly checks: readonly string[];
+  /** The task types of the seeds that would select this task's version again (SEED_WOULD_REOPEN). */
+  readonly seeds: readonly string[];
+}
+
+export interface GroupEffect {
+  /** Tasks of this group in this run. */
+  readonly wouldClose: number;
+  /** The checks that rise when ONLY this group's tasks are closed, on top of the state before the run. */
+  readonly risen: readonly string[];
+}
+
 export interface ClosureResult {
+  /** The classification; `selected` is what this run closes (after the exclusions and the cap), `unclassified` includes the exclusions. */
   readonly plan: ClosurePlan;
   readonly closedTaskIds: readonly string[];
   /** Planned tasks that were not closed because they were no longer blocked or no longer classified as planned. */
   readonly skippedTaskIds: readonly string[];
+  /** Closable tasks left out because closing them raises a check, or because a seed would select their version again. */
+  readonly excluded: readonly ExcludedTask[];
+  readonly groupEffects: Readonly<Record<ClosureGroup, GroupEffect>>;
+  /** After the final closure: the checks that rose (empty for a run that may be committed), the ranking report included. */
+  readonly risenChecks: readonly string[];
+  /** After the final closure: the closed tasks whose versions a seed would still select (empty for a run that may be committed). */
+  readonly reselectedTaskIds: readonly string[];
   /** The check's count and every zero check's total before and after the closure, in this transaction. */
   readonly checkCountBefore: number;
   readonly checkCountAfter: number;
@@ -257,64 +311,221 @@ const totalsOf = (checks: ReadonlyArray<{ name: string; total: number }>): Recor
 export const CLOSURE_ACTOR = "script:close_stale_blocked_tasks";
 const SAMPLE_SIZE = 10;
 const TARGET_CHECK = "blocked_task_on_decided_job";
+const ALL_TASKS = 1_000_000;
 
 type CheckReading = ReadonlyArray<{ name: string; total: number; sample: readonly string[] }>;
+interface Reading {
+  readonly checks: CheckReading;
+  readonly ranking: string;
+}
+
+async function measure(db: ClosureDb, workspaceId: string): Promise<Reading> {
+  const checks = await runZeroChecks(asQueryable(db), workspaceId, { phase: "post" });
+  const ranking = JSON.stringify(await reportRankingIntegrity(asQueryable(db), workspaceId));
+  return { checks, ranking };
+}
 
 /** Every check other than the one being repaired, each on its own: a total that rose, or a new id where the whole list was visible. */
-function risenChecks(before: CheckReading, after: CheckReading, rankingBefore: string, rankingAfter: string): string[] {
+function risenChecks(before: Reading, after: Reading): string[] {
   const risen: string[] = [];
-  for (const check of after) {
+  for (const check of after.checks) {
     if (check.name === TARGET_CHECK) continue;
-    const earlier = before.find((candidate) => candidate.name === check.name);
+    const earlier = before.checks.find((candidate) => candidate.name === check.name);
     const earlierTotal = earlier?.total ?? 0;
     const earlierIds = new Set(earlier?.sample ?? []);
     const newId = earlierTotal <= SAMPLE_SIZE && check.sample.some((id) => !earlierIds.has(id));
     if (check.total > earlierTotal || newId) risen.push(check.name);
   }
-  if (rankingBefore !== rankingAfter) risen.push("ranking_integrity");
+  if (before.ranking !== after.ranking) risen.push("ranking_integrity");
   return risen.sort();
 }
 
-/**
- * Closes the planned tasks. Call it inside ONE transaction that is committed only when it returns. The selected rows are locked
- * (FOR UPDATE) and the whole plan is made again in the same transaction; a task that is no longer blocked, or is no longer in the
- * group it was planned in, is skipped and reported, not closed. Every zero check and the ranking integrity report are read before
- * and after, and ClosureRegressionError is thrown when any check other than the one being repaired rose.
- */
-export async function applyBlockedTaskClosure(
-  db: ClosureDb,
-  workspaceId: string,
-  options: { maxTasks?: number } = {},
-): Promise<ClosureResult> {
-  const before = await runZeroChecks(asQueryable(db), workspaceId, { phase: "post" });
-  const rankingBefore = JSON.stringify(await reportRankingIntegrity(asQueryable(db), workspaceId));
-  const plan = await planBlockedTaskClosure(db, workspaceId, options);
-  const locked = new Set(await lockBlockedPipelineTasks(db, workspaceId, plan.selected.map((task) => task.taskId)));
-  // The selection again, now that the rows cannot change: only a task still in the group it was planned in is closed.
-  const fresh = await planBlockedTaskClosure(db, workspaceId, { maxTasks: 1_000_000 });
-  const groupNow = new Map(fresh.selected.map((task) => [task.taskId, task.group]));
-  const toClose = plan.selected.filter((task) => locked.has(task.taskId) && groupNow.get(task.taskId) === task.group);
-  const closedTaskIds = await closeBlockedPipelineTasks(
+let savepointCounter = 0;
+/** Runs `work` and then undoes everything it wrote (a savepoint that is always rolled back to). */
+async function undone<T>(db: ClosureDb, work: () => Promise<T>): Promise<T> {
+  const name = `blocked_closure_trial_${++savepointCounter}`;
+  await db.query(`SAVEPOINT ${name}`);
+  try {
+    return await work();
+  } finally {
+    await db.query(`ROLLBACK TO SAVEPOINT ${name}`);
+    await db.query(`RELEASE SAVEPOINT ${name}`);
+  }
+}
+
+const closeTasks = (db: ClosureDb, workspaceId: string, tasks: readonly ClosableTask[]): Promise<string[]> =>
+  closeBlockedPipelineTasks(
     db,
     workspaceId,
-    toClose.map((task) => ({ taskId: task.taskId, repairAction: task.repairAction })),
+    tasks.map((task) => ({ taskId: task.taskId, repairAction: task.repairAction })),
     CLOSURE_ACTOR,
   );
+
+/** The seeds take a pool or a pool client; a bare connection is lent to them as a client that is never released (`release` marks it as one). */
+const seedClient = (db: ClosureDb): pg.PoolClient =>
+  ({ query: (...args: unknown[]) => (db.query as (...a: unknown[]) => Promise<unknown>)(...args), release: () => undefined }) as unknown as pg.PoolClient;
+
+/**
+ * The closed tasks whose job version one of the stage seeds would select again, read with the seeds' own queries and
+ * `includeRoutingDeferred` as the workflow worker runs them (scripts/process_pipeline_tasks.ts), WITHOUT enqueuing anything
+ * (`seedRecoverablePipelineTasks` with `selectOnly`; the seed run is undone, so even the lane-registry read it shares with a real
+ * run writes nothing). Call it with the tasks already closed in this transaction: while a task is blocked the seeds skip its
+ * version (`notBlockedOnJobContentSql`), and closing it removes that exemption. Returns task id -> seed task types.
+ */
+async function reselectedBySeeds(
+  db: ClosureDb,
+  workspaceId: string,
+  closed: readonly ClosableTask[],
+): Promise<Map<string, string[]>> {
+  const result = new Map<string, string[]>();
+  const stageTasks = closed.filter((task) => task.jobVersionId);
+  if (stageTasks.length === 0) return result;
+  const summary = await undone(db, () =>
+    seedRecoverablePipelineTasks(seedClient(db), {
+      selectOnly: true,
+      includeRoutingDeferred: true,
+      taskTypes: [...CLOSURE_STAGE_TASK_TYPES] as PipelineStageTaskType[],
+    }),
+  );
+  const selected = new Set<string>();
+  for (const candidate of summary.selectedCandidates ?? []) {
+    const version = typeof candidate.payload.job_version_id === "string" ? candidate.payload.job_version_id : candidate.id;
+    selected.add(`${candidate.taskType}|${version}`);
+  }
+  for (const task of stageTasks) {
+    if (selected.has(`${task.taskType}|${task.jobVersionId}`)) result.set(task.taskId, [task.taskType]);
+  }
+  return result;
+}
+
+/**
+ * Plans, simulates and closes, in the caller's transaction. NOTHING is committed here: the caller commits (apply, only when
+ * `risenChecks` and `reselectedTaskIds` are empty, see `applyBlockedTaskClosure`) or always rolls back (the dry run, which is
+ * this same run read out, so what it reports is what an apply would do).
+ *
+ * 1. Every closable task is locked (FOR UPDATE) and the plan is made again; a task no longer blocked, or no longer in the group it
+ *    was planned in, is skipped and reported.
+ * 2. Trial (undone): all of them are closed, every zero check and the ranking integrity are measured, and the seeds are read
+ *    (select only). A task whose version a seed would select again is excluded (SEED_WOULD_REOPEN): the closure would not last.
+ * 3. If a check rose in the trial, each task is closed ALONE (undone) and measured; one that raises a check by itself is excluded
+ *    (CLOSURE_WOULD_RAISE_CHECK). This is a measurement, not a copy of a rule, so it follows the checks as they change.
+ * 4. The cap is applied to what is left, each group is closed alone (undone) to say which checks it would raise, and the rest is
+ *    closed for real. Checks and seeds are read once more: a residual rise is reported (and refused by apply).
+ */
+export async function runBlockedTaskClosure(
+  db: ClosureDb,
+  workspaceId: string,
+  options: ClosureOptions,
+): Promise<ClosureResult> {
+  const maxTasks = options.maxTasks ?? DEFAULT_MAX_CLOSURES;
+  if (!Number.isInteger(maxTasks) || maxTasks < 1) throw new Error("maxTasks must be a positive integer.");
+  const before = await measure(db, workspaceId);
+  const everything = await planBlockedTaskClosure(db, workspaceId, { maxTasks: ALL_TASKS, readSourceUrls: options.readSourceUrls });
+  const locked = new Set(await lockBlockedPipelineTasks(db, workspaceId, everything.selected.map((task) => task.taskId)));
+  // The selection again, now that the rows cannot change: only a task still in the group it was planned in is closed.
+  const fresh = await planBlockedTaskClosure(db, workspaceId, { maxTasks: ALL_TASKS, readSourceUrls: options.readSourceUrls });
+  const groupNow = new Map(fresh.selected.map((task) => [task.taskId, task.group]));
+  const candidates = everything.selected.filter((task) => locked.has(task.taskId) && groupNow.get(task.taskId) === task.group);
+  const candidateIds = new Set(candidates.map((task) => task.taskId));
+  const skippedTaskIds = everything.selected.map((task) => task.taskId).filter((id) => !candidateIds.has(id));
+
+  const excluded = new Map<string, ExcludedTask>();
+  // Trial 1: everything at once.
+  const trial = await undone(db, async () => {
+    await closeTasks(db, workspaceId, candidates);
+    const after = await measure(db, workspaceId);
+    return { risen: risenChecks(before, after), reselected: await reselectedBySeeds(db, workspaceId, candidates) };
+  });
+  // Trial 2 (only when something rose): each task alone, to name the ones that raise a check by themselves.
+  if (trial.risen.length > 0) {
+    for (const task of candidates) {
+      const alone = await undone(db, async () => {
+        await closeTasks(db, workspaceId, [task]);
+        return risenChecks(before, await measure(db, workspaceId));
+      });
+      if (alone.length > 0) excluded.set(task.taskId, { task, reason: CLOSURE_WOULD_RAISE_CHECK, checks: alone, seeds: [] });
+    }
+  }
+  for (const task of candidates) {
+    const seeds = trial.reselected.get(task.taskId);
+    if (seeds && !excluded.has(task.taskId)) excluded.set(task.taskId, { task, reason: SEED_WOULD_REOPEN, checks: [], seeds });
+  }
+
+  const keep = candidates.filter((task) => !excluded.has(task.taskId));
+  const final = keep.slice(0, maxTasks);
+  const groupEffects = {} as Record<ClosureGroup, GroupEffect>;
+  for (const group of CLOSURE_GROUPS) {
+    const ofGroup = final.filter((task) => task.group === group);
+    const risen = ofGroup.length === 0
+      ? []
+      : await undone(db, async () => {
+        await closeTasks(db, workspaceId, ofGroup);
+        return risenChecks(before, await measure(db, workspaceId));
+      });
+    groupEffects[group] = { wouldClose: ofGroup.length, risen };
+  }
+
+  const closedTaskIds = await closeTasks(db, workspaceId, final);
   const closed = new Set(closedTaskIds);
-  const skippedTaskIds = plan.selected.map((task) => task.taskId).filter((id) => !closed.has(id));
-  const after = await runZeroChecks(asQueryable(db), workspaceId, { phase: "post" });
-  const rankingAfter = JSON.stringify(await reportRankingIntegrity(asQueryable(db), workspaceId));
-  const totalsBefore = totalsOf(before);
-  const totalsAfter = totalsOf(after);
-  const worse = risenChecks(before, after, rankingBefore, rankingAfter);
-  if (worse.length > 0) throw new ClosureRegressionError(worse);
+  const after = await measure(db, workspaceId);
+  const residualReselected = await reselectedBySeeds(db, workspaceId, final.filter((task) => closed.has(task.taskId)));
+  const totalsBefore = totalsOf(before.checks);
+  const totalsAfter = totalsOf(after.checks);
+
+  const closableByGroup = Object.fromEntries(CLOSURE_GROUPS.map((group) => [group, 0])) as Record<ClosureGroup, number>;
+  for (const task of keep) closableByGroup[task.group] += 1;
+  const excludedAsUnclassified: UnclassifiedTask[] = [...excluded.values()].map(({ task, reason, checks, seeds }) => ({
+    taskId: task.taskId,
+    taskType: task.taskType,
+    canonicalJobId: task.canonicalJobId,
+    waitsOn: task.waitsOn,
+    reason,
+    detail: reason === CLOSURE_WOULD_RAISE_CHECK ? `would raise ${checks.join(", ")}` : `seeds ${seeds.join(", ")} would select its version again`,
+  }));
+  const plan: ClosurePlan = {
+    ...everything,
+    closableByGroup,
+    selected: final,
+    truncated: keep.length - final.length,
+    maxTasks,
+    unclassified: [...everything.unclassified, ...excludedAsUnclassified].sort((a, b) => (a.taskId < b.taskId ? -1 : 1)),
+  };
   return {
     plan,
     closedTaskIds,
     skippedTaskIds,
-    checkCountBefore: totalsBefore.blocked_task_on_decided_job ?? 0,
-    checkCountAfter: totalsAfter.blocked_task_on_decided_job ?? 0,
+    excluded: [...excluded.values()],
+    groupEffects,
+    risenChecks: risenChecks(before, after),
+    reselectedTaskIds: [...residualReselected.keys()],
+    checkCountBefore: totalsBefore[TARGET_CHECK] ?? 0,
+    checkCountAfter: totalsAfter[TARGET_CHECK] ?? 0,
     totalsBefore,
     totalsAfter,
   };
 }
+
+/**
+ * Closes for real: `runBlockedTaskClosure`, then a refusal when anything is left over after the closure (a check that rose, or
+ * a closed task whose version a seed would still select). Call it inside ONE transaction that is committed only when it
+ * returns; a refusal throws, so the caller's transaction rolls back and nothing is written. A task that would raise a check
+ * ALONE, or that a seed would reopen, has already been left out, so a refusal means an interaction between tasks or a change
+ * since the simulation.
+ */
+export async function applyBlockedTaskClosure(
+  db: ClosureDb,
+  workspaceId: string,
+  options: ClosureOptions,
+): Promise<ClosureResult> {
+  const result = await runBlockedTaskClosure(db, workspaceId, options);
+  const refusals = [...result.risenChecks, ...(result.reselectedTaskIds.length > 0 ? ["seed_would_reopen_closed_task"] : [])];
+  if (refusals.length > 0) throw new ClosureRegressionError(refusals);
+  return result;
+}
+
+/**
+ * The dry run: the same run as `applyBlockedTaskClosure` (lock, plan again, close, measure, read the seeds), meant for a
+ * transaction that is ALWAYS rolled back by its caller (`withTransactionSession(..., commit = false)`). It never refuses on a
+ * residual rise: it returns it, so the report can say what would happen.
+ */
+export const simulateBlockedTaskClosure = runBlockedTaskClosure;

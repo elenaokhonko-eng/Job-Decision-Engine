@@ -142,7 +142,12 @@ async function reopenBlockedOrSupersededTasks(client: QueryClient, workspaceId: 
           claimed_by = NULL,
           -- Skipping a lead is not a failed attempt, however often the job turns into one.
           attempt_count = CASE WHEN repair_action IN ('${JOB_IS_LEAD_NO_OP_REPAIR_ACTION}', '${CLOSING_DATE_PASSED_NO_OP_REPAIR_ACTION}') THEN 0 ELSE attempt_count END,
-          last_error = NULL,
+          -- A reopened operator closure keeps its "CLOSED_BY <actor> reason=<code> at=<time>; was: ..." note (and the error it
+          -- had) in last_error, so the audit trail of who closed the row and why survives the reopen.
+          last_error = CASE WHEN status = 'COMPLETED' AND blocked_reason LIKE 'CLOSED_BY %'
+                            THEN 'REOPENED_AFTER_CLOSURE: ' || LEFT(blocked_reason, 700)
+                                 || CASE WHEN last_error IS NULL THEN '' ELSE ' | previous last_error: ' || LEFT(last_error, 300) END
+                            ELSE NULL END,
           blocked_on = NULL,
           blocked_reason = NULL,
           repair_action = NULL,

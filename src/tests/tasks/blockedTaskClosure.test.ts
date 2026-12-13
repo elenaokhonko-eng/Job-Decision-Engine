@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { formatPlan, parseArguments, parseMaxTasks } from "../../app/staleBlockedTaskClosure/run.js";
+import { DRY_RUN_FIRST_LINE, formatPlan, parseArguments, parseMaxTasks } from "../../app/staleBlockedTaskClosure/run.js";
 import { classifyBlockedTask, classifyHost, type ClosurePlan } from "../../tasks/blockedTaskClosure.js";
 import { DESIGNED_COMPLETION_REPAIR_ACTION_PREFIXES } from "../../tasks/designedNoOps.js";
 import type { BlockedTaskOnDecidedJobRow } from "../../tasks/integrityZeroChecks.js";
@@ -107,7 +107,7 @@ describe("command arguments and report", () => {
       checkCount: 3,
       closableByGroup: { REPLACED_VERSION: 0, FETCH_NOT_NEEDED: 2, CONTENT_WAIT_ON_DECIDED_JOB: 0 },
       selected: [
-        { taskId: fullTask, taskType: "FETCH_JOB_CONTENT", canonicalJobId: fullJob, group: "FETCH_NOT_NEEDED", repairAction: "FETCH_NOT_NEEDED_JOB_DECIDED", host: { host: "careers.example.test", linkedIn: false } },
+        { taskId: fullTask, taskType: "FETCH_JOB_CONTENT", canonicalJobId: fullJob, group: "FETCH_NOT_NEEDED", repairAction: "FETCH_NOT_NEEDED_JOB_DECIDED", waitsOn: "NONE", jobVersionId: null, host: { host: "careers.example.test", linkedIn: false } },
       ],
       truncated: 1, maxTasks: 1, unclassified: [{ taskId: fullTask, taskType: "ROUTE_LANE", canonicalJobId: null, waitsOn: "X", reason: "NO_ROW" }], cutoffWaits: 0,
     };
@@ -117,5 +117,24 @@ describe("command arguments and report", () => {
     expect(text).toContain("TRUNCATED: 1 more closable task(s)");
     expect(text).not.toContain(fullTask);
     expect(text).not.toContain(fullJob);
+  });
+
+  it("prints per group what would close and which checks it would raise, and the dry run's first line says it is simulated", () => {
+    const plan: ClosurePlan = {
+      checkCount: 3,
+      closableByGroup: { REPLACED_VERSION: 1, FETCH_NOT_NEEDED: 0, CONTENT_WAIT_ON_DECIDED_JOB: 0 },
+      selected: [],
+      truncated: 0, maxTasks: 5, cutoffWaits: 0,
+      unclassified: [{ taskId: "99999999-0000-0000-0000-000000000000", taskType: "ROUTE_LANE", canonicalJobId: null, waitsOn: "JOB_CONTENT", reason: "SEED_WOULD_REOPEN", detail: "seeds ROUTE_LANE would select its version again" }],
+    };
+    const text = formatPlan(plan, {
+      REPLACED_VERSION: { wouldClose: 4, risen: [] },
+      FETCH_NOT_NEEDED: { wouldClose: 0, risen: [] },
+      CONTENT_WAIT_ON_DECIDED_JOB: { wouldClose: 2, risen: ["stage_result_older_than_rule_version", "ranking_integrity"] },
+    }).join("\n");
+    expect(text).toContain("group REPLACED_VERSION reason=SUPERSEDED_BY_REPLACED_VERSION: would close 4, would cause risen checks: none");
+    expect(text).toContain("would close 2, would cause risen checks: stage_result_older_than_rule_version, ranking_integrity");
+    expect(text).toContain("reason=SEED_WOULD_REOPEN (seeds ROUTE_LANE would select its version again)");
+    expect(DRY_RUN_FIRST_LINE).toMatch(/^DRY RUN = SIMULATED APPLY: .*ALWAYS rolled back; nothing is written/);
   });
 });

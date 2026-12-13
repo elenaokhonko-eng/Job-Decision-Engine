@@ -7,8 +7,11 @@
  * The target is chosen exactly as the migration command and the other repair commands do (src/db/migrationTarget.ts through
  * chooseDatabase of src/app/embeddingSpaceDeactivation): --target replay|production; the connection must report the expected
  * branch before anything is read; production also needs --confirm-production, --expect-branch and --confirm-workspace=<uuid>.
- * Dry run by default, in a READ ONLY transaction. --apply needs --confirm-workspace (which must equal the resolved workspace)
- * and writes in one transaction, committed only when no other zero check went up. Closing makes no request to any host.
+ * Dry run by default: a SIMULATED apply (lock, plan again, close, measure every zero check and the ranking integrity, read what
+ * the seeds would select) in a transaction that is always rolled back (`withTransactionSession(..., commit = false)`), so
+ * the database is unchanged; the first line of the output says so. --apply needs --confirm-workspace (which must equal the
+ * resolved workspace) and runs the same closure in one transaction, committed only when no other zero check went up and no seed
+ * would undo a closure. Closing makes no request to any host.
  */
 import { chooseDatabase } from "../embeddingSpaceDeactivation/run.js";
 import {
@@ -18,7 +21,8 @@ import {
   type ConnectedIdentity,
 } from "../../db/migrationTarget.js";
 import { pgConnectionConfig } from "../../db/pgSsl.js";
-import { withReadOnlySession, withTransactionSession, type SessionQueryable } from "../../platform/persistence/index.js";
+import { withTransactionSession, type SessionQueryable } from "../../platform/persistence/index.js";
+import { selectObservationSourceUrls } from "../../platform/persistence/sourcing/index.js";
 import { requireApprovedReplayTarget } from "../../reporting/replayGuard.js";
 import {
   CLOSURE_GROUPS,
@@ -26,9 +30,11 @@ import {
   ClosureRegressionError,
   DEFAULT_MAX_CLOSURES,
   applyBlockedTaskClosure,
-  planBlockedTaskClosure,
+  simulateBlockedTaskClosure,
   type ClosurePlan,
   type ClosureResult,
+  type GroupEffect,
+  type ClosureGroup,
 } from "../../tasks/blockedTaskClosure.js";
 import { resolveWorkspaceContext } from "../../workspace/context.js";
 
@@ -94,12 +100,21 @@ export function parseMaxTasks(value: string | null): number {
 
 const short = (id: string | null): string => (id ? id.slice(0, 8) : "none");
 
-export function formatPlan(plan: ClosurePlan): string[] {
+/** First line of a dry run's output. */
+export const DRY_RUN_FIRST_LINE =
+  "DRY RUN = SIMULATED APPLY: the closure runs inside a transaction that is ALWAYS rolled back; nothing is written and the database is unchanged.";
+
+export function formatPlan(plan: ClosurePlan, effects?: Readonly<Record<ClosureGroup, GroupEffect>>): string[] {
   const lines = [`check blocked_task_on_decided_job: ${plan.checkCount}`];
   const nonLinkedInHosts = new Set<string>();
   for (const group of CLOSURE_GROUPS) {
     const tasks = plan.selected.filter((task) => task.group === group);
-    lines.push(`group ${group} reason=${CLOSURE_REPAIR_ACTION[group]}: ${plan.closableByGroup[group]} closable, ${tasks.length} in this run`);
+    const effect = effects?.[group];
+    lines.push(
+      effect
+        ? `group ${group} reason=${CLOSURE_REPAIR_ACTION[group]}: would close ${effect.wouldClose}, would cause risen checks: ${effect.risen.length === 0 ? "none" : effect.risen.join(", ")}`
+        : `group ${group} reason=${CLOSURE_REPAIR_ACTION[group]}: ${plan.closableByGroup[group]} closable, ${tasks.length} in this run`,
+    );
     const types = new Map<string, number>();
     for (const task of tasks) types.set(task.taskType, (types.get(task.taskType) ?? 0) + 1);
     if (types.size > 0) lines.push(`  task types: ${[...types].map(([type, count]) => `${type}=${count}`).join(", ")}`);
@@ -118,18 +133,27 @@ export function formatPlan(plan: ClosurePlan): string[] {
   if (plan.truncated > 0) lines.push(`TRUNCATED: ${plan.truncated} more closable task(s) not in this run (--max-tasks=${plan.maxTasks}); run again after --apply.`);
   lines.push(`unclassified (counted by the check, fit no group, never closed): ${plan.unclassified.length}`);
   for (const task of plan.unclassified) {
-    lines.push(`  task=${short(task.taskId)} job=${short(task.canonicalJobId)} type=${task.taskType} waits_on=${task.waitsOn} reason=${task.reason}`);
+    lines.push(`  task=${short(task.taskId)} job=${short(task.canonicalJobId)} type=${task.taskType} waits_on=${task.waitsOn} reason=${task.reason}${task.detail ? ` (${task.detail})` : ""}`);
   }
   lines.push(`ai_score_cutoff_wait (reported by the check, not counted, never closed): ${plan.cutoffWaits}`);
   return lines;
 }
 
-export function formatResult(result: ClosureResult): string[] {
+/** The report of a run, for a dry run (`simulated`) and for an apply alike: the same facts, in the same order. */
+export function formatResult(result: ClosureResult, simulated = false): string[] {
   const raised = Object.entries(result.totalsAfter).filter(([, total]) => total > 0).map(([name, total]) => `${name}=${total}`);
+  const verb = simulated ? "would close" : "closed";
+  const raising = result.excluded.filter((entry) => entry.reason === "CLOSURE_WOULD_RAISE_CHECK");
+  const reopening = result.excluded.filter((entry) => entry.reason === "SEED_WOULD_REOPEN");
+  const ids = (entries: typeof result.excluded) => entries.map((entry) => short(entry.task.taskId)).join(", ");
   return [
-    `closed ${result.closedTaskIds.length} task(s) of ${result.plan.selected.length} planned (${result.skippedTaskIds.length} skipped: no longer blocked or no longer in the planned group)`,
-    `check blocked_task_on_decided_job: before ${result.checkCountBefore}, after ${result.checkCountAfter}`,
-    `zero checks above 0 after the closure: ${raised.length === 0 ? "none" : raised.join(", ")}`,
+    `${verb} ${result.closedTaskIds.length} task(s) of ${result.plan.selected.length} planned (${result.skippedTaskIds.length} skipped: no longer blocked or no longer in the planned group)`,
+    `left out up front, closing them would raise a check (CLOSURE_WOULD_RAISE_CHECK): ${raising.length}${raising.length ? ` [${raising.map((entry) => `${short(entry.task.taskId)}: ${entry.checks.join("+")}`).join("; ")}]` : ""}`,
+    `seed re-selection: ${reopening.length} closable task(s) whose version a seed would select again (SEED_WOULD_REOPEN, left out so the closure lasts)${reopening.length ? ` [${ids(reopening)}]` : ""}`,
+    `check blocked_task_on_decided_job: before ${result.checkCountBefore}, ${simulated ? "after (simulated)" : "after"} ${result.checkCountAfter}`,
+    `checks that would rise${simulated ? " (simulated)" : ""}, ranking integrity included: ${result.risenChecks.length === 0 ? "none" : result.risenChecks.join(", ")}`,
+    `seeds that would reopen a closed task: ${result.reselectedTaskIds.length}${result.reselectedTaskIds.length ? ` [${result.reselectedTaskIds.map(short).join(", ")}]` : ""}`,
+    `zero checks above 0 after the closure${simulated ? " (simulated)" : ""}: ${raised.length === 0 ? "none" : raised.join(", ")}`,
   ];
 }
 
@@ -141,6 +165,7 @@ export async function runClosureCommand(
   const lines: string[] = [];
   try {
     const args = parseArguments(argv);
+    if (!args.apply) lines.push(DRY_RUN_FIRST_LINE);
     const maxTasks = parseMaxTasks(args.maxTasks);
     if (args.apply && !args.confirmWorkspace) throw new MigrationTargetError("--apply needs --confirm-workspace=<workspace uuid>.");
     if (args.confirmWorkspace && !UUID.test(args.confirmWorkspace)) throw new MigrationTargetError("--confirm-workspace must be a UUID.");
@@ -180,18 +205,27 @@ export async function runClosureCommand(
       const result = await withTransactionSession(
         connection,
         approve,
-        async (db) => applyBlockedTaskClosure(db, await workspaceOf(db), { maxTasks }),
+        async (db) => applyBlockedTaskClosure(db, await workspaceOf(db), { maxTasks, readSourceUrls: selectObservationSourceUrls }),
         true,
       );
-      lines.push(...formatPlan(result.plan), ...formatResult(result));
+      lines.push(...formatPlan(result.plan, result.groupEffects), ...formatResult(result));
       if (result.plan.truncated > 0 || result.checkCountAfter > 0) {
         lines.push(`${result.checkCountAfter} task(s) are still counted by the check (the cap, or tasks that fit no group); they were left as they are.`);
       }
       return { exitCode: 0, lines };
     }
-    const plan = await withReadOnlySession(connection, approve, async (db) => planBlockedTaskClosure(db, await workspaceOf(db), { maxTasks }));
-    lines.push(...formatPlan(plan));
-    lines.push("Dry run: nothing was written. Add --apply --confirm-workspace=<workspace uuid> to close the tasks listed above.");
+    // `commit` is the constant false: the simulated closure is always rolled back, whatever it returns or throws.
+    const result = await withTransactionSession(
+      connection,
+      approve,
+      async (db) => simulateBlockedTaskClosure(db, await workspaceOf(db), { maxTasks, readSourceUrls: selectObservationSourceUrls }),
+      false,
+    );
+    lines.push(...formatPlan(result.plan, result.groupEffects), ...formatResult(result, true));
+    if (result.risenChecks.length > 0 || result.reselectedTaskIds.length > 0) {
+      lines.push("An apply of this selection would be REFUSED (a check would rise or a seed would reopen a closed task); nothing was written.");
+    }
+    lines.push("Dry run: rolled back, nothing was written. Add --apply --confirm-workspace=<workspace uuid> to close the tasks listed above.");
     return { exitCode: 0, lines };
   } catch (error) {
     lines.push(

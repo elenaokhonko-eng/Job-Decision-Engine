@@ -2,18 +2,20 @@ import crypto from "node:crypto";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-import { runClosureCommand } from "../../app/staleBlockedTaskClosure/run.js";
+import { DRY_RUN_FIRST_LINE, runClosureCommand } from "../../app/staleBlockedTaskClosure/run.js";
 import { isLocalPostgresConnectionString } from "../../db/pgSsl.js";
+import { selectObservationSourceUrls } from "../../platform/persistence/sourcing/index.js";
 import {
   CLOSURE_REPAIR_ACTION,
   ClosureRegressionError,
   applyBlockedTaskClosure,
+  simulateBlockedTaskClosure,
   planBlockedTaskClosure,
 } from "../../tasks/blockedTaskClosure.js";
 import { findTasksCompletedWithoutResult } from "../../tasks/completedWithoutResult.js";
 import { blockedTasksOnDecidedJobs, listBlockedTasksOnDecidedJobs, runZeroChecks } from "../../tasks/integrityZeroChecks.js";
 import { enqueuePipelineTask } from "../../tasks/pipelineTasks.js";
-import { runPipelineStageTaskWorker } from "../../tasks/stageTaskWorker.js";
+import { runPipelineStageTaskWorker, seedRecoverablePipelineTasks } from "../../tasks/stageTaskWorker.js";
 import { openAiWorkForSuite } from "../fixtures/aiWorkSwitch.js";
 import { openPipelineStack, type PipelineStack, type StackJob } from "../fixtures/pipelineStackFixture.js";
 
@@ -115,6 +117,18 @@ async function observationOf(target: StackJob, url: string): Promise<string> {
   );
   expect(rows).toHaveLength(1);
   return rows[0]!.id;
+}
+
+/** A hash and a count of the tables a closure run could touch besides the tasks, so "unchanged" is checked beyond one table. */
+async function fingerprint(): Promise<Record<string, { hash: string | null; rows: string }>> {
+  const out: Record<string, { hash: string | null; rows: string }> = {};
+  for (const table of ["canonical_jobs", "job_versions", "lane_decisions", "raw_job_observations", "match_runs"]) {
+    const [found] = await query<{ hash: string | null; rows: string }>(
+      `SELECT md5(string_agg(t::text, '|' ORDER BY t::text)) AS hash, count(*)::text AS rows FROM ${table} t`,
+    );
+    out[table] = { hash: found!.hash, rows: found!.rows };
+  }
+  return out;
 }
 
 const taskRows = () => query(`SELECT * FROM pipeline_tasks ORDER BY task_key, id`);
@@ -234,7 +248,7 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     expect([...counted].sort()).toEqual([...expected].sort());
     for (const id of Object.values(world.notCounted)) expect(counted).not.toContain(id);
 
-    const plan = await planBlockedTaskClosure(s().db, s().ctx.workspaceId, { maxTasks: 100 });
+    const plan = await planBlockedTaskClosure(s().db, s().ctx.workspaceId, { maxTasks: 100, readSourceUrls: selectObservationSourceUrls });
     expect(plan.checkCount).toBe(expected.length);
     expect(plan.closableByGroup).toEqual({ REPLACED_VERSION: 5, FETCH_NOT_NEEDED: 2, CONTENT_WAIT_ON_DECIDED_JOB: 3 });
     expect(plan.selected.filter((task) => task.group === "REPLACED_VERSION").map((task) => task.taskId).sort()).toEqual([...world.group1].sort());
@@ -254,8 +268,8 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     expect(JSON.stringify(plan)).not.toContain("s3cret");
   });
 
-  it("the plan and a dry run write nothing, in a READ ONLY transaction, and print host and short ids only", async () => {
-    const before = { tasks: await taskRows(), attempts: await attemptRows() };
+  it("the dry run is a simulated apply that is always rolled back: the database is unchanged, and it prints host and short ids only", async () => {
+    const before = { ...(await fingerprint()), tasks: await taskRows(), attempts: await attemptRows() };
     const spy = vi.spyOn(pg.Client.prototype, "query");
     let result: Awaited<ReturnType<typeof command>>;
     let statements: string[];
@@ -265,25 +279,35 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     } finally {
       spy.mockRestore();
     }
-    expect(statements.some((statement) => /^BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY/.test(statement))).toBe(true);
-    expect(statements.some((statement) => /^(INSERT|UPDATE|DELETE)\b/i.test(statement))).toBe(false);
+    // It really simulated: it closed the tasks inside a transaction, and that transaction was rolled back, never committed.
+    expect(statements.some((statement) => /^UPDATE pipeline_tasks task\s+SET status = 'COMPLETED'/.test(statement))).toBe(true);
     expect(statements.some((statement) => /^COMMIT/.test(statement))).toBe(false);
-    expect({ tasks: await taskRows(), attempts: await attemptRows() }).toEqual(before);
+    expect(statements[statements.length - 1]).toBe("ROLLBACK");
+    // Byte-identical: every task row (all columns), the attempts, and a fingerprint of the other tables the run could touch.
+    expect({ ...(await fingerprint()), tasks: await taskRows(), attempts: await attemptRows() }).toEqual(before);
 
+    expect(result.lines.filter((line) => /Refused or failed/.test(line))).toEqual([]);
     expect(result.exitCode).toBe(0);
+    expect(result.lines[0]).toBe(DRY_RUN_FIRST_LINE);
+    expect(result.lines[0]).toMatch(/ALWAYS rolled back; nothing is written/);
     const text = result.lines.join("\n");
     expect(text).toContain("mode=DRY RUN max_tasks=100");
     expect(text).toContain("check blocked_task_on_decided_job: 14");
-    expect(text).toContain("group REPLACED_VERSION reason=SUPERSEDED_BY_REPLACED_VERSION: 5 closable, 5 in this run");
-    expect(text).toContain("group FETCH_NOT_NEEDED reason=FETCH_NOT_NEEDED_JOB_DECIDED: 2 closable, 2 in this run");
-    expect(text).toContain("group CONTENT_WAIT_ON_DECIDED_JOB reason=CONTENT_WAIT_ON_DECIDED_JOB: 3 closable, 3 in this run");
+    expect(text).toContain("group REPLACED_VERSION reason=SUPERSEDED_BY_REPLACED_VERSION: would close 5, would cause risen checks: none");
+    expect(text).toContain("group FETCH_NOT_NEEDED reason=FETCH_NOT_NEEDED_JOB_DECIDED: would close 2, would cause risen checks: none");
+    expect(text).toContain("group CONTENT_WAIT_ON_DECIDED_JOB reason=CONTENT_WAIT_ON_DECIDED_JOB: would close 3, would cause risen checks: none");
+    expect(text).toContain("would close 10 task(s) of 10 planned (0 skipped");
+    expect(text).toContain("left out up front, closing them would raise a check (CLOSURE_WOULD_RAISE_CHECK): 0");
+    expect(text).toContain("seed re-selection: 0 closable task(s) whose version a seed would select again");
+    expect(text).toContain("check blocked_task_on_decided_job: before 14, after (simulated) 4");
+    expect(text).toContain("checks that would rise (simulated), ranking integrity included: none");
     expect(text).toContain("task types: FETCH_JOB_CONTENT=2");
     expect(text).toContain(`task=${world.group2Linkedin.slice(0, 8)} job=${world.jobs.current.canonicalJobId.slice(0, 8)} type=FETCH_JOB_CONTENT host=www.linkedin.com linkedin`);
     expect(text).toContain(`task=${world.group2Employer.slice(0, 8)} job=${world.jobs.employer.canonicalJobId.slice(0, 8)} type=FETCH_JOB_CONTENT host=${EMPLOYER_HOST} NOT-LINKEDIN`);
     expect(text).toContain(`WARNING: fetch tasks on a host that is not LinkedIn: ${EMPLOYER_HOST}`);
     expect(text).toContain("unclassified (counted by the check, fit no group, never closed): 4");
     expect(text).toContain("ai_score_cutoff_wait (reported by the check, not counted, never closed): 1");
-    expect(text).toContain("Dry run: nothing was written.");
+    expect(text).toContain("Dry run: rolled back, nothing was written.");
     // Never a full id, a URL, a query string, a title or an employer name.
     for (const id of [...world.group1, ...world.group3, world.group2Employer]) expect(text).not.toContain(id);
     expect(text).not.toMatch(/s3cret|https?:\/\/|Synthetic Zebra|Telemetry Platform/);
@@ -396,12 +420,18 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
       const again = await enqueuePipelineTask({ taskType: task.task_type, taskKey: task.task_key, payload: task.payload }, s().db, { context: s().ctx });
       expect(again).toMatchObject({ inserted: false, reactivated: true });
     }
-    const after = await query<{ status: string; repair_action: string | null; blocked_on: string | null; completed_at: Date | null }>(
-      `SELECT status, repair_action, blocked_on, completed_at FROM pipeline_tasks WHERE task_key = ANY($1::text[]) ORDER BY task_key`,
+    const after = await query<{ status: string; repair_action: string | null; blocked_on: string | null; completed_at: Date | null; last_error: string | null }>(
+      `SELECT status, repair_action, blocked_on, completed_at, last_error FROM pipeline_tasks WHERE task_key = ANY($1::text[]) ORDER BY task_key`,
       [closed.map((task) => task.task_key)],
     );
     expect(after).toHaveLength(10);
     for (const task of after) expect(task).toMatchObject({ status: "PENDING", repair_action: null, blocked_on: null, completed_at: null });
+    // The note of who closed the row, why and when survives the reopen, with the error it had.
+    for (const task of after) {
+      expect(task.last_error).toMatch(
+        /^REOPENED_AFTER_CLOSURE: CLOSED_BY script:close_stale_blocked_tasks reason=\w+ at=\d{4}-\d{2}-\d{2}T[\d:]+Z; was: waiting \| previous last_error: earlier attempt failed$/,
+      );
+    }
     expect(new Set(closed.map((task) => task.repair_action))).toEqual(
       new Set(["SUPERSEDED_BY_REPLACED_VERSION", "FETCH_NOT_NEEDED_JOB_DECIDED", "CONTENT_WAIT_ON_DECIDED_JOB"]),
     );
@@ -420,34 +450,162 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     }
   });
 
-  it("a closure that would raise another zero check is refused and rolled back", async () => {
-    // A decided UNMATCHED / POLICY_NO_MATCH job with a published embedding and a lane decision from an older router rule. While its
-    // ROUTE_LANE task is blocked on JOB_CONTENT the stale-stage check leaves it alone; once the task is closed the check counts it.
-    const target = await decidedJob("regress");
-    await query(`UPDATE canonical_jobs SET processing_state = 'UNMATCHED', processing_status = 'UNMATCHED', routing_disposition = 'POLICY_NO_MATCH' WHERE id = $1`, [target.canonicalJobId]);
+  /** A decided job in the state the lane router's policy replay selects again: UNMATCHED / POLICY_NO_MATCH with a published embedding. */
+  async function policyNoMatchJob(key: string): Promise<StackJob> {
+    const target = await decidedJob(key);
+    await query(
+      `UPDATE canonical_jobs SET processing_state = 'UNMATCHED', processing_status = 'UNMATCHED', routing_disposition = 'POLICY_NO_MATCH', is_test_fixture = FALSE
+        WHERE id = $1`,
+      [target.canonicalJobId],
+    );
+    return target;
+  }
+
+  /** Points the job's latest lane decision at a copy made under an older router rule; returns the id of the job's current one. */
+  async function withOldRuleLaneDecision(target: StackJob): Promise<{ oldId: string; currentId: string }> {
+    const [current] = await query<{ id: string }>(`SELECT latest_lane_decision_id::text AS id FROM canonical_jobs WHERE id = $1`, [target.canonicalJobId]);
     const copied = await query<{ id: string }>(
       `INSERT INTO lane_decisions (workspace_id, canonical_job_id, job_version_id, decision_hash, schema_version, model_version, lane_snapshot, decision_json)
        SELECT workspace_id, canonical_job_id, job_version_id, 'old-' || gen_random_uuid()::text, schema_version, 'old-rule-0', lane_snapshot, decision_json
-         FROM lane_decisions WHERE job_version_id = $1 ORDER BY created_at DESC LIMIT 1 RETURNING id::text AS id`,
-      [target.jobVersionId],
+         FROM lane_decisions WHERE id = $1 RETURNING id::text AS id`,
+      [current!.id],
     );
-    await query(`UPDATE canonical_jobs SET latest_lane_decision_id = $2 WHERE id = $1`, [target.canonicalJobId, copied[0]!.id]);
-    const taskId = await blockedTask("ROUTE_LANE", "g3-regression", { canonical_job_id: target.canonicalJobId, job_version_id: target.jobVersionId }, "JOB_CONTENT");
+    return { oldId: copied[0]!.id, currentId: current!.id };
+  }
+
+  const statusOf = async (id: string) => (await row(id)).status as string;
+
+  it("a task whose closure raises a check by itself is left out up front (CLOSURE_WOULD_RAISE_CHECK) and the rest closes", async () => {
+    // The culprit: a decided UNMATCHED / POLICY_NO_MATCH job with a published embedding and a lane decision from an older router
+    // rule. While its ROUTE_LANE task is blocked on JOB_CONTENT the stale-stage check leaves it alone; once closed the check counts it.
+    const culpritJob = await policyNoMatchJob("culprit");
+    const { oldId } = await withOldRuleLaneDecision(culpritJob);
+    await query(`UPDATE canonical_jobs SET latest_lane_decision_id = $2 WHERE id = $1`, [culpritJob.canonicalJobId, oldId]);
+    const culprit = await blockedTask("ROUTE_LANE", "x-culprit", { canonical_job_id: culpritJob.canonicalJobId, job_version_id: culpritJob.jobVersionId }, "JOB_CONTENT");
+    // The rest: a stage task blocked on a version its job replaced.
+    const restJob = await decidedJob("rest");
+    const rest = await blockedTask("ROUTE_LANE", "x-rest", { canonical_job_id: restJob.canonicalJobId, job_version_id: await olderVersion(restJob) }, "JOB_CONTENT");
     const staleBefore = (await totals()).stage_result_older_than_rule_version;
-    expect((await planBlockedTaskClosure(s().db, s().ctx.workspaceId)).selected.map((task) => task.taskId)).toContain(taskId);
+    const fingerprintBefore = { ...(await fingerprint()), tasks: await taskRows() };
 
     const client = s().db;
     await client.query("BEGIN");
     try {
-      await expect(applyBlockedTaskClosure(client, s().ctx.workspaceId)).rejects.toThrow(/Refusing: closing these tasks would raise another zero check \(stage_result_older_than_rule_version\)/);
-      // The closing statement did run inside the transaction, and the check really did rise on it.
+      const result = await simulateBlockedTaskClosure(client, s().ctx.workspaceId, { readSourceUrls: selectObservationSourceUrls });
+      expect(result.excluded.map((entry) => [entry.task.taskId, entry.reason, entry.checks])).toEqual([
+        [culprit, "CLOSURE_WOULD_RAISE_CHECK", ["stage_result_older_than_rule_version"]],
+      ]);
+      expect(result.closedTaskIds).toEqual([rest]);
+      expect(result.plan.unclassified.find((task) => task.taskId === culprit)).toMatchObject({
+        reason: "CLOSURE_WOULD_RAISE_CHECK", detail: "would raise stage_result_older_than_rule_version",
+      });
+      // What is left rises nothing, per group and overall, and the check really did not rise in the simulation.
+      expect(result.risenChecks).toEqual([]);
+      for (const group of ["REPLACED_VERSION", "FETCH_NOT_NEEDED", "CONTENT_WAIT_ON_DECIDED_JOB"] as const) expect(result.groupEffects[group].risen).toEqual([]);
+      expect(result.groupEffects.REPLACED_VERSION.wouldClose).toBe(1);
+      expect((await totals()).stage_result_older_than_rule_version).toBe(staleBefore);
+    } finally {
+      await client.query("ROLLBACK");
+    }
+    expect({ ...(await fingerprint()), tasks: await taskRows() }).toEqual(fingerprintBefore);
+
+    // The command's dry run says the same, and the apply closes the rest only.
+    const dry = (await command([])).lines.join("\n");
+    expect(dry).toContain("would cause risen checks: none");
+    expect(dry).toContain(`left out up front, closing them would raise a check (CLOSURE_WOULD_RAISE_CHECK): 1 [${culprit.slice(0, 8)}: stage_result_older_than_rule_version]`);
+    expect(dry).toContain(`reason=CLOSURE_WOULD_RAISE_CHECK (would raise stage_result_older_than_rule_version)`);
+    const applied = await command(["--apply", `--confirm-workspace=${s().ctx.workspaceId}`]);
+    expect(applied.exitCode).toBe(0);
+    expect(await statusOf(rest)).toBe("COMPLETED");
+    expect(await statusOf(culprit)).toBe("BLOCKED_DEPENDENCY");
+    expect((await totals()).stage_result_older_than_rule_version).toBe(staleBefore);
+    await query(`DELETE FROM pipeline_tasks WHERE id = ANY($1::uuid[])`, [[culprit, rest]]);
+    await query(`UPDATE canonical_jobs SET is_test_fixture = TRUE WHERE id = ANY($1::uuid[])`, [[culpritJob.canonicalJobId, restJob.canonicalJobId]]);
+  });
+
+  it("a task whose version a seed would select again is not closed (SEED_WOULD_REOPEN), and the real seed does queue work for it again", async () => {
+    const target = await policyNoMatchJob("seedreopen");
+    const payload = { canonical_job_id: target.canonicalJobId, job_version_id: target.jobVersionId };
+    const task = await blockedTask("ROUTE_LANE", "x-seed", payload, "JOB_CONTENT");
+    const before = await taskRows();
+    const client = s().db;
+    await client.query("BEGIN");
+    try {
+      const result = await simulateBlockedTaskClosure(client, s().ctx.workspaceId, { readSourceUrls: selectObservationSourceUrls });
+      expect(result.excluded.map((entry) => [entry.task.taskId, entry.reason, entry.seeds])).toEqual([[task, "SEED_WOULD_REOPEN", ["ROUTE_LANE"]]]);
+      expect(result.closedTaskIds).toEqual([]);
+      expect(result.plan.unclassified.find((entry) => entry.taskId === task)).toMatchObject({ reason: "SEED_WOULD_REOPEN" });
+      expect(result.reselectedTaskIds).toEqual([]);
+      expect(result.risenChecks).toEqual([]);
+    } finally {
+      await client.query("ROLLBACK");
+    }
+    expect(await taskRows()).toEqual(before);
+    const dry = (await command([])).lines.join("\n");
+    expect(dry).toContain(`seed re-selection: 1 closable task(s) whose version a seed would select again (SEED_WOULD_REOPEN, left out so the closure lasts) [${task.slice(0, 8)}]`);
+    expect(dry).toContain(`task=${task.slice(0, 8)} job=${target.canonicalJobId.slice(0, 8)} type=ROUTE_LANE waits_on=JOB_CONTENT reason=SEED_WOULD_REOPEN`);
+    expect(await statusOf(task)).toBe("BLOCKED_DEPENDENCY");
+
+    // The claim behind the exclusion: closed by hand, the real seed (as the workflow worker runs it) puts the same task back.
+    await client.query("BEGIN");
+    try {
+      await client.query(
+        `UPDATE pipeline_tasks SET status = 'COMPLETED', repair_action = 'CONTENT_WAIT_ON_DECIDED_JOB', completed_at = NOW() WHERE id = $1`,
+        [task],
+      );
+      await seedRecoverablePipelineTasks(client as never, {
+        context: s().ctx, includeRoutingDeferred: true, taskTypes: ["ROUTE_LANE"], jobVersionIds: [target.jobVersionId],
+      });
+      // Work is queued for that very version again (under the seed's own task key or by reopening the closed row): the closure
+      // would not last, the task would block on the content again and the check would count it again.
+      const queued = await query<{ id: string; status: string }>(
+        `SELECT id::text AS id, status FROM pipeline_tasks WHERE task_type = 'ROUTE_LANE' AND payload->>'job_version_id' = $1 AND status = 'PENDING'`,
+        [target.jobVersionId],
+      );
+      expect(queued).toHaveLength(1);
+    } finally {
+      await client.query("ROLLBACK");
+    }
+    expect(await statusOf(task)).toBe("BLOCKED_DEPENDENCY");
+    await query(`DELETE FROM pipeline_tasks WHERE id = $1`, [task]);
+    await query(`UPDATE canonical_jobs SET is_test_fixture = TRUE WHERE id = $1`, [target.canonicalJobId]);
+  });
+
+  it("apply still refuses on any rise, here one that appears only after the closure, and rolls everything back", async () => {
+    const target = await policyNoMatchJob("inject");
+    const { oldId } = await withOldRuleLaneDecision(target);
+    // One closable task, so the closing statement runs; the job itself has no blocked ROUTE_LANE task for its current version.
+    const closable = await blockedTask("ROUTE_LANE", "x-inject", { canonical_job_id: target.canonicalJobId, job_version_id: await olderVersion(target) }, "JOB_CONTENT");
+    const staleBefore = (await totals()).stage_result_older_than_rule_version;
+    const client = s().db;
+    let depth = 0;
+    const db = {
+      query: async (sql: string, params?: unknown[]) => {
+        const text = sql.trim();
+        if (/^SAVEPOINT /.test(text)) depth += 1;
+        const result = await client.query(sql, params);
+        if (/^RELEASE SAVEPOINT /.test(text)) depth -= 1;
+        // Right after the real (not a trial) closing statement, another writer makes the job's lane decision stale.
+        if (depth === 0 && /^UPDATE pipeline_tasks task\s+SET status = 'COMPLETED'/.test(text)) {
+          await client.query(`UPDATE canonical_jobs SET latest_lane_decision_id = $2 WHERE id = $1`, [target.canonicalJobId, oldId]);
+        }
+        return result;
+      },
+    };
+    await client.query("BEGIN");
+    try {
+      await expect(applyBlockedTaskClosure(db, s().ctx.workspaceId, { readSourceUrls: selectObservationSourceUrls })).rejects.toThrow(
+        /Refusing: closing these tasks would raise another zero check or be undone by a seed \(stage_result_older_than_rule_version\); nothing was written\./,
+      );
+      // The check really did rise on the state the apply would have committed.
       expect((await totals()).stage_result_older_than_rule_version).toBeGreaterThan(staleBefore!);
     } finally {
       await client.query("ROLLBACK");
     }
-    expect((await row(taskId)).status).toBe("BLOCKED_DEPENDENCY");
+    expect(await statusOf(closable)).toBe("BLOCKED_DEPENDENCY");
     expect((await totals()).stage_result_older_than_rule_version).toBe(staleBefore);
-    await query(`DELETE FROM pipeline_tasks WHERE id = $1`, [taskId]);
+    await query(`DELETE FROM pipeline_tasks WHERE id = $1`, [closable]);
+    await query(`UPDATE canonical_jobs SET is_test_fixture = TRUE WHERE id = $1`, [target.canonicalJobId]);
   });
 
   it("a task that changed after the plan is skipped and reported, not closed", async () => {
@@ -469,7 +627,7 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     };
     await client.query("BEGIN");
     try {
-      const result = await applyBlockedTaskClosure(db, s().ctx.workspaceId);
+      const result = await applyBlockedTaskClosure(db, s().ctx.workspaceId, { readSourceUrls: selectObservationSourceUrls });
       expect(result.closedTaskIds).toEqual([kept]);
       expect(result.skippedTaskIds).toEqual([woken]);
     } finally {
