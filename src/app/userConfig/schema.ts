@@ -163,7 +163,7 @@ const LaneIntentField = z.unknown().transform((raw, context): z.infer<typeof Lan
 const FORBIDDEN_KEY = /(secret|token|passw(or)?d|credential|api[-_]?key|private[-_]?key|access[-_]?key|bearer|dsn|connection|(^|[-_])key$|(^|[-_])url$)/i;
 const ALLOWED_KEY_PATHS = [/^profile_ref\.profile_key$/, /^roles\.role_types\.\d+\.key$/];
 
-const PLAIN_KEY = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+const PLAIN_KEY = /^(?:[a-z_][a-z0-9_]{0,63}|[A-Z][A-Z0-9_]{0,63})$/;
 
 /** A key name is printed only when it is a plain identifier of at most 64 characters and not named like a secret. */
 export function isPlainKey(key: string): boolean {

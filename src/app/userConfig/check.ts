@@ -63,8 +63,21 @@ export function loadCatalogues(): UserConfigCatalogues {
   };
 }
 
-function render(path: readonly (string | number)[]): string {
-  return path.length === 0 ? "(file)" : path.map((segment) => (typeof segment === "number" ? String(segment) : printableKey(segment))).join(".");
+/** A path with each key name masked unless it is plain; a masked key carries its position among its siblings. */
+function render(path: readonly (string | number)[], document: unknown): string {
+  if (path.length === 0) return "(file)";
+  let current: unknown = document;
+  const parts: string[] = [];
+  for (const segment of path) {
+    if (typeof segment === "number") {
+      parts.push(String(segment));
+    } else {
+      const siblings = current !== null && typeof current === "object" ? Object.keys(current) : [];
+      parts.push(printableKey(segment, siblings.indexOf(segment) + 1 || undefined));
+    }
+    current = current !== null && typeof current === "object" ? (current as Record<string | number, unknown>)[segment] : undefined;
+  }
+  return parts.join(".");
 }
 
 /**
@@ -96,7 +109,7 @@ export function checkUserConfigDocument(document: unknown, catalogues: UserConfi
   const result = buildUserConfigSchema(catalogues).safeParse(document);
   const warnings: string[] = [];
   if (!result.success) {
-    errors.push(...result.error.issues.map((issue) => `${render(issue.path)}: ${describeIssue(issue)}`));
+    errors.push(...result.error.issues.map((issue) => `${render(issue.path, document)}: ${describeIssue(issue)}`));
   } else {
     warnings.push(...workModeWarnings(result.data.work_mode));
   }

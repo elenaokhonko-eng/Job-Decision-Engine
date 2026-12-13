@@ -307,22 +307,46 @@ describe("title rules", () => {
     expect(titleRuleRejects(phrases, "IT Support Analyst")).toBe(true);
     expect(titleRuleRejects(phrases, "Digital Support")).toBe(false);
   });
-  it("refuses a bad pattern, a long pattern, a nested quantifier and a back-reference", () => {
+  it("refuses a bad pattern, a long pattern, a repeated group and a back-reference", () => {
     // The validator judges the pattern as text. These strings are never compiled by the code under test.
     const refused = [
       "(", ")", "[ab", "a)", "*a", "a**", "a+?", "(?=a)", "(?<n>a)", "\\k", "\\u0041", "(a)\\1", "a".repeat(201),
       "(a+)+", "(a|aa)+", "^(a|aa)+$", "(a|a)*", "(.*)*x", "(a*)*", "(a|b){1,50}", "(a+){2,}", "((a|b)c)+", "(a+)*",
-      "a*a*a*a*", "(a|b)+?",
+      "a*a*a*", "(a|b)+?", "(a|b)?", "(a|b){1,3}", "(ab)+", "(?:ab)+", "a{1,11}", "a{2,}", "((a))", "(a(b))",
+      "(a|b|c|d|e|f|g)",
+      "(a)(b)(c)",
     ];
     for (const pattern of refused) expect(regexProblem(pattern), pattern).not.toBeNull();
     const accepted = [
-      "\\b(hardware|firmware)\\s+(engineer|technician)\\b", "^devops\\b", "(a|b)?", "(a|b){1,3}", "(ab)+", "(?:ab)+", "[a-z]+ engineer",
-      "x{2}", "\\bsite reliab\\w+", "a{",
+      "\\b(hardware|firmware)\\s+(engineer|technician)\\b", "^devops\\b", "[a-z]+ engineer", "x{2}", "\\bsite reliab\\w+", "a{",
+      "(a|b|c|d|e|f)", "a{1,10}", "(?:ab|cd)x+", "^a*b+$",
     ];
     for (const pattern of accepted) expect(regexProblem(pattern), pattern).toBeNull();
-    expect(problems([rule({ match: { kind: "REGEX", pattern: "^(a|aa)+$" } })].map((entry) => ({ ...entry, examples: { reject: ["a".repeat(60) + "!"], keep: ["b"] } }))).join("\n")).toContain("match.pattern");
   });
-  it("judges a dangerous pattern at once, whatever the example", () => {
+  it("refuses every pattern that hung an earlier grammar, at once and without compiling it", { timeout: 5000 }, () => {
+    const hanging = [
+      "^(a+){10}b", "^(a{1,10}){1,10}b", "^(a|aa){10}(a|aa){10}(a|aa){10}b", "^(.{0,10}){10}b", "^(a+)+b", "^(a*)*b",
+      "^(a?){10}a{10}", "^(a|aa)+$", "^((a))+b",
+      // exponential: an optional atom repeated n times, then the atom n times
+      "a?".repeat(25) + "a".repeat(25),
+      // slow: a bounded repeat six times then a letter that never matches
+      "a{0,10}".repeat(6) + "b",
+    ];
+    const started = Date.now();
+    for (const pattern of hanging) expect(regexProblem(pattern), pattern.slice(0, 30)).not.toBeNull();
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+  it("runs the most expensive accepted patterns on hostile input in bounded time", { timeout: 10000 }, () => {
+    const worst = ["a*a*b", "a{0,10}a{0,10}b", "(a|aa|aaa|aaaa|aaaaa|aaaaaa)(a|aa|aaa|aaaa|aaaaa|aaaaaa)a*a*b", "(a|a|a|a|a|a)(a|a|a|a|a|a)a*a*b"];
+    const title = "a".repeat(400);
+    for (const pattern of worst) {
+      expect(regexProblem(pattern), pattern).toBeNull();
+      const started = Date.now();
+      expect(titleRuleRejects({ scope: "TITLE", match: { kind: "REGEX", pattern } }, title)).toBe(false);
+      expect(Date.now() - started, pattern).toBeLessThan(3000);
+    }
+  });
+  it("judges a dangerous pattern at once, whatever the example", { timeout: 5000 }, () => {
     const started = Date.now();
     const result = problems([rule({ match: { kind: "REGEX", pattern: "^(a|aa)+$" }, examples: { reject: ["a".repeat(60) + "!"], keep: ["b"] } })]);
     expect(result.join("\n")).toContain("match.pattern");
@@ -440,6 +464,34 @@ describe("keys named like a secret", () => {
     expect(text).toContain("plain_unknown");
     expect(text).toContain("<key");
     expect(text.length).toBeLessThan(5000);
+  });
+});
+
+describe("key names in paths", () => {
+  it("masks a secret-shaped record key in a path, with its position", () => {
+    const document = locations();
+    document.work_mode.work_authorization = { PT: "PERMIT", "api-key-9f3a": "PERMIT", Secret_Token_7: "PERMIT" };
+    const text = errorsOf(document).join("\n");
+    expect(text).toContain("work_mode.work_authorization.<key #2>:");
+    expect(text).toContain("work_mode.work_authorization.<key #3>:");
+    expect(text).not.toMatch(/api-key|9f3a|Secret_Token/);
+    expect(text).not.toContain("work_authorization.PT:");
+  });
+  it("masks a hyphenated secret-shaped top-level key everywhere it could be printed", () => {
+    const document = minimal();
+    document["client-secret-9f3a"] = { nested: 1 };
+    const text = errorsOf(document).join("\n");
+    expect(text).toContain("unknown key (1): <key #1>");
+    expect(text).not.toMatch(/client-secret|9f3a/);
+  });
+  it("echoes a lowercase identifier and masks anything else", () => {
+    const document = minimal();
+    document.work_mode.home_base.some_unknown = 1;
+    document.work_mode.home_base["Mixed Case"] = 1;
+    const text = errorsOf(document).join("\n");
+    expect(text).toContain("some_unknown");
+    expect(text).toContain("<key #");
+    expect(text).not.toContain("Mixed Case");
   });
 });
 
