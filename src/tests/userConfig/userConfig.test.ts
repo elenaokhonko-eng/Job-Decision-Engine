@@ -2,12 +2,15 @@ import fs from "node:fs";
 import path from "node:path";
 import * as yaml from "js-yaml";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 
 import {
   checkUserConfigDocument,
   checkUserConfigText,
   findForbiddenKeyPaths,
   findStrippedKeys,
+  buildUserConfigSchema,
+  OPAQUE_SECTION_SCHEMAS,
   loadCatalogues,
   runUserConfigCheck,
   type UserConfigCatalogues,
@@ -652,8 +655,76 @@ describe("the checker command", () => {
     expect(code).toBe(2);
     expect(err.join("\n")).toBe("The check stopped unexpectedly. Nothing from the file is shown.");
   });
+  it("refuses a cyclic alias with exit 1 and a fixed message", { timeout: 5000 }, () => {
+    const { file, cleanup } = tmp("cycle.yml", "a: &x {b: *x}\n");
+    try {
+      const result = run([file]);
+      expect(result.code).toBe(1);
+      expect(result.err).toMatch(/^error: \(file\): YAML anchors and aliases are not allowed at line \d+, column \d+$/m);
+      expect(result.err).not.toMatch(/RangeError|call stack|\n\s+at /);
+    } finally {
+      cleanup();
+    }
+  });
+  it("refuses an alias bomb quickly with exit 1", { timeout: 5000 }, () => {
+    let text = "l0: &a0 [x, x, x, x, x, x, x, x, x, x]\n";
+    for (let level = 1; level <= 10; level += 1) {
+      text += `l${level}: &a${level} [${Array.from({ length: 10 }, () => `*a${level - 1}`).join(", ")}]\n`;
+    }
+    const { file, cleanup } = tmp("bomb.yml", text);
+    try {
+      const started = Date.now();
+      const result = run([file]);
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(result.code).toBe(1);
+      expect(result.err).toContain("YAML anchors and aliases are not allowed at line");
+    } finally {
+      cleanup();
+    }
+  });
+  it("still reads an anchor that nothing refers to", () => {
+    const result = checkUserConfigText("a: &x 1\n", catalogues);
+    expect(result.errors.join("\n")).not.toContain("aliases");
+  });
   it("opens no database connection", () => {
     const sources = ["src/app/userConfig/check.ts", "src/app/userConfig/schema.ts", "scripts/check_user_config.ts"].map((file) => fs.readFileSync(path.join(ROOT, file), "utf8")).join("\n");
     expect(sources).not.toMatch(/from ["'](pg|dotenv)["']|persistence|db\/|process\.env|DATABASE_URL/);
+  });
+});
+
+describe("record schemas whose keys are a closed set", () => {
+  // The key echo prints a record key when the key schema accepts it (see src/app/userConfig/keys.ts). Every such record
+  // is listed here so that a person reviews it: adding one means its keys become printable in the checker output.
+  const REVIEWED = ["ai_models (enum)", "lane_intent.lane_preferences (enum)", "work_mode.timezone_preference (enum)", "work_mode.work_authorization (refined)"];
+  function closedRecords(schema: z.ZodTypeAny, where: string, found: string[], seen: Set<z.ZodTypeAny>): void {
+    if (seen.has(schema)) return;
+    seen.add(schema);
+    if (schema instanceof z.ZodEffects) return closedRecords(schema._def.schema, where, found, seen);
+    if (schema instanceof z.ZodOptional || schema instanceof z.ZodNullable) return closedRecords(schema.unwrap(), where, found, seen);
+    if (schema instanceof z.ZodDefault) return closedRecords(schema._def.innerType, where, found, seen);
+    if (schema instanceof z.ZodPipeline) return closedRecords(schema._def.out, where, found, seen);
+    if (schema instanceof z.ZodArray) return closedRecords(schema.element, where + "[]", found, seen);
+    if (schema instanceof z.ZodUnion || schema instanceof z.ZodDiscriminatedUnion) {
+      for (const option of schema.options as Iterable<z.ZodTypeAny>) closedRecords(option, where, found, seen);
+      return;
+    }
+    if (schema instanceof z.ZodObject) {
+      for (const [key, child] of Object.entries(schema.shape as Record<string, z.ZodTypeAny>)) closedRecords(child, where === "" ? key : where + "." + key, found, seen);
+      return;
+    }
+    if (schema instanceof z.ZodRecord) {
+      let keys: z.ZodTypeAny = schema.keySchema;
+      const refined = keys instanceof z.ZodEffects;
+      while (keys instanceof z.ZodOptional || keys instanceof z.ZodNullable || keys instanceof z.ZodDefault) keys = keys instanceof z.ZodDefault ? keys._def.innerType : keys.unwrap();
+      if (refined || keys instanceof z.ZodEnum) found.push(where + " (" + (refined ? "refined" : "enum") + ")");
+      closedRecords(schema.valueSchema, where + ".*", found, seen);
+    }
+  }
+  it("lists exactly the reviewed records", () => {
+    const found: string[] = [];
+    const seen = new Set<z.ZodTypeAny>();
+    closedRecords(buildUserConfigSchema(catalogues), "", found, seen);
+    for (const [name, section] of Object.entries(OPAQUE_SECTION_SCHEMAS)) closedRecords(section, name, found, seen);
+    expect(found.sort()).toEqual([...REVIEWED].sort());
   });
 });

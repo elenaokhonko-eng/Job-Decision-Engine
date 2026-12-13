@@ -120,11 +120,14 @@ export function checkUserConfigDocument(document: unknown, catalogues: UserConfi
 export function checkUserConfigText(text: string, catalogues: UserConfigCatalogues): CheckResult {
   let document: unknown;
   try {
-    document = yaml.load(text.replace(/^\uFEFF/, ""), { schema: yaml.JSON_SCHEMA });
+    // maxAliases: 0 is the parser's own switch for refusing every alias, so a cyclic or exploding alias never builds.
+    document = yaml.load(text.replace(/^\uFEFF/, ""), { schema: yaml.JSON_SCHEMA, maxAliases: 0 });
   } catch (error) {
     const mark = (error as { mark?: { line?: number; column?: number } }).mark;
     const where = mark?.line === undefined ? "" : ` at line ${mark.line + 1}, column ${(mark.column ?? 0) + 1}`;
-    return { ok: false, errors: [`(file): the file is not valid YAML${where}`], warnings: [] };
+    const alias = /maxAliases/.test(String((error as { reason?: unknown }).reason ?? ""));
+    const what = alias ? "YAML anchors and aliases are not allowed" : "the file is not valid YAML";
+    return { ok: false, errors: [`(file): ${what}${where}`], warnings: [] };
   }
   return checkUserConfigDocument(document, catalogues);
 }
