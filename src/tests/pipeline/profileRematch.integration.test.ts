@@ -562,13 +562,18 @@ describe.skipIf(skipReal)("profile re-match after the active profile version cha
     expect(bounded.byType.MATCH_PROFILE_EVIDENCE).toEqual({ inserted: 0, existing: 3 });
     expect((await profileMatchReport()).ALL).toMatchObject({ needs_rematch: 3, rematch_task_queued: 3 });
 
-    // A re-match blocked on its job content cannot progress by re-seeding, so it must not take
-    // a bounded seed slot: the next superseded job is selected instead.
+    // A re-match blocked on job content that is still incomplete cannot progress by re-seeding, so it must
+    // not take a bounded seed slot: the next superseded job is selected instead. (Once the content is
+    // complete the seed reopens it: rematchBlockedOnContent.integration.test.ts.)
     const blockedRematchKey = (await tasksFor(jobs.reviewA, "MATCH_PROFILE_EVIDENCE"))[0].task_key;
     await db().query(
       `UPDATE pipeline_tasks SET status = 'BLOCKED_DEPENDENCY', blocked_on = 'JOB_CONTENT'
        WHERE workspace_id = $1 AND task_key = $2`,
       [ctx().workspaceId, blockedRematchKey],
+    );
+    await db().query(
+      `UPDATE canonical_jobs SET description_quality_status = 'INCOMPLETE' WHERE workspace_id = $1 AND id = $2`,
+      [ctx().workspaceId, jobs.reviewA.canonicalJobId],
     );
     try {
       const skipping = await seedRecoverablePipelineTasks(db(), {
@@ -588,6 +593,10 @@ describe.skipIf(skipReal)("profile re-match after the active profile version cha
         `UPDATE pipeline_tasks SET status = 'PENDING', blocked_on = NULL
          WHERE workspace_id = $1 AND task_key = $2`,
         [ctx().workspaceId, blockedRematchKey],
+      );
+      await db().query(
+        `UPDATE canonical_jobs SET description_quality_status = 'COMPLETE' WHERE workspace_id = $1 AND id = $2`,
+        [ctx().workspaceId, jobs.reviewA.canonicalJobId],
       );
     }
   }, 120_000);

@@ -24,6 +24,7 @@ import {
   ROUTABLE_VERIFICATION_SQL,
   currentMatchForVersionSql,
   decisionRequiresMatchSql,
+  rematchBlockedOnIncompleteContentSql,
   supersededProfileMatchSql,
 } from "./stageTaskWorker.js";
 import { ROUTABLE_WORKABILITY_VERIFICATION_CODES, STATES_PAST_GATE } from "../pipeline/verificationRouting.js";
@@ -323,14 +324,17 @@ export async function staleStageResults(db: Queryable, workspaceId: string): Pro
       params: [DETERMINISTIC_EXTRACTOR_VERSION],
     },
     // Exactly the jobs the MATCH_PROFILE_EVIDENCE re-match seed selects: the seed's own predicates
-    // (eligible, routed, PRIORITY/REVIEW/TRACK, unique active profile, complete description with source
-    // content, latest match under another profile or policy version). Not a filter of its own.
+    // (eligible, routed, PRIORITY/REVIEW/TRACK, unique active profile, latest match under another profile
+    // or policy version). The one thing the seed leaves alone besides is a re-match blocked on JOB_CONTENT
+    // while the content is still incomplete (rematchBlockedOnIncompleteContentSql, like the extractor arm);
+    // once the content is complete the seed reopens that re-match, so it is counted and must drain to zero.
     matcher: {
       sql: `SELECT c.id::text AS id
               FROM canonical_jobs c
               JOIN match_runs mr ON mr.workspace_id = c.workspace_id AND mr.id = c.latest_match_run_id
              WHERE c.workspace_id = $1::uuid AND NOT c.is_test_fixture
-               AND ${supersededProfileMatchSql()}`,
+               AND ${supersededProfileMatchSql()}
+               AND NOT ${rematchBlockedOnIncompleteContentSql()}`,
       params: [],
     },
     // Only what a router RULE-version bump reopens in the ROUTE_LANE seed: PREQUALIFIED, routable
