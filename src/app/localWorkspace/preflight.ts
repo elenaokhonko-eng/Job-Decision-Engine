@@ -24,7 +24,7 @@ import {
   safeErrorText,
   type ConnectedIdentity,
 } from "../../db/migrationTarget.js";
-import { redirectingQueryKey } from "../../db/connectionRedirect.js";
+import { isStrictlyLocalHostname, redirectingQueryKey } from "../../db/connectionRedirect.js";
 import { pgConnectionConfig } from "../../db/pgSsl.js";
 import { withReadOnlySession, type SessionQueryable } from "../../platform/persistence/index.js";
 import {
@@ -94,11 +94,7 @@ export function assertNoStreamlitSecretsFile(options: Parameters<typeof findStre
   }
 }
 
-/** Loopback host names only; a URL that survived the checks above names the host the driver will use. */
-export function isStrictlyLocalHostname(hostname: string): boolean {
-  const host = hostname.toLowerCase();
-  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
-}
+export { isStrictlyLocalHostname };
 
 export interface WorkspaceDatabaseCheck {
   readonly databaseUrl: string | undefined;
