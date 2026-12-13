@@ -14,11 +14,14 @@
  *    `FETCH_NOT_NEEDED_JOB_DECIDED`.
  * 3. CONTENT_WAIT_ON_DECIDED_JOB: a stage task blocked on JOB_CONTENT for the job's CURRENT version, where the job is UNMATCHED
  *    and its decision needs no match. Any other state is unclassified. `CONTENT_WAIT_ON_DECIDED_JOB`.
+ * 4. JOB_MANUALLY_REMOVED: any blocked task, of any type and any wait, of a job whose state is MANUALLY_REMOVED. DELETE /api/v2/jobs/:id
+ *    closes a job's open tasks itself with this reason (src/app/jobRemoval/); this group closes the ones counted for jobs removed
+ *    before that. `JOB_MANUALLY_REMOVED`. Unlike the three codes above it is NOT reopenable (a removal is the owner's decision).
  *
  * Selection reads the rows of the check itself (`listBlockedTasksOnDecidedJobs`), so plan and check cannot drift; the AI score
  * cut-off wait is left out exactly as the check leaves it out. A row the check counts that fits no group is reported as
  * unclassified and never closed. Closing keeps the row, its blocked_on, last_error and attempt history, sets COMPLETED with the
- * reason as repair_action, and records who closed it, why and when in blocked_reason (ending with the reason it had). The three
+ * reason as repair_action, and records who closed it, why and when in blocked_reason (ending with the reason it had). The first three
  * codes are REOPENABLE like SUPERSEDED_BY_GATE_OUTCOME (`pipelineTasks.ts`): `enqueuePipelineTask` and the seeds reopen the row
  * when the same task key is needed again (a replaced version that becomes latest again, content evidence arriving on the same
  * version), so a closure never suppresses future needed work. A reopened task that blocks again is counted by the check again.
@@ -34,6 +37,7 @@ import { isLinkedInHostname } from "../platform/security/index.js";
 import {
   CONTENT_WAIT_ON_DECIDED_JOB,
   FETCH_NOT_NEEDED_JOB_DECIDED,
+  JOB_MANUALLY_REMOVED,
   SUPERSEDED_BY_REPLACED_VERSION,
 } from "./designedNoOps.js";
 import {
@@ -50,13 +54,14 @@ export interface ClosureDb {
 type Queryable = Pick<pg.PoolClient, "query">;
 const asQueryable = (db: ClosureDb): Queryable => db as unknown as Queryable;
 
-export const CLOSURE_GROUPS = ["REPLACED_VERSION", "FETCH_NOT_NEEDED", "CONTENT_WAIT_ON_DECIDED_JOB"] as const;
+export const CLOSURE_GROUPS = ["REPLACED_VERSION", "FETCH_NOT_NEEDED", "CONTENT_WAIT_ON_DECIDED_JOB", "JOB_MANUALLY_REMOVED"] as const;
 export type ClosureGroup = (typeof CLOSURE_GROUPS)[number];
 
 export const CLOSURE_REPAIR_ACTION: Readonly<Record<ClosureGroup, string>> = {
   REPLACED_VERSION: SUPERSEDED_BY_REPLACED_VERSION,
   FETCH_NOT_NEEDED: FETCH_NOT_NEEDED_JOB_DECIDED,
   CONTENT_WAIT_ON_DECIDED_JOB,
+  JOB_MANUALLY_REMOVED,
 };
 
 /** The stage tasks groups 1 and 3 cover. Any other type the check counts is reported as unclassified. */
@@ -134,6 +139,8 @@ export function classifyBlockedTask(rows: readonly BlockedTaskOnDecidedJobRow[])
   const first = rows[0];
   if (!first) return { unclassified: "NO_ROW" };
   if (new Set(rows.map((row) => row.canonicalJobId)).size !== 1) return { unclassified: "BELONGS_TO_MORE_THAN_ONE_JOB" };
+  // The owner removed the job: whatever the task is and whatever it waits on, it will never be needed. Checked before the stage rules.
+  if (first.processingState === "MANUALLY_REMOVED") return { group: "JOB_MANUALLY_REMOVED" };
   if (first.taskType === "FETCH_JOB_CONTENT") {
     if (first.blockedOnEmpty && first.observationId && rows.some((row) => row.ownership === "OBSERVATION")) {
       // Without complete content the task's failure is what keeps snippet expiry from archiving the job: leave it blocked.

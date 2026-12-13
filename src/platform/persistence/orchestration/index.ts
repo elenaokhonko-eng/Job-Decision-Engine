@@ -131,3 +131,52 @@ export async function closeBlockedPipelineTasks(
   );
   return rows.map((row) => row.id as string);
 }
+
+/** What identifies a job's tasks in their payloads: the job itself, its versions and the observations of those versions. */
+export interface TaskOwnerIds {
+  canonicalJobId: string;
+  jobVersionIds: readonly string[];
+  observationIds: readonly string[];
+}
+
+/** The statuses of a task that is still open and not held by a worker: closing one cannot race a lease. */
+export const CLOSABLE_OPEN_TASK_STATUSES = ["PENDING", "RETRY_WAIT", "BLOCKED_DEPENDENCY"] as const;
+
+/**
+ * Closes every open task of one job as COMPLETED with a recorded reason, in one statement, in the caller's transaction. A task belongs
+ * to the job through its payload `canonical_job_id`, `job_version_id` or `observation_id`; the caller reads the version and
+ * observation ids from their owners (this repository reads no table it does not own). Only PENDING, RETRY_WAIT and
+ * BLOCKED_DEPENDENCY rows are closed: a RUNNING task is held by a worker whose stage handler records the removal itself, and a
+ * DEAD_LETTER or COMPLETED one is already out of the queue. The row stays with its `blocked_on`, `last_error`, `attempt_count`,
+ * payload and attempt rows; `blocked_reason` records who closed it, why, when and from which status
+ * (`CLOSED_BY <actor> reason=<code> at=<time> from=<status>; was: <old reason>`). Returns the ids closed.
+ */
+export async function closeOpenPipelineTasksOfJob(
+  db: PipelineTaskQueryable,
+  workspaceId: string,
+  owners: TaskOwnerIds,
+  repairAction: string,
+  actor: string,
+): Promise<string[]> {
+  const { rows } = await db.query(
+    `UPDATE pipeline_tasks task
+        SET status = 'COMPLETED',
+            repair_action = $5::text,
+            blocked_reason = 'CLOSED_BY ' || $6::text || ' reason=' || $5::text || ' at=' || to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+                             || ' from=' || task.status || '; was: ' || COALESCE(task.blocked_reason, ''),
+            lease_id = NULL,
+            lease_expires_at = NULL,
+            heartbeat_at = NULL,
+            claimed_by = NULL,
+            completed_at = NOW(),
+            updated_at = NOW()
+      WHERE task.workspace_id = $1::uuid
+        AND task.status = ANY($2::text[])
+        AND (task.payload->>'canonical_job_id' = $3::text
+             OR task.payload->>'job_version_id' = ANY($4::text[])
+             OR task.payload->>'observation_id' = ANY($7::text[]))
+      RETURNING task.id::text AS id`,
+    [workspaceId, [...CLOSABLE_OPEN_TASK_STATUSES], owners.canonicalJobId, [...owners.jobVersionIds], repairAction, actor, [...owners.observationIds]],
+  );
+  return rows.map((row) => row.id as string);
+}

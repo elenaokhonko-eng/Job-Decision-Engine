@@ -1231,16 +1231,28 @@ export async function resolveManualRequirementSet(
   return { requirementSetId: activeRequirementSetId, source: 'ACTIVE_RULES_ONLY', quotedRunStatus: await latestQuotedRun(activeRequirementSetId) };
 }
 
+/** A requirement row as the comparison's document rules read it (a structural subset of `StoredRequirementRow`). */
+export interface ManualUsableRequirementRow {
+  requirement_key: string; requirement_type: string; importance: string; requirement_text: string;
+  extractor_type: string; quote_text: string | null;
+}
+
 export interface ManualQuotedRequirementOptions {
   context: WorkspaceContext;
   jobVersionId: string;
+  /**
+   * The requirements the comparison's documents can use for these rows and this posting (the router passes
+   * `documentRequirements`; injected because `src/documents` already depends on `src/pipeline`). The AI step is
+   * requested unless this reaches `AI_FALLBACK_BELOW_ITEMS`.
+   */
+  documentRequirements: (rows: ManualUsableRequirementRow[], descriptionText: string | null) => unknown[];
   /** Test seam; defaults to the quoted requirement provider. */
   quotedExtractor?: RequirementExtractionStageOptions['quotedExtractor'];
 }
 
 export interface ManualQuotedRequirementResult {
   /**
-   * COMPLETED: a manual set now carries a completed AI run (including "rules found enough items").
+   * COMPLETED: a manual set now carries a completed AI run (including "enough usable requirements without AI").
    * FAILED: the provider or the quote validation failed; the failure is an audit row, never a rejection.
    * SKIPPED: nothing to do (the version already has a completed AI run, or has no active set).
    */
@@ -1288,11 +1300,6 @@ export async function runManualQuotedRequirementExtraction(
       return { status: 'SKIPPED', reason: 'NO_ACTIVE_REQUIREMENT_SET', requirementSetId: version?.active_requirement_set_id ?? null, quotedInserted: 0 };
     }
     const resolution = await resolveManualRequirementSet(client, ctx.workspaceId, jobVersionId, version.active_requirement_set_id);
-    if (resolution.source === 'ACTIVE_QUOTED' || (resolution.source === 'MANUAL_QUOTED' && resolution.quotedRunStatus === 'COMPLETED')) {
-      await client.query('COMMIT');
-      return { status: 'SKIPPED', reason: 'ALREADY_EXTRACTED', requirementSetId: resolution.requirementSetId, quotedInserted: 0 };
-    }
-
     const deterministic = extractDeterministicRequirements({
       canonical_job_id: version.canonical_job_id,
       job_version_id: jobVersionId,
@@ -1301,6 +1308,35 @@ export async function runManualQuotedRequirementExtraction(
     const deterministicRequirements = deterministic.requirements.map((req) =>
       JobRequirementSchema.parse({ ...req, extractor_type: 'DETERMINISTIC', extractor_version: DETERMINISTIC_VERSION }),
     );
+    // What the comparison can use without AI: the document requirements the rules and the posting lines give.
+    // Deterministic rows are fixed gating labels that documents never use, so in practice this counts posting lines.
+    const usableWithoutAi = options.documentRequirements(
+      deterministicRequirements.map((req) => ({
+        requirement_key: req.requirement_key, requirement_type: req.requirement_type, importance: req.importance,
+        requirement_text: req.requirement_text, extractor_type: 'DETERMINISTIC', quote_text: null,
+      })),
+      version.description_text,
+    ).length;
+
+    if (resolution.source === 'ACTIVE_QUOTED') {
+      await client.query('COMMIT');
+      return { status: 'SKIPPED', reason: 'ALREADY_EXTRACTED', requirementSetId: resolution.requirementSetId, quotedInserted: 0 };
+    }
+    if (resolution.source === 'MANUAL_QUOTED' && resolution.quotedRunStatus === 'COMPLETED') {
+      // A run recorded as "AI not needed" under the earlier posting-item rule is not done when the set
+      // gives the comparison too few usable requirements; a real COMPLETED AI run always is.
+      const latestModel = (await client.query<{ model: string | null }>(
+        `SELECT model FROM requirement_extraction_runs
+         WHERE workspace_id = $1 AND job_version_id = $2 AND requirement_set_id = $3 AND run_type = 'LLM_QUOTED'
+         ORDER BY started_at DESC, id DESC LIMIT 1`,
+        [ctx.workspaceId, jobVersionId, resolution.requirementSetId],
+      )).rows[0]?.model ?? null;
+      const staleNotNeeded = latestModel === 'AI_NOT_NEEDED' && shouldRequestAiFallback({ postingItemCount: usableWithoutAi });
+      if (!staleNotNeeded) {
+        await client.query('COMMIT');
+        return { status: 'SKIPPED', reason: 'ALREADY_EXTRACTED', requirementSetId: resolution.requirementSetId, quotedInserted: 0 };
+      }
+    }
 
     let requirementSetId: string;
     if (resolution.source === 'MANUAL_QUOTED') {
@@ -1357,9 +1393,13 @@ export async function runManualQuotedRequirementExtraction(
         0, payload ?? null, status === 'COMPLETED' ? new Date() : null],
     )).rows[0].id;
 
-    // Rules first: the AI is asked only when they found too few items in the posting (as in the pipeline).
-    if (!shouldRequestAiFallback({ postingItemCount: deterministic.postingItemCount })) {
-      await insertRun('COMPLETED', 'RULES', 'AI_NOT_NEEDED', { skipped: 'rules_found_enough_items', posting_item_count: deterministic.postingItemCount });
+    // The AI is asked unless the comparison can already use enough requirements without it. This counts
+    // document requirements, not the posting's bullets (the pipeline's own test): documents ignore the
+    // rules' rows, so a posting the rules read as rich can still give them nothing to match.
+    if (!shouldRequestAiFallback({ postingItemCount: usableWithoutAi })) {
+      await insertRun('COMPLETED', 'RULES', 'AI_NOT_NEEDED', {
+        skipped: 'enough_usable_requirements', usable_requirement_count: usableWithoutAi, posting_item_count: deterministic.postingItemCount,
+      });
       await client.query('COMMIT');
       return { status: 'COMPLETED', reason: 'AI_NOT_NEEDED', requirementSetId, quotedInserted: 0 };
     }

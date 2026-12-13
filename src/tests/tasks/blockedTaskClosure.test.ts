@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { DRY_RUN_FIRST_LINE, formatPlan, parseArguments, parseMaxTasks } from "../../app/staleBlockedTaskClosure/run.js";
-import { DryRunWriteEscapeError, classifyBlockedTask, classifyHost, guardDryRun, type ClosurePlan } from "../../tasks/blockedTaskClosure.js";
+import { CLOSURE_REPAIR_ACTION, DryRunWriteEscapeError, classifyBlockedTask, classifyHost, guardDryRun, type ClosurePlan } from "../../tasks/blockedTaskClosure.js";
 import { DESIGNED_COMPLETION_REPAIR_ACTION_PREFIXES } from "../../tasks/designedNoOps.js";
 import type { BlockedTaskOnDecidedJobRow } from "../../tasks/integrityZeroChecks.js";
 
@@ -71,6 +71,24 @@ describe("closure groups", () => {
       .toEqual({ unclassified: "FETCH_TASK_WITH_A_NAMED_WAIT_OR_NO_OBSERVATION" });
   });
 
+  it("group 4: any counted task of a MANUALLY_REMOVED job, whatever its type or wait", () => {
+    const removed = { processingState: "MANUALLY_REMOVED" };
+    // The 94 counted tasks of the incident: 44 ENQUEUE_EXPLANATION plus one each of three stage tasks per job, all BLOCKED_DEPENDENCY.
+    expect(classifyBlockedTask([row({ ...removed, taskType: "ENQUEUE_EXPLANATION", waitsOn: "UNKNOWN", taskJobVersionId: null })]))
+      .toEqual({ group: "JOB_MANUALLY_REMOVED" });
+    for (const taskType of ["EXTRACT_DETERMINISTIC_REQUIREMENTS", "MATCH_PROFILE_EVIDENCE", "ROUTE_LANE", "DECIDE_RECOMMENDATION"]) {
+      expect(classifyBlockedTask([row({ ...removed, taskType, waitsOn: "PROFILE_VERSION_ACTIVE" })])).toEqual({ group: "JOB_MANUALLY_REMOVED" });
+    }
+    // A current version, a replaced version and a decision that needs a match make no difference: the owner removed the job.
+    expect(classifyBlockedTask([row({ ...removed, taskJobVersionId: "v-new", decisionNeedsMatch: true })])).toEqual({ group: "JOB_MANUALLY_REMOVED" });
+    expect(classifyBlockedTask([row({ ...removed, ownership: "JOB", contentComplete: false })])).toEqual({ group: "JOB_MANUALLY_REMOVED" });
+    // A fetch task goes to the group too, with or without an observation (it requests nothing when closed).
+    expect(classifyBlockedTask([row({ ...removed, taskType: "FETCH_JOB_CONTENT", blockedOnEmpty: true, observationId: null })])).toEqual({ group: "JOB_MANUALLY_REMOVED" });
+    // Other states keep their old verdicts, and a task that belongs to two jobs is still refused.
+    expect(classifyBlockedTask([row({ processingState: "HARD_REJECTED", taskJobVersionId: "v-new" })])).toEqual({ unclassified: "CURRENT_VERSION_STATE_NOT_UNMATCHED" });
+    expect(classifyBlockedTask([row(removed), row({ ...removed, canonicalJobId: "job-2" })])).toEqual({ unclassified: "BELONGS_TO_MORE_THAN_ONE_JOB" });
+  });
+
   it("anything else is unclassified, never closed", () => {
     expect(classifyBlockedTask([row({ waitsOn: "PROFILE_VERSION_ACTIVE" })])).toEqual({ unclassified: "NOT_WAITING_FOR_JOB_CONTENT" });
     expect(classifyBlockedTask([row({ taskType: "ENQUEUE_EXPLANATION" })])).toEqual({ unclassified: "TASK_TYPE_NOT_COVERED" });
@@ -79,10 +97,11 @@ describe("closure groups", () => {
     expect(classifyBlockedTask([])).toEqual({ unclassified: "NO_ROW" });
   });
 
-  it("the three reasons are designed completions and no other code is added by accident", () => {
-    for (const code of ["SUPERSEDED_BY_REPLACED_VERSION", "FETCH_NOT_NEEDED_JOB_DECIDED", "CONTENT_WAIT_ON_DECIDED_JOB"]) {
+  it("the four reasons are designed completions and no other code is added by accident", () => {
+    for (const code of ["SUPERSEDED_BY_REPLACED_VERSION", "FETCH_NOT_NEEDED_JOB_DECIDED", "CONTENT_WAIT_ON_DECIDED_JOB", "JOB_MANUALLY_REMOVED"]) {
       expect(DESIGNED_COMPLETION_REPAIR_ACTION_PREFIXES).toContain(code);
     }
+    expect(CLOSURE_REPAIR_ACTION.JOB_MANUALLY_REMOVED).toBe("JOB_MANUALLY_REMOVED");
   });
 });
 
@@ -105,7 +124,7 @@ describe("command arguments and report", () => {
     const fullJob = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     const plan: ClosurePlan = {
       checkCount: 3,
-      closableByGroup: { REPLACED_VERSION: 0, FETCH_NOT_NEEDED: 2, CONTENT_WAIT_ON_DECIDED_JOB: 0 },
+      closableByGroup: { REPLACED_VERSION: 0, FETCH_NOT_NEEDED: 2, CONTENT_WAIT_ON_DECIDED_JOB: 0, JOB_MANUALLY_REMOVED: 0 },
       selected: [
         { taskId: fullTask, taskType: "FETCH_JOB_CONTENT", canonicalJobId: fullJob, group: "FETCH_NOT_NEEDED", repairAction: "FETCH_NOT_NEEDED_JOB_DECIDED", waitsOn: "NONE", jobVersionId: null, host: { host: "careers.example.test", linkedIn: false } },
       ],
@@ -144,7 +163,7 @@ describe("command arguments and report", () => {
   it("prints per group what would close and which checks it would raise, and the dry run's first line says it is simulated", () => {
     const plan: ClosurePlan = {
       checkCount: 3,
-      closableByGroup: { REPLACED_VERSION: 1, FETCH_NOT_NEEDED: 0, CONTENT_WAIT_ON_DECIDED_JOB: 0 },
+      closableByGroup: { REPLACED_VERSION: 1, FETCH_NOT_NEEDED: 0, CONTENT_WAIT_ON_DECIDED_JOB: 0, JOB_MANUALLY_REMOVED: 0 },
       selected: [],
       truncated: 0, maxTasks: 5, cutoffWaits: 0,
       unclassified: [{ taskId: "99999999-0000-0000-0000-000000000000", taskType: "ROUTE_LANE", canonicalJobId: null, waitsOn: "JOB_CONTENT", reason: "SEED_WOULD_REOPEN", detail: "seeds ROUTE_LANE would select its version again" }],
@@ -153,9 +172,11 @@ describe("command arguments and report", () => {
       REPLACED_VERSION: { wouldClose: 4, risen: [] },
       FETCH_NOT_NEEDED: { wouldClose: 0, risen: [] },
       CONTENT_WAIT_ON_DECIDED_JOB: { wouldClose: 2, risen: ["stage_result_older_than_rule_version", "ranking_integrity"] },
+      JOB_MANUALLY_REMOVED: { wouldClose: 3, risen: [] },
     }).join("\n");
     expect(text).toContain("group REPLACED_VERSION reason=SUPERSEDED_BY_REPLACED_VERSION: would close 4, would cause risen checks: none");
     expect(text).toContain("would close 2, would cause risen checks: stage_result_older_than_rule_version, ranking_integrity");
+    expect(text).toContain("group JOB_MANUALLY_REMOVED reason=JOB_MANUALLY_REMOVED: would close 3, would cause risen checks: none");
     expect(text).toContain("reason=SEED_WOULD_REOPEN (seeds ROUTE_LANE would select its version again)");
     expect(DRY_RUN_FIRST_LINE).toMatch(/^DRY RUN = SIMULATED APPLY: .*ALWAYS rolled back; nothing is written/);
   });
