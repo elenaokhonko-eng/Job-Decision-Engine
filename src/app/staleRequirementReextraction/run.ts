@@ -100,6 +100,9 @@ export function validateJobVersions(jobVersions: readonly string[]): string[] {
 }
 
 const short = (id: string | null): string => (id ? id.slice(0, 8) : "none");
+/** A text with every uuid in it cut to 8 characters (the task key holds the version id and the set id). */
+const shortUuids = (text: string | null): string =>
+  text ? text.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, (id) => id.slice(0, 8)) : "none";
 
 /** First line of a dry run's output. */
 export const DRY_RUN_FIRST_LINE =
@@ -112,7 +115,7 @@ export function formatResult(result: ReextractResult, simulated: boolean): strin
     if (outcome.status === "REFUSED") lines.push(`${head} REFUSED ${outcome.refusal}: ${outcome.detail}`);
     else {
       lines.push(`${head} ${outcome.status === "QUEUED" ? (simulated ? "WOULD QUEUE" : "QUEUED") : "ALREADY QUEUED"}: task=${short(outcome.taskId)} status=${outcome.taskStatus ?? "none"}`);
-      lines.push(`  task_key=${outcome.taskKey ?? "none"}`);
+      lines.push(`  task_key=${shortUuids(outcome.taskKey)}`);
     }
   }
   const above = Object.entries(result.zeroChecks.after).filter(([, total]) => total > 0).map(([name, total]) => `${name}=${total}`);
@@ -186,7 +189,8 @@ export async function runReextractCommand(
       );
       lines.push(...formatResult(result, false));
       lines.push(`Committed. Run the pipeline worker (EXTRACT_DETERMINISTIC_REQUIREMENTS) to perform the re-extraction; the post-complete hook queues the re-match.`);
-      return { exitCode: refusedCount(result) > 0 ? 1 : 0, lines };
+      // A refusal without --allow-partial already rolled the run back above; reaching here with one means --allow-partial.
+      return { exitCode: 0, lines };
     }
     // `commit` is the constant false: the simulated run is always rolled back, whatever it returns or throws.
     const result = await withTransactionSession(

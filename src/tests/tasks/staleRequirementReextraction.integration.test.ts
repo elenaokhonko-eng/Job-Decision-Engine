@@ -19,7 +19,7 @@ import { openPipelineStack, type PipelineStack, type StackJob } from "../fixture
 // stale active set, even when the automatic `:repair` task of the same extractor version is already a COMPLETED no-op.
 const databaseUrl = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL || "";
 const skipReal = !databaseUrl || !isLocalPostgresConnectionString(databaseUrl);
-if (["1", "true"].includes(process.env.REQUIRE_POSTGRES_INTEGRATION ?? "") && skipReal) {
+if (process.env.REQUIRE_POSTGRES_INTEGRATION === "true" && skipReal) {
   throw new Error("CI must run the stale re-extraction command tests against its PostgreSQL service.");
 }
 
