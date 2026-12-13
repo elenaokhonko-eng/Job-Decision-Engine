@@ -7,7 +7,7 @@ import { countedAttempts, insertPendingPipelineTasks, selectPipelineTaskStates, 
 import { archivedJobForPipelineTask, pipelineTaskTargetsArchivedJobSql } from "./jobArchiveGuard.js";
 import { DECIDER_VERSION } from "../pipeline/deciderVersion.js";
 import { OUTCOME_CONFLICT_REPAIR_ACTION, deciderReachableSql } from "./seedQueryScope.js";
-import { CONTENT_WAIT_ON_DECIDED_JOB, FETCH_NOT_NEEDED_JOB_DECIDED, SUPERSEDED_BY_REPLACED_VERSION } from "./designedNoOps.js";
+import { CONTENT_WAIT_ON_DECIDED_JOB, FETCH_NOT_NEEDED_JOB_DECIDED, JOB_MANUALLY_REMOVED, SUPERSEDED_BY_REPLACED_VERSION } from "./designedNoOps.js";
 import {
   createTaskIntentV2,
   TaskIntentV2Schema,
@@ -195,6 +195,7 @@ async function reopenUnstampedDeciderReassessments(client: QueryClient, workspac
         AND t.status = 'COMPLETED'
         AND t.task_type = 'DECIDE_RECOMMENDATION'
         AND LEFT(COALESCE(t.payload->>'reassessment_reason', ''), 16) = 'DECIDER_VERSION:'
+        AND COALESCE(t.repair_action, '') <> '${JOB_MANUALLY_REMOVED}'
         AND NOT (COALESCE(t.repair_action, '') = '${OUTCOME_CONFLICT_REPAIR_ACTION}'
                  AND COALESCE(t.payload->'outcome_conflict'->>'decider_version', '') = $3)
         AND NOT EXISTS (

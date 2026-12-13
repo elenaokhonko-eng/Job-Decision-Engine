@@ -43,3 +43,4 @@ export {
   type EvidenceRepairInput,
   type EvidenceRepairReport,
 } from "./handlers/rankingEvidence.js";
+export { listJobTaskOwnerIds, type JobTaskOwnerIds } from "./handlers/taskOwners.js";
