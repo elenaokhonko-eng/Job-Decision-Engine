@@ -71,3 +71,40 @@ export async function insertPendingPipelineTasks(
   );
   return rows.length;
 }
+
+export interface BlockedTaskClosure {
+  taskId: string;
+  /** The recorded reason, stored as `repair_action` (a designed no-op code of src/tasks/designedNoOps.ts). */
+  repairAction: string;
+}
+
+/**
+ * Closes tasks that are still `BLOCKED_DEPENDENCY` as COMPLETED with a recorded reason, in one statement. The row stays: its
+ * `blocked_on`, `blocked_reason`, `last_error`, payload, attempt count and attempt history are kept, so the closure can be
+ * read back. A row that is no longer blocked (a worker woke it meanwhile) is left alone and not returned. Returns the ids closed.
+ */
+export async function closeBlockedPipelineTasks(
+  db: PipelineTaskQueryable,
+  workspaceId: string,
+  closures: readonly BlockedTaskClosure[],
+): Promise<string[]> {
+  if (closures.length === 0) return [];
+  const { rows } = await db.query(
+    `UPDATE pipeline_tasks task
+        SET status = 'COMPLETED',
+            repair_action = closure.repair_action,
+            lease_id = NULL,
+            lease_expires_at = NULL,
+            heartbeat_at = NULL,
+            claimed_by = NULL,
+            completed_at = NOW(),
+            updated_at = NOW()
+       FROM jsonb_to_recordset($2::jsonb) AS closure(task_id uuid, repair_action text)
+      WHERE task.workspace_id = $1::uuid
+        AND task.id = closure.task_id
+        AND task.status = 'BLOCKED_DEPENDENCY'
+      RETURNING task.id::text AS id`,
+    [workspaceId, JSON.stringify(closures.map((closure) => ({ task_id: closure.taskId, repair_action: closure.repairAction })))],
+  );
+  return rows.map((row) => row.id as string);
+}

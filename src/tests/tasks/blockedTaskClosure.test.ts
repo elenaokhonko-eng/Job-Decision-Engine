@@ -1,0 +1,114 @@
+import { describe, expect, it } from "vitest";
+
+import { formatPlan, parseArguments, parseMaxTasks } from "../../app/staleBlockedTaskClosure/run.js";
+import { classifyBlockedTask, classifyHost, type ClosurePlan } from "../../tasks/blockedTaskClosure.js";
+import { DESIGNED_COMPLETION_REPAIR_ACTION_PREFIXES } from "../../tasks/designedNoOps.js";
+import type { BlockedTaskOnDecidedJobRow } from "../../tasks/integrityZeroChecks.js";
+
+const row = (over: Partial<BlockedTaskOnDecidedJobRow> = {}): BlockedTaskOnDecidedJobRow => ({
+  taskId: "t1", taskType: "ROUTE_LANE", waitsOn: "JOB_CONTENT", blockedOnEmpty: false, cutoffWait: false,
+  canonicalJobId: "job-1", ownership: "VERSION", taskJobVersionId: "v-old", observationId: null,
+  latestJobVersionId: "v-new", decisionNeedsMatch: false, ...over,
+});
+
+describe("host classification", () => {
+  it("flags LinkedIn hosts, their subdomains and lnkd.in, and nothing that only looks like them", () => {
+    for (const url of [
+      "https://linkedin.com/jobs/view/1", "https://www.linkedin.com/jobs/view/1?x=1", "https://de.linkedin.com/jobs",
+      "https://LinkedIn.com./jobs", "https://lnkd.in/abc", "http://uk.linkedin.com:8443/x",
+    ]) {
+      expect([url, classifyHost(url).linkedIn]).toEqual([url, true]);
+    }
+    for (const url of [
+      "https://careers.example.test/jobs/1", "https://notlinkedin.com/x", "https://linkedin.com.evil.test/x",
+      "https://evil.test/?u=https://www.linkedin.com/jobs/1", "https://www.linkedin.com@evil.test/x", "https://lnkd.in.evil.test/x",
+    ]) {
+      expect([url, classifyHost(url).linkedIn]).toEqual([url, false]);
+    }
+  });
+
+  it("returns the host only: lower case, no trailing dot, no path, query, credentials or port", () => {
+    expect(classifyHost("https://User:pw@Careers.Example.TEST.:8443/a/b?token=secret#frag")).toEqual({ host: "careers.example.test", linkedIn: false });
+    expect(JSON.stringify(classifyHost("https://careers.example.test/a?token=secret"))).not.toContain("secret");
+  });
+
+  it("gives no host for a missing or unusable value, and still treats it as not LinkedIn", () => {
+    for (const value of [null, undefined, "", "   ", "not a url", "/relative/path", "mailto:someone"]) {
+      const info = classifyHost(value as string | null | undefined);
+      expect(info.linkedIn).toBe(false);
+      if (value !== "mailto:someone") expect(info.host).toBeNull();
+    }
+  });
+});
+
+describe("closure groups", () => {
+  it("group 1: a stage task blocked on content for a version the job replaced", () => {
+    expect(classifyBlockedTask([row()])).toEqual({ group: "REPLACED_VERSION" });
+    expect(classifyBlockedTask([row({ taskType: "PUBLISH_EMBEDDING", waitsOn: "JOB_CONTENT" })])).toEqual({ group: "REPLACED_VERSION" });
+    // The version must be known to belong to the job; a payload id that matched nothing is not enough.
+    expect(classifyBlockedTask([row({ ownership: "JOB" })])).toEqual({ unclassified: "VERSION_NOT_A_VERSION_OF_THE_JOB" });
+  });
+
+  it("group 3: the current version of a job whose decision needs no match", () => {
+    expect(classifyBlockedTask([row({ taskJobVersionId: "v-new" })])).toEqual({ group: "CONTENT_WAIT_ON_DECIDED_JOB" });
+    expect(classifyBlockedTask([row({ taskJobVersionId: "v-new", decisionNeedsMatch: true })]))
+      .toEqual({ unclassified: "CURRENT_VERSION_AND_DECISION_NEEDS_A_MATCH" });
+  });
+
+  it("group 2: a fetch task with no named wait, owned through its observation", () => {
+    const fetch = row({ taskType: "FETCH_JOB_CONTENT", waitsOn: "UNKNOWN", blockedOnEmpty: true, ownership: "OBSERVATION", observationId: "o1", taskJobVersionId: null });
+    expect(classifyBlockedTask([fetch])).toEqual({ group: "FETCH_NOT_NEEDED" });
+    expect(classifyBlockedTask([{ ...fetch, blockedOnEmpty: false, waitsOn: "JOB_CONTENT" }]))
+      .toEqual({ unclassified: "FETCH_TASK_WITH_A_NAMED_WAIT_OR_NO_OBSERVATION" });
+    expect(classifyBlockedTask([{ ...fetch, observationId: null }]))
+      .toEqual({ unclassified: "FETCH_TASK_WITH_A_NAMED_WAIT_OR_NO_OBSERVATION" });
+  });
+
+  it("anything else is unclassified, never closed", () => {
+    expect(classifyBlockedTask([row({ waitsOn: "PROFILE_VERSION_ACTIVE" })])).toEqual({ unclassified: "NOT_WAITING_FOR_JOB_CONTENT" });
+    expect(classifyBlockedTask([row({ taskType: "ENQUEUE_EXPLANATION" })])).toEqual({ unclassified: "TASK_TYPE_NOT_COVERED" });
+    expect(classifyBlockedTask([row({ taskJobVersionId: null })])).toEqual({ unclassified: "NO_JOB_VERSION_IN_PAYLOAD" });
+    expect(classifyBlockedTask([row(), row({ canonicalJobId: "job-2" })])).toEqual({ unclassified: "BELONGS_TO_MORE_THAN_ONE_JOB" });
+    expect(classifyBlockedTask([])).toEqual({ unclassified: "NO_ROW" });
+  });
+
+  it("the three reasons are designed completions and no other code is added by accident", () => {
+    for (const code of ["SUPERSEDED_BY_REPLACED_VERSION", "FETCH_NOT_NEEDED_JOB_DECIDED", "CONTENT_WAIT_ON_DECIDED_JOB"]) {
+      expect(DESIGNED_COMPLETION_REPAIR_ACTION_PREFIXES).toContain(code);
+    }
+  });
+});
+
+describe("command arguments and report", () => {
+  it("parses the options, refuses unknown, empty and repeated ones, and does not echo them", () => {
+    expect(parseArguments(["--target", "replay", "--max-tasks=5", "--apply", "--confirm-workspace=abc"])).toMatchObject({
+      target: "replay", maxTasks: "5", apply: true, confirmWorkspace: "abc", confirmProduction: false,
+    });
+    for (const bad of [["--nope"], ["--target="], ["--apply", "--apply"], ["postgres://user:pw@host/db"]]) {
+      expect(() => parseArguments(bad)).toThrow(/An argument is not a known option, is empty or is given twice\./);
+      try { parseArguments(bad); } catch (error) { expect(String((error as Error).message)).not.toContain("pw@host"); }
+    }
+    expect(parseMaxTasks(null)).toBe(100);
+    expect(parseMaxTasks("7")).toBe(7);
+    for (const bad of ["0", "-1", "1.5", "abc", "1000000"]) expect(() => parseMaxTasks(bad)).toThrow(/--max-tasks/);
+  });
+
+  it("prints short ids and the host only, flags a host that is not LinkedIn, and reports truncation", () => {
+    const fullTask = "11111111-2222-3333-4444-555555555555";
+    const fullJob = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const plan: ClosurePlan = {
+      checkCount: 3,
+      closableByGroup: { REPLACED_VERSION: 0, FETCH_NOT_NEEDED: 2, CONTENT_WAIT_ON_DECIDED_JOB: 0 },
+      selected: [
+        { taskId: fullTask, taskType: "FETCH_JOB_CONTENT", canonicalJobId: fullJob, group: "FETCH_NOT_NEEDED", repairAction: "FETCH_NOT_NEEDED_JOB_DECIDED", host: { host: "careers.example.test", linkedIn: false } },
+      ],
+      truncated: 1, maxTasks: 1, unclassified: [{ taskId: fullTask, taskType: "ROUTE_LANE", canonicalJobId: null, waitsOn: "X", reason: "NO_ROW" }], cutoffWaits: 0,
+    };
+    const text = formatPlan(plan).join("\n");
+    expect(text).toContain("task=11111111 job=aaaaaaaa type=FETCH_JOB_CONTENT host=careers.example.test NOT-LINKEDIN");
+    expect(text).toContain("WARNING: fetch tasks on a host that is not LinkedIn: careers.example.test");
+    expect(text).toContain("TRUNCATED: 1 more closable task(s)");
+    expect(text).not.toContain(fullTask);
+    expect(text).not.toContain(fullJob);
+  });
+});

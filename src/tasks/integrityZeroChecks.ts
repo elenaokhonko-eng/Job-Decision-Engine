@@ -479,30 +479,63 @@ export async function jobsAwaitingRematchOverLimit(
 /** The one deliberate wait on a decided job: an AI enqueue holds for the owner's score cut-off approval. */
 const AI_CUTOFF_WAIT_SQL = "task.task_type = 'ENQUEUE_EXPLANATION' AND starts_with(COALESCE(task.blocked_on, ''), 'AI_SCORE_CUTOFF:')";
 
+/** How a blocked task belongs to a job: by its job version, its canonical job id or its observation. */
+export type BlockedTaskOwnership = "VERSION" | "JOB" | "OBSERVATION";
+
+/** One (task, job, path) row the check looks at. A task can belong to a job by more than one path, hence more than one row. */
+export interface BlockedTaskOnDecidedJobRow {
+  readonly taskId: string;
+  readonly taskType: string;
+  /** The part of blocked_on before the first colon, or UNKNOWN when it is empty. */
+  readonly waitsOn: string;
+  /** blocked_on is NULL or empty (the task names no wait). */
+  readonly blockedOnEmpty: boolean;
+  /** The one deliberate wait: an AI enqueue holding for the owner's score cut-off approval. */
+  readonly cutoffWait: boolean;
+  readonly canonicalJobId: string;
+  readonly ownership: BlockedTaskOwnership;
+  /** payload.job_version_id, or null when the payload has none. */
+  readonly taskJobVersionId: string | null;
+  /** payload.observation_id, or null when the payload has none. */
+  readonly observationId: string | null;
+  readonly latestJobVersionId: string;
+  /** The job's decision needs a current match (decisionRequiresMatchSql). */
+  readonly decisionNeedsMatch: boolean;
+}
+
 /**
- * A task of any type still blocked on a job that already has a current decision. Current means the latest decision is for
- * the latest job version and, where the job needs a match, was made from its current latest match. A task belongs to a
- * job by its job, job version or observation. The AI score cut-off wait is reported by name and count, not counted.
+ * The rows of blocked_task_on_decided_job before the AI cut-off wait is set aside. The check and the closure plan
+ * (src/tasks/blockedTaskClosure.ts) both read them from here, so the plan cannot drift from what the check counts.
  */
-export async function blockedTasksOnDecidedJobs(db: Queryable, workspaceId: string): Promise<ZeroCheckResult> {
-  const { rows } = await db.query<{ id: string; task_type: string; waits_on: string; cutoff_wait: boolean }>(
+export async function listBlockedTasksOnDecidedJobs(db: Queryable, workspaceId: string): Promise<BlockedTaskOnDecidedJobRow[]> {
+  const { rows } = await db.query<{
+    id: string; task_type: string; waits_on: string; blocked_on_empty: boolean; cutoff_wait: boolean; canonical_job_id: string;
+    ownership: BlockedTaskOwnership; task_job_version_id: string | null; observation_id: string | null;
+    latest_job_version_id: string; decision_needs_match: boolean;
+  }>(
     `WITH blocked AS (
        SELECT id, workspace_id, task_type, blocked_on, payload
          FROM pipeline_tasks WHERE workspace_id = $1::uuid AND status = 'BLOCKED_DEPENDENCY'
      ), owned AS (
-       SELECT b.id, v.canonical_job_id FROM blocked b
+       SELECT b.id, v.canonical_job_id, 'VERSION' AS ownership FROM blocked b
          JOIN job_versions v ON v.workspace_id = b.workspace_id AND v.id::text = b.payload->>'job_version_id'
        UNION
-       SELECT b.id, j.id FROM blocked b
+       SELECT b.id, j.id, 'JOB' FROM blocked b
          JOIN canonical_jobs j ON j.workspace_id = b.workspace_id AND j.id::text = b.payload->>'canonical_job_id'
        UNION
-       SELECT b.id, v.canonical_job_id FROM blocked b
+       SELECT b.id, v.canonical_job_id, 'OBSERVATION' FROM blocked b
          JOIN raw_job_observations o ON o.workspace_id = b.workspace_id AND o.id::text = b.payload->>'observation_id'
          JOIN job_versions v ON v.workspace_id = o.workspace_id AND v.id = o.job_version_id
      )
      SELECT DISTINCT task.id::text AS id, task.task_type,
             split_part(COALESCE(task.blocked_on, 'UNKNOWN'), ':', 1) AS waits_on,
-            (${AI_CUTOFF_WAIT_SQL}) AS cutoff_wait
+            (COALESCE(task.blocked_on, '') = '') AS blocked_on_empty,
+            (${AI_CUTOFF_WAIT_SQL}) AS cutoff_wait,
+            c.id::text AS canonical_job_id, owned.ownership,
+            task.payload->>'job_version_id' AS task_job_version_id,
+            task.payload->>'observation_id' AS observation_id,
+            c.latest_job_version_id::text AS latest_job_version_id,
+            (${decisionRequiresMatchSql("c")}) AS decision_needs_match
        FROM owned
        JOIN blocked task ON task.id = owned.id
        JOIN canonical_jobs c ON c.workspace_id = task.workspace_id AND c.id = owned.canonical_job_id
@@ -514,18 +547,43 @@ export async function blockedTasksOnDecidedJobs(db: Queryable, workspaceId: stri
           NOT ${decisionRequiresMatchSql("c")}
           OR (d.match_run_id = c.latest_match_run_id AND ${currentMatchForVersionSql("c", "c.latest_job_version_id")})
         )
-      ORDER BY 1`,
+      ORDER BY 1, 6, 7`,
     [workspaceId],
   );
-  const counted = rows.filter((row) => !row.cutoff_wait);
+  return rows.map((row) => ({
+    taskId: row.id,
+    taskType: row.task_type,
+    waitsOn: row.waits_on,
+    blockedOnEmpty: row.blocked_on_empty,
+    cutoffWait: row.cutoff_wait,
+    canonicalJobId: row.canonical_job_id,
+    ownership: row.ownership,
+    taskJobVersionId: row.task_job_version_id,
+    observationId: row.observation_id,
+    latestJobVersionId: row.latest_job_version_id,
+    decisionNeedsMatch: row.decision_needs_match,
+  }));
+}
+
+/**
+ * A task of any type still blocked on a job that already has a current decision. Current means the latest decision is for
+ * the latest job version and, where the job needs a match, was made from its current latest match. A task belongs to a
+ * job by its job, job version or observation. The AI score cut-off wait is reported by name and count, not counted.
+ */
+export async function blockedTasksOnDecidedJobs(db: Queryable, workspaceId: string): Promise<ZeroCheckResult> {
+  const rows = await listBlockedTasksOnDecidedJobs(db, workspaceId);
+  const firstRowOfTask = new Map<string, BlockedTaskOnDecidedJobRow>();
+  for (const row of rows) if (!firstRowOfTask.has(row.taskId)) firstRowOfTask.set(row.taskId, row);
+  const tasks = [...firstRowOfTask.values()];
+  const counted = tasks.filter((row) => !row.cutoffWait);
   const detail: Record<string, number> = {};
   for (const row of counted) {
-    const key = `${row.task_type}:${row.waits_on}`;
+    const key = `${row.taskType}:${row.waitsOn}`;
     detail[key] = (detail[key] ?? 0) + 1;
   }
   return {
-    ...result("blocked_task_on_decided_job", counted.map((row) => row.id), detail),
-    reportedNotCounted: { ai_score_cutoff_wait: rows.length - counted.length },
+    ...result("blocked_task_on_decided_job", counted.map((row) => row.taskId), detail),
+    reportedNotCounted: { ai_score_cutoff_wait: tasks.length - counted.length },
   };
 }
 

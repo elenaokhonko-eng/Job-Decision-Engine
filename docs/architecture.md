@@ -295,6 +295,7 @@ After the stages:
 | Ranking of Apply Now jobs into Top 10 Ready | `scripts/materialize_application_rankings.ts`, `src/services/applicationRankingMaterializer.ts` | `decision` |
 | Archiving of rejected and aged jobs | `scripts/archive_jobs.ts`, `src/services/jobArchive.ts` | `catalog` |
 | Holds on an owner's list of jobs against archiving | `scripts/hold_jobs_from_list.ts`, `src/modules/catalog/`, `src/app/ownerArchiveHolds/` | `catalog` |
+| Closure of the blocked tasks the decided-job check counts (section 10) | `scripts/close_stale_blocked_tasks.ts`, `src/tasks/blockedTaskClosure.ts`, `src/app/staleBlockedTaskClosure/` | `orchestration` |
 
 ### Ranking composite (policy version 5.5.0, migration 122)
 
@@ -431,6 +432,20 @@ The stored state follows the current version's latest gate result only where the
 ### Blocked decisions
 
 A `DECIDE_RECOMMENDATION` task that finds no current match it needs queues one and waits as `BLOCKED_DEPENDENCY`, with `repair_action = MATCH_PROFILE_EVIDENCE`. A completed match wakes it (an AI enqueue waiting on the same match still waits for the decision). The seeding pass covers every other case, rows stored earlier with a sentence as `repair_action` included: it wakes the task once the job has a current match, no longer needs one, or has a newer version. The post-drain zero check `blocked_task_on_decided_job` reports a blocked task of any type on a live job that has a current decision. The one exception, the AI score cut-off wait, is reported by name and count and does not fail the check. The pass reopens only decision tasks: another blocked task the check reports (for example one left on a replaced job version while waiting for posting content) waits for its own repair or for an operator.
+
+### Closing the blocked tasks the check counts
+
+Nothing in the worker closes three kinds of blocked task that `blocked_task_on_decided_job` counts: the seeds skip a version blocked on `JOB_CONTENT`, and the reopen pass wakes only decision tasks. `scripts/close_stale_blocked_tasks.ts` (`npm run tasks:close-stale-blocked`; rules in `src/tasks/blockedTaskClosure.ts`, wiring in `src/app/staleBlockedTaskClosure/`, the write in the `orchestration` repository, `closeBlockedPipelineTasks`) closes them as a recorded no-op: `status = COMPLETED`, `completed_at` set, the reason in `repair_action`, and `blocked_on`, `blocked_reason`, `last_error`, `attempt_count`, the payload and the attempt rows kept. The check is not changed. The plan reads the check's own rows (`listBlockedTasksOnDecidedJobs`, which `blockedTasksOnDecidedJobs` also uses), so the two cannot drift; the AI score cut-off wait is left out as in the check.
+
+| Group | Tasks | Reason code (`repair_action`) |
+|---|---|---|
+| 1 | `ROUTE_LANE`, `EXTRACT_QUOTED_REQUIREMENTS`, `PUBLISH_EMBEDDING`, `MATCH_PROFILE_EVIDENCE`, `DECIDE_RECOMMENDATION` blocked on `JOB_CONTENT` for a job version that is not the job's latest (the job replaced it; the task can never run) | `SUPERSEDED_BY_REPLACED_VERSION` |
+| 2 | `FETCH_JOB_CONTENT` with no `blocked_on`, owned through `payload.observation_id`, on a job with a current decision (the job was decided from other content). Closing requests nothing; the command prints the host of the source URL, and flags every host that is not LinkedIn | `FETCH_NOT_NEEDED_JOB_DECIDED` |
+| 3 | The same five stage types blocked on `JOB_CONTENT` for the job's latest version, where the current decision needs no match (`decisionRequiresMatchSql`). Content that arrives later normalises into a new job version with new task keys, so nothing is lost | `CONTENT_WAIT_ON_DECIDED_JOB` |
+
+Anything the check counts that fits no group (another wait, another task type, a latest version whose decision does need its match, a task owned by more than one job) is printed as unclassified and not closed. The three codes are in `DESIGNED_COMPLETION_REPAIR_ACTION_PREFIXES` (`src/tasks/designedNoOps.ts`), so a closed row is not a `task_completed_without_result`. No enqueue or seed reopens them: `enqueuePipelineTask` reopens only `BLOCKED_DEPENDENCY` rows and `COMPLETED` rows coded `SUPERSEDED_BY_GATE_OUTCOME`, `SKIPPED_JOB_IS_LEAD` or `SKIPPED_CLOSING_DATE_PASSED`. That is deliberate: the version of group 1 is gone, the job of group 2 is decided, and a new content version of group 3 has a new task key. A stale blocked row of another kind still waits for its own repair.
+
+The command is a dry run by default (a READ ONLY transaction) and prints, per group, the count, the task types and task and job ids cut to 8 characters, with the check's count. `--apply --confirm-workspace=<uuid>` closes up to `--max-tasks` (default 100; the rest is reported as truncated) in one transaction, reads every zero check before and after, and rolls back (`ClosureRegressionError`) if any check other than `blocked_task_on_decided_job` went up. The target rules are those of `scripts/run_migration.ts`: `--target replay`, or `--target production --confirm-production --confirm-workspace=<uuid> --expect-branch=<production branch id>`; the connection must report that branch before anything is read.
 
 ### Decision values
 
