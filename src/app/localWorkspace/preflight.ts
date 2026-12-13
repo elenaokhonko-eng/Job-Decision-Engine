@@ -5,7 +5,7 @@
  * 1. Streamlit secrets files: a secrets.toml in ~/.streamlit or in the checkout's .streamlit is read by Streamlit and
  *    streamlit_app.py copies its string values into os.environ (setdefault), which would bypass the allow-listed environment.
  *    The launcher refuses to start while one exists. (`secrets.toml.template` is not read by Streamlit and is fine.)
- * 2. The database target. A local PostgreSQL (isLocalPostgresConnectionString, src/db/pgSsl.ts) needs no check and is not
+ * 2. The database target. A local PostgreSQL (a parsed loopback host name; strict classifier in this file, src/db/pgSsl.ts is left alone) needs no check and is not
  *    connected to. Any other database is treated as a production target: the caller must name the branch it expects
  *    (--expect-branch=<id> or JDEC_WORKSPACE_EXPECT_BRANCH), the connection must report exactly that Neon branch
  *    (`neon.branch_id`), and the default workspace and user keys must resolve to an ACTIVE membership. The connection is a
@@ -24,7 +24,7 @@ import {
   safeErrorText,
   type ConnectedIdentity,
 } from "../../db/migrationTarget.js";
-import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
+import { pgConnectionConfig } from "../../db/pgSsl.js";
 import { withReadOnlySession, type SessionQueryable } from "../../platform/persistence/index.js";
 import {
   DEFAULT_USER_KEY,
@@ -93,6 +93,12 @@ export function assertNoStreamlitSecretsFile(options: Parameters<typeof findStre
   }
 }
 
+/** Loopback host names only; a URL that survived the checks above names the host the driver will use. */
+export function isStrictlyLocalHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+}
+
 export interface WorkspaceDatabaseCheck {
   readonly databaseUrl: string | undefined;
   readonly expectBranch: string | null;
@@ -119,10 +125,7 @@ export async function verifyWorkspaceDatabase(
   const url = String(input.databaseUrl ?? "").trim();
   if (!url) throw new WorkspacePreflightError("DATABASE_URL is not set (environment, .env or .env.local); the workspace has nothing to read.");
 
-  if (isLocalPostgresConnectionString(url)) {
-    return ["Database: local PostgreSQL; the production-branch check does not apply and nothing was connected to."];
-  }
-
+  // Every URL is parsed strictly first: an unparseable string is an error, never classified by a substring.
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -132,9 +135,12 @@ export async function verifyWorkspaceDatabase(
   if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
     throw new WorkspacePreflightError("DATABASE_URL is not a postgres URL.");
   }
-  // The driver lets a query parameter replace the host the URL appears to name.
+  // The driver lets a query parameter replace the host the URL appears to name, so this runs before the local test.
   if ([...parsed.searchParams.keys()].some((key) => /^host(addr)?$/i.test(key))) {
     throw new WorkspacePreflightError("DATABASE_URL must not set the host in its query.");
+  }
+  if (isStrictlyLocalHostname(parsed.hostname)) {
+    return ["Database: local PostgreSQL; the production-branch check does not apply and nothing was connected to."];
   }
   if (!input.expectBranch) {
     throw new WorkspacePreflightError(

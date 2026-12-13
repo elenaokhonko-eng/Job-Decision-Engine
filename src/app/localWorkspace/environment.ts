@@ -15,6 +15,21 @@
  * string, which both loaders keep; without that the allow-list would be undone by the files.
  */
 
+/**
+ * The names streamlit_app.py's own .env loader would set: it splits every line naively (strip, skip blanks and "#" lines,
+ * split on the first "="), so a NAME= line inside a multi-line quoted value counts. dotenv.parse does not see those.
+ */
+export function naiveEnvFileNames(text: string): string[] {
+  const names: string[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#") || !line.includes("=")) continue;
+    const name = line.slice(0, line.indexOf("=")).trim();
+    if (name) names.push(name);
+  }
+  return names;
+}
+
 /** Names that must never reach either child. Used as a guard on the result, not as the filter (the allow-list is). */
 export const FORBIDDEN_CHILD_ENV_PATTERNS: readonly RegExp[] = [
   /^AI_EVALUATION_/i,

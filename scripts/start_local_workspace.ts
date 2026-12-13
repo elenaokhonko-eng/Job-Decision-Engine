@@ -32,6 +32,7 @@ import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 
 import {
+  naiveEnvFileNames,
   buildApiEnvironment,
   buildStreamlitEnvironment,
   describeChildConfiguration,
@@ -99,6 +100,8 @@ export function buildWorkspaceLaunchPlan(input: {
   readonly envFile: Readonly<Record<string, string>>;
   /** .env (the API and Streamlit load it too; the process environment wins over it, it wins over .env.local). */
   readonly dotEnvFile?: Readonly<Record<string, string>>;
+  /** Extra names found by Streamlit's naive .env line split (see naiveEnvFileNames). */
+  readonly extraFileNames?: readonly string[];
   readonly argv?: readonly string[];
   readonly platform: NodeJS.Platform;
   readonly generateToken?: () => string;
@@ -128,7 +131,7 @@ export function buildWorkspaceLaunchPlan(input: {
   // dotenv applies the first definition of a name: the process environment, then .env, then .env.local.
   const dotEnvFile = input.dotEnvFile ?? {};
   const source: Record<string, string | undefined> = { ...envFile, ...dotEnvFile, ...env };
-  const fileNames = [...new Set([...Object.keys(envFile), ...Object.keys(dotEnvFile)])];
+  const fileNames = [...new Set([...Object.keys(envFile), ...Object.keys(dotEnvFile), ...(input.extraFileNames ?? [])])];
   const childInput = { source, fileNames, token, apiPort, apiHost: API_HOST, apiBaseUrl, nodeEnv: env.NODE_ENV };
   const apiEnv = buildApiEnvironment(childInput);
   const streamlitEnv = buildStreamlitEnvironment(childInput);
@@ -208,6 +211,11 @@ export async function waitForApiHealth(options: {
   throw new Error(`The API did not become healthy within ${Math.round(timeoutMs / 1000)}s (${lastProblem}).`);
 }
 
+function readEnvText(repoRoot: string, name: string): string {
+  const file = path.join(repoRoot, name);
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+}
+
 function readEnvFile(repoRoot: string, name: string): Record<string, string> {
   const file = path.join(repoRoot, name);
   if (!fs.existsSync(file)) return {};
@@ -232,6 +240,7 @@ async function main(): Promise<void> {
       env: process.env,
       envFile: readEnvFile(repoRoot, ".env.local"),
       dotEnvFile: readEnvFile(repoRoot, ".env"),
+      extraFileNames: [".env", ".env.local"].flatMap((name) => naiveEnvFileNames(readEnvText(repoRoot, name))),
       argv: process.argv.slice(2),
       platform: process.platform,
     });
