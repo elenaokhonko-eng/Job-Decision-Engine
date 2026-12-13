@@ -20,6 +20,13 @@ describe("local classification cannot be bypassed", () => {
       "postgresql://localhost/db?PassFile=/tmp/x",
       "postgresql://localhost/db?%73ervice=x",
       "postgresql://localhost/db?pass%66ile=/tmp/x",
+      "postgresql://localhost/db?sslpassfile=/tmp/x",
+      "postgresql://localhost/db?SSLPassFile=/tmp/x",
+      "postgresql://localhost/db?ssl%70assfile=/tmp/x",
+      "postgresql://localhost/db?port=6543",
+      "postgresql://localhost/db?user=x",
+      "postgresql://localhost/db?password=x",
+      "postgresql://localhost/db?options=-c%20x%3D1",
       "not a url but mentions localhost",
       "/var/run/postgresql localhost",
     ]) {
