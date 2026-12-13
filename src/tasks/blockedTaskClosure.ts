@@ -297,6 +297,10 @@ export interface ClosureResult {
   readonly risenChecks: readonly string[];
   /** After the final closure: the closed tasks whose versions a seed would still select (empty for a run that may be committed). */
   readonly reselectedTaskIds: readonly string[];
+  /** Seed types whose select-only read hit its row limit (SELECT_ONLY_READ_LIMIT): a candidate beyond it could have been missed. */
+  readonly seedLimitHits: readonly string[];
+  /** Wall time of the run in milliseconds. */
+  readonly durationMs: number;
   /** The check's count and every zero check's total before and after the closure, in this transaction. */
   readonly checkCountBefore: number;
   readonly checkCountAfter: number;
@@ -312,6 +316,9 @@ export const CLOSURE_ACTOR = "script:close_stale_blocked_tasks";
 const SAMPLE_SIZE = 10;
 const TARGET_CHECK = "blocked_task_on_decided_job";
 const ALL_TASKS = 1_000_000;
+/** Set LOCAL in the run's own transaction (dry run and apply alike). */
+export const LOCK_TIMEOUT = "5s";
+export const STATEMENT_TIMEOUT = "120s";
 
 type CheckReading = ReadonlyArray<{ name: string; total: number; sample: readonly string[] }>;
 interface Reading {
@@ -338,6 +345,39 @@ function risenChecks(before: Reading, after: Reading): string[] {
   }
   if (before.ranking !== after.ranking) risen.push("ranking_integrity");
   return risen.sort();
+}
+
+/** A statement that would end, start or reconfigure the transaction a dry run is simulating in. */
+export class DryRunWriteEscapeError extends Error {
+  constructor(statement: string) {
+    super(`Refusing: the dry run tried to issue "${statement.trim().split(/\s+/).slice(0, 3).join(" ")}", which could commit or leave its transaction; the run was aborted and rolled back.`);
+    this.name = "DryRunWriteEscapeError";
+  }
+}
+
+const STATEMENT_THE_DRY_RUN_MAY_NOT_ISSUE =
+  /^\s*(BEGIN|START\s+TRANSACTION|COMMIT|END|ABORT|ROLLBACK(?!\s+TO\s+SAVEPOINT)|PREPARE\s+TRANSACTION|SET\s+(SESSION|TRANSACTION)\b|RESET\b|DISCARD\b)/i;
+
+/**
+ * Wraps the connection a DRY RUN hands to everything inside its simulated transaction. The closure engine's own savepoint
+ * statements, `SET LOCAL` and ordinary reads and writes pass; anything that begins, commits, ends or aborts a transaction, sets
+ * transaction or session characteristics, or opens a second connection (`connect`) throws DryRunWriteEscapeError, so that nothing
+ * run inside (a seed, a lane-registry upsert with its own BEGIN / COMMIT) can commit the simulation. The caller's own final
+ * ROLLBACK is issued on the raw connection, not through this wrapper. `log` receives every statement text.
+ */
+export function guardDryRun(db: ClosureDb, log?: (statement: string) => void): ClosureDb {
+  return {
+    query: async (sql: string | { text: string }, params?: unknown[]) => {
+      const text = typeof sql === "string" ? sql : String((sql as { text: string }).text);
+      log?.(text);
+      if (STATEMENT_THE_DRY_RUN_MAY_NOT_ISSUE.test(text)) throw new DryRunWriteEscapeError(text);
+      return (db.query as (...a: unknown[]) => Promise<{ rows: any[] }>)(sql, params);
+    },
+    // A second connection would not be inside the simulated transaction.
+    connect: () => {
+      throw new DryRunWriteEscapeError("connect");
+    },
+  } as unknown as ClosureDb;
 }
 
 let savepointCounter = 0;
@@ -376,6 +416,7 @@ async function reselectedBySeeds(
   db: ClosureDb,
   workspaceId: string,
   closed: readonly ClosableTask[],
+  limitHits: Set<string>,
 ): Promise<Map<string, string[]>> {
   const result = new Map<string, string[]>();
   const stageTasks = closed.filter((task) => task.jobVersionId);
@@ -387,6 +428,7 @@ async function reselectedBySeeds(
       taskTypes: [...CLOSURE_STAGE_TASK_TYPES] as PipelineStageTaskType[],
     }),
   );
+  for (const type of summary.selectLimitHits ?? []) limitHits.add(type);
   const selected = new Set<string>();
   for (const candidate of summary.selectedCandidates ?? []) {
     const version = typeof candidate.payload.job_version_id === "string" ? candidate.payload.job_version_id : candidate.id;
@@ -403,14 +445,16 @@ async function reselectedBySeeds(
  * `risenChecks` and `reselectedTaskIds` are empty, see `applyBlockedTaskClosure`) or always rolls back (the dry run, which is
  * this same run read out, so what it reports is what an apply would do).
  *
- * 1. Every closable task is locked (FOR UPDATE) and the plan is made again; a task no longer blocked, or no longer in the group it
- *    was planned in, is skipped and reported.
+ * 0. `SET LOCAL lock_timeout` and `statement_timeout` bound the run (a lock held by a worker fails the run, it does not queue
+ *    behind it). Run with the workers stopped.
+ * 1. The first `maxTasks` closable tasks are the batch: only they are locked (FOR UPDATE) and the plan is made again; a task no
+ *    longer blocked, or no longer in the group it was planned in, is skipped and reported.
  * 2. Trial (undone): all of them are closed, every zero check and the ranking integrity are measured, and the seeds are read
  *    (select only). A task whose version a seed would select again is excluded (SEED_WOULD_REOPEN): the closure would not last.
  * 3. If a check rose in the trial, each task is closed ALONE (undone) and measured; one that raises a check by itself is excluded
  *    (CLOSURE_WOULD_RAISE_CHECK). This is a measurement, not a copy of a rule, so it follows the checks as they change.
- * 4. The cap is applied to what is left, each group is closed alone (undone) to say which checks it would raise, and the rest is
- *    closed for real. Checks and seeds are read once more: a residual rise is reported (and refused by apply).
+ * 4. Each group of what is left is closed alone (undone) to say which checks it would raise, and the rest is closed for real. A
+ *    task left out still used a slot of the cap; the next run takes the following ones. Checks and seeds are read once more: a residual rise is reported (and refused by apply).
  */
 export async function runBlockedTaskClosure(
   db: ClosureDb,
@@ -419,22 +463,28 @@ export async function runBlockedTaskClosure(
 ): Promise<ClosureResult> {
   const maxTasks = options.maxTasks ?? DEFAULT_MAX_CLOSURES;
   if (!Number.isInteger(maxTasks) || maxTasks < 1) throw new Error("maxTasks must be a positive integer.");
+  const startedAt = Date.now();
+  // Inside the caller's transaction only: a worker holding a row fails this run quickly instead of making it wait.
+  await db.query(`SET LOCAL lock_timeout = '${LOCK_TIMEOUT}'`);
+  await db.query(`SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT}'`);
   const before = await measure(db, workspaceId);
   const everything = await planBlockedTaskClosure(db, workspaceId, { maxTasks: ALL_TASKS, readSourceUrls: options.readSourceUrls });
-  const locked = new Set(await lockBlockedPipelineTasks(db, workspaceId, everything.selected.map((task) => task.taskId)));
+  const batch = everything.selected.slice(0, maxTasks);
+  const locked = new Set(await lockBlockedPipelineTasks(db, workspaceId, batch.map((task) => task.taskId)));
   // The selection again, now that the rows cannot change: only a task still in the group it was planned in is closed.
   const fresh = await planBlockedTaskClosure(db, workspaceId, { maxTasks: ALL_TASKS, readSourceUrls: options.readSourceUrls });
   const groupNow = new Map(fresh.selected.map((task) => [task.taskId, task.group]));
-  const candidates = everything.selected.filter((task) => locked.has(task.taskId) && groupNow.get(task.taskId) === task.group);
+  const candidates = batch.filter((task) => locked.has(task.taskId) && groupNow.get(task.taskId) === task.group);
   const candidateIds = new Set(candidates.map((task) => task.taskId));
-  const skippedTaskIds = everything.selected.map((task) => task.taskId).filter((id) => !candidateIds.has(id));
+  const skippedTaskIds = batch.map((task) => task.taskId).filter((id) => !candidateIds.has(id));
+  const limitHits = new Set<string>();
 
   const excluded = new Map<string, ExcludedTask>();
   // Trial 1: everything at once.
   const trial = await undone(db, async () => {
     await closeTasks(db, workspaceId, candidates);
     const after = await measure(db, workspaceId);
-    return { risen: risenChecks(before, after), reselected: await reselectedBySeeds(db, workspaceId, candidates) };
+    return { risen: risenChecks(before, after), reselected: await reselectedBySeeds(db, workspaceId, candidates, limitHits) };
   });
   // Trial 2 (only when something rose): each task alone, to name the ones that raise a check by themselves.
   if (trial.risen.length > 0) {
@@ -452,7 +502,7 @@ export async function runBlockedTaskClosure(
   }
 
   const keep = candidates.filter((task) => !excluded.has(task.taskId));
-  const final = keep.slice(0, maxTasks);
+  const final = keep;
   const groupEffects = {} as Record<ClosureGroup, GroupEffect>;
   for (const group of CLOSURE_GROUPS) {
     const ofGroup = final.filter((task) => task.group === group);
@@ -468,12 +518,13 @@ export async function runBlockedTaskClosure(
   const closedTaskIds = await closeTasks(db, workspaceId, final);
   const closed = new Set(closedTaskIds);
   const after = await measure(db, workspaceId);
-  const residualReselected = await reselectedBySeeds(db, workspaceId, final.filter((task) => closed.has(task.taskId)));
+  const residualReselected = await reselectedBySeeds(db, workspaceId, final.filter((task) => closed.has(task.taskId)), limitHits);
   const totalsBefore = totalsOf(before.checks);
   const totalsAfter = totalsOf(after.checks);
 
   const closableByGroup = Object.fromEntries(CLOSURE_GROUPS.map((group) => [group, 0])) as Record<ClosureGroup, number>;
-  for (const task of keep) closableByGroup[task.group] += 1;
+  // Everything still closable: the batch minus what was left out, and what the cap kept out of the batch.
+  for (const task of everything.selected) if (!excluded.has(task.taskId)) closableByGroup[task.group] += 1;
   const excludedAsUnclassified: UnclassifiedTask[] = [...excluded.values()].map(({ task, reason, checks, seeds }) => ({
     taskId: task.taskId,
     taskType: task.taskType,
@@ -486,7 +537,7 @@ export async function runBlockedTaskClosure(
     ...everything,
     closableByGroup,
     selected: final,
-    truncated: keep.length - final.length,
+    truncated: everything.selected.length - batch.length,
     maxTasks,
     unclassified: [...everything.unclassified, ...excludedAsUnclassified].sort((a, b) => (a.taskId < b.taskId ? -1 : 1)),
   };
@@ -498,6 +549,8 @@ export async function runBlockedTaskClosure(
     groupEffects,
     risenChecks: risenChecks(before, after),
     reselectedTaskIds: [...residualReselected.keys()],
+    seedLimitHits: [...limitHits].sort(),
+    durationMs: Date.now() - startedAt,
     checkCountBefore: totalsBefore[TARGET_CHECK] ?? 0,
     checkCountAfter: totalsAfter[TARGET_CHECK] ?? 0,
     totalsBefore,

@@ -318,6 +318,8 @@ export const SELECT_ONLY_READ_LIMIT = 5000;
 export interface SeedPipelineTasksSummary {
   /** Set only by a `selectOnly` run: every candidate the seeds selected, in seed order. Nothing was enqueued. */
   selectedCandidates?: SeedSelectedCandidate[];
+  /** `selectOnly` only: the seed types whose read returned SELECT_ONLY_READ_LIMIT rows, so a candidate beyond the limit could be missed. */
+  selectLimitHits?: PipelineStageTaskType[];
   inserted: number;
   existing: number;
   deferredByBudget: number;
@@ -1092,6 +1094,7 @@ async function selectAndEnqueue(
     const scopedQuery = scopeSeedQuery(limited.sql, limited.params, seedScope, SELECT_ONLY_READ_LIMIT);
     const { rows } = await client.query<Record<string, unknown>>(scopedQuery.sql, scopedQuery.params);
     for (const row of rows) summary.selectedCandidates.push({ taskType, ...build(row) });
+    if (rows.length >= SELECT_ONLY_READ_LIMIT && !(summary.selectLimitHits ??= []).includes(taskType)) summary.selectLimitHits.push(taskType);
     return;
   }
   let skippedArchived = 0;
@@ -1291,7 +1294,12 @@ export async function seedRecoverablePipelineTasks(
     // Registry-backed routing version, independent of lane budgets. Null when lanes come from FILES.
     let laneRoutingVersion: string | null = null;
     if (!routingDeferredReplayVersion || needsLaneRoutingVersion) {
-      const lanes = await loadWorkspaceLanesConfig(client as any, { context: ctx, seedIfEmpty: true });
+      // A select-only run never seeds the lane registry: seeding upserts lane revisions with their own BEGIN / COMMIT on this
+      // connection, which would commit a caller's simulated transaction. Without registry lanes it refuses instead.
+      const lanes = await loadWorkspaceLanesConfig(client as any, { context: ctx, seedIfEmpty: !options.selectOnly });
+      if (options.selectOnly && lanes.source !== "LANE_REGISTRY_DB") {
+        throw new Error("Refusing: the workspace has no active lanes in its lane registry, so the seeds cannot be read without seeding it; nothing was changed. Seed the registry first.");
+      }
       if (!routingDeferredReplayVersion) {
         routingDeferredReplayVersion = lanes.config.version || "routing_deferred_replay_v1";
       }

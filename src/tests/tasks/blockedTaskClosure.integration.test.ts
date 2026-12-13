@@ -9,6 +9,7 @@ import {
   CLOSURE_REPAIR_ACTION,
   ClosureRegressionError,
   applyBlockedTaskClosure,
+  guardDryRun,
   simulateBlockedTaskClosure,
   planBlockedTaskClosure,
 } from "../../tasks/blockedTaskClosure.js";
@@ -292,6 +293,9 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     expect(result.lines[0]).toMatch(/ALWAYS rolled back; nothing is written/);
     const text = result.lines.join("\n");
     expect(text).toContain("mode=DRY RUN max_tasks=100");
+    expect(statements).toContain("SET LOCAL lock_timeout = '5s'");
+    expect(statements).toContain("SET LOCAL statement_timeout = '120s'");
+    expect(text).toMatch(/duration: \d+\.\ds \(lock_timeout 5s, statement_timeout 120s; run with the workers stopped\)/);
     expect(text).toContain("check blocked_task_on_decided_job: 14");
     expect(text).toContain("group REPLACED_VERSION reason=SUPERSEDED_BY_REPLACED_VERSION: would close 5, would cause risen checks: none");
     expect(text).toContain("group FETCH_NOT_NEEDED reason=FETCH_NOT_NEEDED_JOB_DECIDED: would close 2, would cause risen checks: none");
@@ -606,6 +610,31 @@ describe.skipIf(skipReal)("recorded closure of blocked tasks on decided jobs (Po
     expect((await totals()).stage_result_older_than_rule_version).toBe(staleBefore);
     await query(`DELETE FROM pipeline_tasks WHERE id = $1`, [closable]);
     await query(`UPDATE canonical_jobs SET is_test_fixture = TRUE WHERE id = $1`, [target.canonicalJobId]);
+  });
+
+  it("a dry run in a workspace without registry lanes refuses without seeding: no COMMIT or second BEGIN, nothing written", async () => {
+    const target = await decidedJob("nolanes");
+    const closable = await blockedTask("ROUTE_LANE", "x-nolanes", { canonical_job_id: target.canonicalJobId, job_version_id: await olderVersion(target) }, "JOB_CONTENT");
+    const lanesBefore = await query(`SELECT * FROM lane_active_revisions ORDER BY 1, 2`);
+    expect(lanesBefore.length).toBeGreaterThan(0);
+    const fingerprintBefore = { ...(await fingerprint()), tasks: await taskRows() };
+    const log: string[] = [];
+    const client = s().db;
+    // The outer transaction stands in for the command's: if anything inside committed it, the deleted registry would stay deleted.
+    await client.query("BEGIN");
+    try {
+      await client.query(`DELETE FROM lane_active_revisions`);
+      await expect(
+        simulateBlockedTaskClosure(guardDryRun(client, (text) => log.push(text.trim())), s().ctx.workspaceId, { readSourceUrls: selectObservationSourceUrls }),
+      ).rejects.toThrow(/Refusing: the workspace has no active lanes in its lane registry/);
+    } finally {
+      await client.query("ROLLBACK");
+    }
+    expect(log.some((text) => /^(COMMIT|BEGIN|END)\b/i.test(text))).toBe(false);
+    expect(log.some((text) => /^INSERT INTO lane_(identities|revisions)/i.test(text))).toBe(false);
+    expect(await query(`SELECT * FROM lane_active_revisions ORDER BY 1, 2`)).toEqual(lanesBefore);
+    expect({ ...(await fingerprint()), tasks: await taskRows() }).toEqual(fingerprintBefore);
+    await query(`DELETE FROM pipeline_tasks WHERE id = $1`, [closable]);
   });
 
   it("a task that changed after the plan is skipped and reported, not closed", async () => {

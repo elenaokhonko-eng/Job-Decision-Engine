@@ -30,12 +30,16 @@ import {
   ClosureRegressionError,
   DEFAULT_MAX_CLOSURES,
   applyBlockedTaskClosure,
+  guardDryRun,
   simulateBlockedTaskClosure,
   type ClosurePlan,
   type ClosureResult,
+  LOCK_TIMEOUT,
+  STATEMENT_TIMEOUT,
   type GroupEffect,
   type ClosureGroup,
 } from "../../tasks/blockedTaskClosure.js";
+import { SELECT_ONLY_READ_LIMIT } from "../../tasks/stageTaskWorker.js";
 import { resolveWorkspaceContext } from "../../workspace/context.js";
 
 export interface CommandResult {
@@ -154,6 +158,10 @@ export function formatResult(result: ClosureResult, simulated = false): string[]
     `checks that would rise${simulated ? " (simulated)" : ""}, ranking integrity included: ${result.risenChecks.length === 0 ? "none" : result.risenChecks.join(", ")}`,
     `seeds that would reopen a closed task: ${result.reselectedTaskIds.length}${result.reselectedTaskIds.length ? ` [${result.reselectedTaskIds.map(short).join(", ")}]` : ""}`,
     `zero checks above 0 after the closure${simulated ? " (simulated)" : ""}: ${raised.length === 0 ? "none" : raised.join(", ")}`,
+    ...(result.seedLimitHits.length > 0
+      ? [`NOTE: the seed selection for ${result.seedLimitHits.join(", ")} hit its row limit (${SELECT_ONLY_READ_LIMIT}); a candidate beyond the limit could be missed, so a closure may not last.`]
+      : []),
+    `duration: ${(result.durationMs / 1000).toFixed(1)}s (lock_timeout ${LOCK_TIMEOUT}, statement_timeout ${STATEMENT_TIMEOUT}; run with the workers stopped)`,
   ];
 }
 
@@ -218,7 +226,8 @@ export async function runClosureCommand(
     const result = await withTransactionSession(
       connection,
       approve,
-      async (db) => simulateBlockedTaskClosure(db, await workspaceOf(db), { maxTasks, readSourceUrls: selectObservationSourceUrls }),
+      // Everything inside the simulation goes through the guard: a statement that could commit it throws and the run is rolled back.
+      async (db) => simulateBlockedTaskClosure(guardDryRun(db), await workspaceOf(db), { maxTasks, readSourceUrls: selectObservationSourceUrls }),
       false,
     );
     lines.push(...formatPlan(result.plan, result.groupEffects), ...formatResult(result, true));

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { DRY_RUN_FIRST_LINE, formatPlan, parseArguments, parseMaxTasks } from "../../app/staleBlockedTaskClosure/run.js";
-import { classifyBlockedTask, classifyHost, type ClosurePlan } from "../../tasks/blockedTaskClosure.js";
+import { DryRunWriteEscapeError, classifyBlockedTask, classifyHost, guardDryRun, type ClosurePlan } from "../../tasks/blockedTaskClosure.js";
 import { DESIGNED_COMPLETION_REPAIR_ACTION_PREFIXES } from "../../tasks/designedNoOps.js";
 import type { BlockedTaskOnDecidedJobRow } from "../../tasks/integrityZeroChecks.js";
 
@@ -117,6 +117,20 @@ describe("command arguments and report", () => {
     expect(text).toContain("TRUNCATED: 1 more closable task(s)");
     expect(text).not.toContain(fullTask);
     expect(text).not.toContain(fullJob);
+  });
+
+  it("the dry-run guard throws on any statement that could commit or leave the simulated transaction, and passes the engine's own", async () => {
+    const seen: string[] = [];
+    const guarded = guardDryRun({ query: async (sql: string) => ({ rows: [{ sql }] }) }, (text) => seen.push(text));
+    for (const ok of ["SELECT 1", "SAVEPOINT blocked_closure_trial_1", "ROLLBACK TO SAVEPOINT blocked_closure_trial_1", "RELEASE SAVEPOINT blocked_closure_trial_1", "SET LOCAL lock_timeout = '5s'", "UPDATE pipeline_tasks SET status = 'COMPLETED'"]) {
+      await expect(guarded.query(ok)).resolves.toBeDefined();
+    }
+    for (const bad of ["COMMIT", " commit ", "BEGIN", "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE", "START TRANSACTION", "END", "ABORT", "ROLLBACK", "PREPARE TRANSACTION 'x'", "SET TRANSACTION READ WRITE", "SET SESSION statement_timeout = 0", "RESET ALL", "DISCARD ALL"]) {
+      await expect(guarded.query(bad)).rejects.toBeInstanceOf(DryRunWriteEscapeError);
+    }
+    await expect(guarded.query({ text: "COMMIT" } as never)).rejects.toBeInstanceOf(DryRunWriteEscapeError);
+    expect(() => (guarded as unknown as { connect: () => unknown }).connect()).toThrow(DryRunWriteEscapeError);
+    expect(seen).toContain("COMMIT");
   });
 
   it("prints per group what would close and which checks it would raise, and the dry run's first line says it is simulated", () => {
