@@ -6,7 +6,12 @@
  */
 import { runUserConfigCheck } from "../src/app/userConfig/check.js";
 
-process.exitCode = runUserConfigCheck(process.argv.slice(2), {
-  out: (line) => console.log(line),
-  err: (line) => console.error(line),
-});
+try {
+  process.exitCode = runUserConfigCheck(process.argv.slice(2), {
+    out: (line) => console.log(line),
+    err: (line) => console.error(line),
+  });
+} catch {
+  console.error("The check stopped unexpectedly. Nothing from the file is shown.");
+  process.exitCode = 2;
+}

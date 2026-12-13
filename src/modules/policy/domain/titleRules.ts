@@ -28,9 +28,9 @@ export const MAX_REGEX_REPEAT = 10;
 export const MAX_MATCHED_CHARS = 120;
 
 /** The quantifier that starts at `index`, if there is one: its end, and whether its bounds are within the limit. */
-function readQuantifier(pattern: string, index: number): { end: number; inLimit: boolean } | null {
+function readQuantifier(pattern: string, index: number): { end: number; inLimit: boolean; ordered: boolean } | null {
   const char = pattern[index];
-  if (char === "?" || char === "*" || char === "+") return { end: index + 1, inLimit: true };
+  if (char === "?" || char === "*" || char === "+") return { end: index + 1, inLimit: true, ordered: true };
   if (char !== "{") return null;
   const close = pattern.indexOf("}", index);
   if (close < 0) return null;
@@ -38,7 +38,8 @@ function readQuantifier(pattern: string, index: number): { end: number; inLimit:
   // Anything the engine would read as a repeat count is a quantifier here too; only an open end or a large count is over the limit.
   if (!/^[0-9]+(,[0-9]*)?$/.test(body)) return null;
   const parts = body.split(",");
-  return { end: close + 1, inLimit: parts.every((part) => part !== "" && part.length <= 4 && Number(part) <= MAX_REGEX_REPEAT) };
+  const ordered = parts.length < 2 || parts[1] === "" || Number(parts[0]) <= Number(parts[1]);
+  return { end: close + 1, inLimit: parts.every((part) => part !== "" && part.length <= 4 && Number(part) <= MAX_REGEX_REPEAT), ordered };
 }
 
 /**
@@ -77,7 +78,23 @@ export function regexProblem(pattern: string): string | null {
     } else if (char === "[") {
       let cursor = index + 1;
       if (pattern[cursor] === "^") cursor += 1;
-      while (cursor < pattern.length && pattern[cursor] !== "]") cursor += pattern[cursor] === "\\" ? 2 : 1;
+      let low: number | null = null;
+      while (cursor < pattern.length && pattern[cursor] !== "]") {
+        const unit = pattern[cursor]!;
+        if (unit === "\\") {
+          if (cursor + 1 >= pattern.length) return invalid;
+          cursor += 2;
+          low = null;
+        } else if (unit === "-" && low !== null && cursor + 1 < pattern.length && pattern[cursor + 1] !== "]") {
+          const high = pattern[cursor + 1]!;
+          if (high !== "\\" && high.charCodeAt(0) < low) return "A character range must run from the lower character to the higher.";
+          cursor += high === "\\" ? 1 : 2;
+          low = null;
+        } else {
+          low = unit.charCodeAt(0);
+          cursor += 1;
+        }
+      }
       if (cursor >= pattern.length) return invalid;
       index = cursor + 1;
       canQuantify = true;
@@ -110,6 +127,7 @@ export function regexProblem(pattern: string): string | null {
       const quantifier = readQuantifier(pattern, index)!;
       if (inGroup) return "A pattern may not repeat anything inside a group.";
       if (!canQuantify) return invalid;
+      if (!quantifier.ordered) return "A repeat range must run from the smaller number to the larger.";
       if (!quantifier.inLimit) return `A repeat count may not exceed ${MAX_REGEX_REPEAT}.`;
       quantifiers += 1;
       if (quantifiers > MAX_REGEX_QUANTIFIERS) return `A pattern may hold at most ${MAX_REGEX_QUANTIFIERS} repeats.`;
@@ -143,8 +161,17 @@ export function mainRoleOf(title: string): string {
   return (cut < 0 ? title : title.slice(0, cut)).trim();
 }
 
+/** Compiles a pattern that passed `regexProblem`. Null when the engine still refuses it; never throws, never prints. */
+export function compilePattern(pattern: string): RegExp | null {
+  try {
+    return new RegExp(pattern, "i");
+  } catch {
+    return null;
+  }
+}
+
 function matches(match: TitleMatch, text: string): boolean {
-  if (match.kind === "REGEX") return new RegExp(match.pattern, "i").test(text.slice(0, MAX_MATCHED_CHARS));
+  if (match.kind === "REGEX") return compilePattern(match.pattern)?.test(text.slice(0, MAX_MATCHED_CHARS)) ?? false;
   const padded = ` ${normalizeWords(text)} `;
   return match.any.some((phrase) => {
     const words = normalizeWords(phrase);
@@ -168,7 +195,7 @@ export function titleRuleRejects(rule: TitleRuleShape, title: string): boolean {
 function matchProblems(match: TitleMatch, path: (string | number)[], context: z.RefinementCtx): boolean {
   let valid = true;
   if (match.kind === "REGEX") {
-    const problem = regexProblem(match.pattern);
+    const problem = regexProblem(match.pattern) ?? (compilePattern(match.pattern) === null ? "A pattern could not be compiled." : null);
     if (problem) {
       context.addIssue({ code: "custom", path: [...path, "pattern"], message: problem });
       valid = false;

@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import {
   checkUserConfigDocument,
   checkUserConfigText,
-  findForbiddenKeys,
+  findForbiddenKeyPaths,
   findStrippedKeys,
   loadCatalogues,
   runUserConfigCheck,
@@ -20,6 +20,7 @@ import {
   buildTitleRulesSchema,
   mainRoleOf,
   regexProblem,
+  compilePattern,
   titleRuleRejects,
 } from "../../modules/policy/index.js";
 import { TimezoneRegionSchema, ToleranceOptionSchema } from "../../policy/stage3Contracts.js";
@@ -34,6 +35,7 @@ const minimal = () => structuredClone(example("minimal.yml"));
 const locations = () => structuredClone(example("hybrid-locations-freshness.yml"));
 const errorsOf = (document: unknown) => checkUserConfigDocument(document, catalogues).errors;
 const mentions = (document: unknown, needle: string) => errorsOf(document).some((error) => error.includes(needle));
+const matchesError = (document: unknown, pattern: RegExp) => errorsOf(document).some((error) => pattern.test(error));
 
 describe("starter files", () => {
   const files = fs.readdirSync(EXAMPLES).filter((name) => name.endsWith(".yml"));
@@ -49,10 +51,11 @@ describe("strictness", () => {
   it("refuses an unknown top-level key and an unknown nested key", () => {
     const a = minimal();
     a.extra = 1;
-    expect(mentions(a, "(file): unknown key (1): extra")).toBe(true);
+    expect(matchesError(a, /^\(file\): unknown key \(1\): <key #\d+>$/)).toBe(true);
+    expect(errorsOf(a).join("\n")).not.toContain("extra");
     const b = minimal();
     b.work_mode.home_base.planet = "x";
-    expect(mentions(b, "work_mode.home_base: unknown key (1): planet")).toBe(true);
+    expect(matchesError(b, /^work_mode\.home_base: unknown key \(1\): <key #\d+>$/)).toBe(true);
   });
   it("refuses a missing required section", () => {
     for (const section of ["profile_ref", "work_mode", "lane_intent", "roles", "schema_version", "config_name"]) {
@@ -69,7 +72,8 @@ describe("strictness", () => {
   it("refuses a key stage3 does not know, which the stored schema would drop silently", () => {
     const document = locations();
     document.stage3.compensation = { commercial_min_annual_sgd: 1, bonus_hint: 2 };
-    expect(mentions(document, "stage3.compensation.bonus_hint")).toBe(true);
+    expect(matchesError(document, /^stage3\.compensation\.<key #\d+>: Unknown key/)).toBe(true);
+    expect(errorsOf(document).join("\n")).not.toContain("bonus_hint");
   });
   it("lists the stripped keys of a nested structure", () => {
     expect(findStrippedKeys({ a: { b: 1, c: [{ d: 1, e: 2 }] } }, { a: { b: 1, c: [{ d: 1 }] } })).toEqual([["a", "c", 0, "e"]]);
@@ -163,7 +167,7 @@ describe("work_mode", () => {
     for (const key of ["unknown_work_mode", "unknown_work_authorization_needs_verification", "remote_without_territory_allowed", "reject_explicit_foreign_territory"]) {
       const document = locations();
       document.work_mode[key] = true;
-      expect(mentions(document, `work_mode: unknown key (1): ${key}`), key).toBe(true);
+      expect(matchesError(document, /^work_mode: unknown key \(1\): <key #\d+>$/), key).toBe(true);
     }
   });
   it("keeps the tolerance and time-zone values equal to the stage3 schema", () => {
@@ -346,6 +350,24 @@ describe("title rules", () => {
       expect(Date.now() - started, pattern).toBeLessThan(3000);
     }
   });
+  it("refuses a reversed repeat range and a reversed character range, and accepts ordered ones", () => {
+    for (const pattern of ["a{3,2}b", "[z-a]b", "[a-c9-0]", "x{10,1}", "[^z-a]"]) expect(regexProblem(pattern), pattern).not.toBeNull();
+    for (const pattern of ["a{2,3}b", "[a-z]b", "[a-]", "[-a]", "[\\d-z]", "[a-a]", "x{2,2}"]) expect(regexProblem(pattern), pattern).toBeNull();
+  });
+  it("never throws when the engine refuses a pattern: compilePattern and the matcher fail closed", () => {
+    expect(compilePattern("(")).toBeNull();
+    expect(compilePattern("a{3,2}")).toBeNull();
+    expect(compilePattern("[z-a]")).toBeNull();
+    expect(compilePattern("devops")).toBeInstanceOf(RegExp);
+    expect(titleRuleRejects({ scope: "TITLE", match: { kind: "REGEX", pattern: "[z-a]" } }, "anything")).toBe(false);
+  });
+  it("reports a rule the scanner or the engine refuses by path only, with no pattern text", () => {
+    for (const pattern of ["a{3,2}b", "[z-a]b"]) {
+      const text = problems([rule({ match: { kind: "REGEX", pattern } })]).join("\n");
+      expect(text).toContain("match.pattern");
+      expect(text).not.toContain(pattern);
+    }
+  });
   it("judges a dangerous pattern at once, whatever the example", { timeout: 5000 }, () => {
     const started = Date.now();
     const result = problems([rule({ match: { kind: "REGEX", pattern: "^(a|aa)+$" }, examples: { reject: ["a".repeat(60) + "!"], keep: ["b"] } })]);
@@ -376,7 +398,7 @@ describe("other sections", () => {
   it("has no field for the AI switch", () => {
     const document = example("ai-data-engineer.yml");
     document.ai_budget.enabled = true;
-    expect(mentions(document, "ai_budget: unknown key (1): enabled")).toBe(true);
+    expect(matchesError(document, /^ai_budget: unknown key \(1\): <key #\d+>$/)).toBe(true);
   });
   it("checks model routes and providers", () => {
     const document = minimal();
@@ -390,9 +412,9 @@ describe("other sections", () => {
   it("checks the schedule", () => {
     const document = locations();
     document.schedule.nightly_pipeline.active_hours_utc = { start: 3, end: 3 };
-    expect(mentions(document, "schedule.nightly_pipeline.active_hours_utc")).toBe(true);
+    expect(mentions(document, "schedule.<key #1>.active_hours_utc")).toBe(true);
     document.schedule.nightly_pipeline.min_interval_minutes = 0;
-    expect(mentions(document, "schedule.nightly_pipeline.min_interval_minutes")).toBe(true);
+    expect(mentions(document, "schedule.<key #1>.min_interval_minutes")).toBe(true);
   });
   it("keeps the lane weights rule and the lane keys of lane_intent", () => {
     const document = minimal();
@@ -423,12 +445,12 @@ describe("other sections", () => {
 });
 
 describe("keys named like a secret", () => {
+  const printed = (document: unknown, path: (string | number)[]) => errorsOf(document).filter((error) => error.endsWith("a key named like a secret or an address is not allowed in this file"));
   it("finds them anywhere and allows only profile_key and role type keys", () => {
-    expect(findForbiddenKeys({ a: { api_key: 1, b: [{ token: 2 }] }, connection_string: 3, db_url: 4, client_secret: 5, password: 6 }).sort()).toEqual(
-      ["a.<key #1>", "a.b.0.<key #1>", "<key #2>", "<key #3>", "<key #4>", "<key #5>"].sort(),
-    );
-    expect(findForbiddenKeys(minimal())).toEqual([]);
-    expect(findForbiddenKeys({ key: 1 })).toEqual(["<key #1>"]);
+    const paths = findForbiddenKeyPaths({ a: { api_key: 1, b: [{ token: 2 }] }, connection_string: 3, db_url: 4, client_secret: 5, password: 6 });
+    expect(paths).toEqual([["a", "api_key"], ["a", "b", 0, "token"], ["connection_string"], ["db_url"], ["client_secret"], ["password"]]);
+    expect(findForbiddenKeyPaths(minimal())).toEqual([]);
+    expect(findForbiddenKeyPaths({ key: 1 })).toEqual([["key"]]);
   });
   it("is an error in a config, whatever the section, and the key name is not echoed", () => {
     const document = minimal();
@@ -438,6 +460,7 @@ describe("keys named like a secret", () => {
     expect(errors.some((error) => /^work_mode\.<key #\d+>: a key named like a secret or an address is not allowed in this file$/.test(error))).toBe(true);
     expect(errors).toContain("sources.gmail.<key #2>: a key named like a secret or an address is not allowed in this file");
     expect(errors.join("\n")).not.toMatch(/api_key|password/);
+    expect(printed(document, []).length).toBe(2);
   });
   it("accepts null for the optional city and region, as absent", () => {
     const document = locations();
@@ -447,51 +470,72 @@ describe("keys named like a secret", () => {
     document.work_mode.remote_accepted_from = { scope: "REGION", region: null };
     expect(mentions(document, "work_mode.remote_accepted_from.region")).toBe(true);
   });
-  it("prints a key name only when it is a plain identifier of at most 64 characters", () => {
-    const long = "k".repeat(3000);
-    const document = minimal();
-    document[long] = 1;
-    document.work_mode[`${SECRET} spaced name`] = 1;
-    document.work_mode.client_secret_value = 1;
-    document.work_mode.plain_unknown = 1;
-    document.work_mode.office_days.accepted = [9];
-    document.sectors = { company_tag_industries: { [long]: 1, "bad key": 2 } };
-    const text = errorsOf(document).join("\n");
-    expect(text).not.toContain(long);
-    expect(text).not.toContain("spaced name");
-    expect(text).not.toContain("client_secret_value");
-    expect(text).not.toContain(SECRET);
-    expect(text).toContain("plain_unknown");
-    expect(text).toContain("<key");
-    expect(text.length).toBeLessThan(5000);
-  });
 });
 
-describe("key names in paths", () => {
-  it("masks a secret-shaped record key in a path, with its position", () => {
+describe("key names in output", () => {
+  const AWS_STYLE = "AKIAIOSFODNN7EXAMPLE";
+  const HEX_32 = "9f86d081884c7d659a2feaa0c55ad015";
+  const BASE32_SEED = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+  const looksLikeSecrets = [AWS_STYLE, HEX_32, BASE32_SEED, "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "sk-live-abc123"];
+
+  it("masks an unknown key whatever it looks like: an AWS-style id, a 32-hex string, a base32 seed", () => {
+    const document = minimal();
+    for (const key of looksLikeSecrets) document.work_mode[key] = 1;
+    const text = errorsOf(document).join("\n");
+    for (const key of looksLikeSecrets) expect(text).not.toContain(key);
+    expect(text).toMatch(/work_mode: unknown keys \(5\): <key #\d+>, <key #\d+>, <key #\d+>, <key #\d+>, <key #\d+>/);
+  });
+  it("masks an unknown key of any shape, including a plain lowercase one, a long one and one with spaces", () => {
+    const document = minimal();
+    document.work_mode.some_unknown = 1;
+    document.work_mode["Mixed Case"] = 1;
+    document.work_mode["k".repeat(3000)] = 1;
+    const text = errorsOf(document).join("\n");
+    expect(text).not.toMatch(/some_unknown|Mixed Case|kkkk/);
+    expect(text.length).toBeLessThan(2000);
+  });
+  it("masks an unknown key in the middle of a path", () => {
+    const document = minimal();
+    document.work_mode[HEX_32] = { deeper: { x: 1 } };
+    document.roles.role_types[0][AWS_STYLE] = { y: 1 };
+    const text = errorsOf(document).join("\n");
+    expect(text).not.toMatch(/9f86d081|AKIA|deeper/);
+  });
+  it("shows a key the schema knows, a catalogue code and a known section key", () => {
     const document = locations();
-    document.work_mode.work_authorization = { PT: "PERMIT", "api-key-9f3a": "PERMIT", Secret_Token_7: "PERMIT" };
+    document.work_mode.office_days.accepted = [9];
+    document.work_mode.work_authorization = { PT: "MAYBE", NL: "PERMIT" };
+    document.work_mode.timezone_preference = { EUROPE: 500 };
+    document.lane_intent.lane_weights.CORE_AI_DATA = 99;
+    document.stage3.freshness.list_age_limit_days = 0;
+    const errors = errorsOf(document);
+    expect(errors.some((error) => error.startsWith("work_mode.office_days.accepted.0:"))).toBe(true);
+    expect(errors.some((error) => error.startsWith("work_mode.work_authorization.PT:"))).toBe(true);
+    expect(errors.some((error) => error.startsWith("work_mode.timezone_preference.EUROPE:"))).toBe(true);
+    expect(errors.some((error) => error.startsWith("stage3.freshness.list_age_limit_days:"))).toBe(true);
+    expect(errors.join("\n")).not.toContain("<key");
+  });
+  it("masks a secret-shaped or unknown record key in a path, with its position, and shows the ISO code beside it", () => {
+    const document = locations();
+    document.work_mode.work_authorization = { PT: "PERMIT", "api-key-9f3a": "PERMIT", [AWS_STYLE]: "PERMIT", NL: "MAYBE" };
     const text = errorsOf(document).join("\n");
     expect(text).toContain("work_mode.work_authorization.<key #2>:");
     expect(text).toContain("work_mode.work_authorization.<key #3>:");
-    expect(text).not.toMatch(/api-key|9f3a|Secret_Token/);
-    expect(text).not.toContain("work_authorization.PT:");
+    expect(text).toContain("work_mode.work_authorization.NL:");
+    expect(text).not.toMatch(/api-key|9f3a|AKIA/);
   });
   it("masks a hyphenated secret-shaped top-level key everywhere it could be printed", () => {
     const document = minimal();
     document["client-secret-9f3a"] = { nested: 1 };
     const text = errorsOf(document).join("\n");
-    expect(text).toContain("unknown key (1): <key #1>");
-    expect(text).not.toMatch(/client-secret|9f3a/);
+    expect(text).toContain("unknown key (1): <key #");
+    expect(text).not.toMatch(/client-secret|9f3a|nested/);
   });
-  it("echoes a lowercase identifier and masks anything else", () => {
-    const document = minimal();
-    document.work_mode.home_base.some_unknown = 1;
-    document.work_mode.home_base["Mixed Case"] = 1;
+  it("masks a free-text record key such as a company tag", () => {
+    const document = example("ai-data-engineer.yml");
+    document.sectors.company_tag_industries = { [HEX_32]: "Undeclared" };
     const text = errorsOf(document).join("\n");
-    expect(text).toContain("some_unknown");
-    expect(text).toContain("<key #");
-    expect(text).not.toContain("Mixed Case");
+    expect(text).not.toContain(HEX_32);
   });
 });
 
@@ -578,6 +622,35 @@ describe("the checker command", () => {
     } finally {
       cleanup();
     }
+  });
+  it("reports a pattern the engine would refuse as exit 1 with the rule path, no pattern text and no stack trace", () => {
+    for (const pattern of ["a{3,2}b", "[z-a]b"]) {
+      const document = example("ai-data-engineer.yml");
+      document.title_rules[0].match = { kind: "REGEX", pattern };
+      delete document.title_rules[0].unless;
+      const { file, cleanup } = tmp("pattern.yml", yaml.dump(document));
+      try {
+        const result = run([file]);
+        expect(result.code).toBe(1);
+        expect(result.err).toContain("title_rules.0.match.pattern");
+        const all = result.err + result.out;
+        expect(all).not.toContain(pattern);
+        expect(all).not.toMatch(/SyntaxError|Invalid regular expression|\n\s+at /);
+      } finally {
+        cleanup();
+      }
+    }
+  });
+  it("turns an unexpected failure into exit 2 with a fixed message and nothing from the file", () => {
+    const err: string[] = [];
+    const code = runUserConfigCheck([path.join(EXAMPLES, "minimal.yml")], {
+      out: () => {
+        throw new Error(`boom ${SECRET}`);
+      },
+      err: (line) => err.push(line),
+    });
+    expect(code).toBe(2);
+    expect(err.join("\n")).toBe("The check stopped unexpectedly. Nothing from the file is shown.");
   });
   it("opens no database connection", () => {
     const sources = ["src/app/userConfig/check.ts", "src/app/userConfig/schema.ts", "scripts/check_user_config.ts"].map((file) => fs.readFileSync(path.join(ROOT, file), "utf8")).join("\n");

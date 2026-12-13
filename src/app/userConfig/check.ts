@@ -19,7 +19,8 @@ import {
   unknownMembers,
   workModeWarnings,
 } from "../../modules/policy/index.js";
-import { buildUserConfigSchema, findForbiddenKeys, printableKey, type UserConfigCatalogues } from "./schema.js";
+import { maskedKey, printPath } from "./keys.js";
+import { OPAQUE_SECTION_SCHEMAS, buildUserConfigSchema, findForbiddenKeyPaths, type UserConfigCatalogues } from "./schema.js";
 
 export const MAX_CONFIG_BYTES = 1_000_000;
 
@@ -63,29 +64,12 @@ export function loadCatalogues(): UserConfigCatalogues {
   };
 }
 
-/** A path with each key name masked unless it is plain; a masked key carries its position among its siblings. */
-function render(path: readonly (string | number)[], document: unknown): string {
-  if (path.length === 0) return "(file)";
-  let current: unknown = document;
-  const parts: string[] = [];
-  for (const segment of path) {
-    if (typeof segment === "number") {
-      parts.push(String(segment));
-    } else {
-      const siblings = current !== null && typeof current === "object" ? Object.keys(current) : [];
-      parts.push(printableKey(segment, siblings.indexOf(segment) + 1 || undefined));
-    }
-    current = current !== null && typeof current === "object" ? (current as Record<string | number, unknown>)[segment] : undefined;
-  }
-  return parts.join(".");
-}
-
 /**
- * One line per issue. The wording is fixed or comes from this repository; it never repeats a value of the file. A key
- * name of the file is printed only when it is a plain identifier of at most 64 characters that is not named like a
- * secret; any other key is written `<key>` (with its position among the unknown keys of the issue).
+ * One line per issue. The wording is fixed or comes from this repository; it never repeats a value of the file. The
+ * unknown keys of an issue are never named: each is written `<key #n>`, n being its position among the keys of its
+ * object in the file (`objectKeys`).
  */
-export function describeIssue(issue: ZodIssue): string {
+export function describeIssue(issue: ZodIssue, objectKeys: readonly string[] = []): string {
   switch (issue.code) {
     case "invalid_type":
       return /^Expected .*received/.test(issue.message) ? `expected ${issue.expected}, found ${issue.received}` : issue.message;
@@ -94,7 +78,7 @@ export function describeIssue(issue: ZodIssue): string {
     case "invalid_literal":
       return "not the required fixed value";
     case "unrecognized_keys":
-      return `unknown key${issue.keys.length === 1 ? "" : "s"} (${issue.keys.length}): ${issue.keys.map((key, index) => printableKey(key, index + 1)).join(", ")}`;
+      return `unknown key${issue.keys.length === 1 ? "" : "s"} (${issue.keys.length}): ${issue.keys.map((key) => maskedKey(key, objectKeys)).join(", ")}`;
     case "invalid_union":
     case "invalid_union_discriminator":
       return "does not match any allowed shape";
@@ -103,13 +87,29 @@ export function describeIssue(issue: ZodIssue): string {
   }
 }
 
+function valueAt(document: unknown, path: readonly (string | number)[]): unknown {
+  let current: unknown = document;
+  for (const segment of path) {
+    current = current !== null && typeof current === "object" ? (current as Record<string | number, unknown>)[segment] : undefined;
+  }
+  return current;
+}
+
 /** Checks parsed YAML or JSON. Pure given the catalogues. */
 export function checkUserConfigDocument(document: unknown, catalogues: UserConfigCatalogues): CheckResult {
-  const errors: string[] = findForbiddenKeys(document).map((where) => `${where}: a key named like a secret or an address is not allowed in this file`);
-  const result = buildUserConfigSchema(catalogues).safeParse(document);
+  const schema = buildUserConfigSchema(catalogues);
+  const print = (path: readonly (string | number)[], maskLast = false) => printPath(path, document, schema, OPAQUE_SECTION_SCHEMAS, maskLast);
+  const errors: string[] = findForbiddenKeyPaths(document).map(
+    (path) => `${print(path, true)}: a key named like a secret or an address is not allowed in this file`,
+  );
+  const result = schema.safeParse(document);
   const warnings: string[] = [];
   if (!result.success) {
-    errors.push(...result.error.issues.map((issue) => `${render(issue.path, document)}: ${describeIssue(issue)}`));
+    errors.push(...result.error.issues.map((issue) => {
+      const target = valueAt(document, issue.path);
+      const keys = target !== null && typeof target === "object" && !Array.isArray(target) ? Object.keys(target) : [];
+      return `${print(issue.path)}: ${describeIssue(issue, keys)}`;
+    }));
   } else {
     warnings.push(...workModeWarnings(result.data.work_mode));
   }
@@ -134,8 +134,21 @@ export interface CheckIo {
   err(line: string): void;
 }
 
-/** The command. Returns the exit code; the script sets it. */
+/**
+ * The command. Returns the exit code; the script sets it: 0 valid, 1 invalid, 2 the command could not run. Nothing
+ * thrown inside leaves this function: an unexpected failure is exit 2 with a fixed message, never a stack trace and
+ * never a pattern or a value of the file.
+ */
 export function runUserConfigCheck(argv: readonly string[], io: CheckIo): number {
+  try {
+    return runChecked(argv, io);
+  } catch {
+    io.err("The check stopped unexpectedly. Nothing from the file is shown.");
+    return 2;
+  }
+}
+
+function runChecked(argv: readonly string[], io: CheckIo): number {
   const files = argv.filter((arg) => !arg.startsWith("--"));
   if (files.length !== 1 || argv.some((arg) => arg.startsWith("--"))) {
     io.err("Usage: npm run config:check -- <user config file>");

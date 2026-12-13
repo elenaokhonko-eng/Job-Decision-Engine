@@ -22,6 +22,7 @@ export {
   MAX_REGEX_QUANTIFIERS,
   MAX_TITLE_RULES,
   buildTitleRulesSchema,
+  compilePattern,
   mainRoleOf,
   normalizeWords,
   regexProblem,

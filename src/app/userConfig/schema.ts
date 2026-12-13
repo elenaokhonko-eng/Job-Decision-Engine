@@ -163,33 +163,26 @@ const LaneIntentField = z.unknown().transform((raw, context): z.infer<typeof Lan
 const FORBIDDEN_KEY = /(secret|token|passw(or)?d|credential|api[-_]?key|private[-_]?key|access[-_]?key|bearer|dsn|connection|(^|[-_])key$|(^|[-_])url$)/i;
 const ALLOWED_KEY_PATHS = [/^profile_ref\.profile_key$/, /^roles\.role_types\.\d+\.key$/];
 
-const PLAIN_KEY = /^(?:[a-z_][a-z0-9_]{0,63}|[A-Z][A-Z0-9_]{0,63})$/;
-
-/** A key name is printed only when it is a plain identifier of at most 64 characters and not named like a secret. */
-export function isPlainKey(key: string): boolean {
-  return PLAIN_KEY.test(key) && !FORBIDDEN_KEY.test(key);
-}
-
-/** The key as it may be printed: itself when plain, else `<key>` (with its 1-based position when one is given). */
-export function printableKey(key: string, position?: number): string {
-  return isPlainKey(key) ? key : position === undefined ? "<key>" : `<key #${position}>`;
-}
+/**
+ * Sections whose schema is applied inside a transform, so a walk of the top-level schema cannot see their keys. The
+ * checker uses these to know which keys of the section the schema defines.
+ */
+export const OPAQUE_SECTION_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
+  stage3: Stage3Authoring,
+  lane_intent: LaneIntentPreferencesSchema,
+};
 
 /**
- * Dotted locations of every key named like a secret or an address, with indexes as numbers. A location never holds a key
- * name that is not a plain identifier: the offending key itself is written `<key #n>`, n being its position among its
- * siblings. Never returns a value.
+ * Paths (keys and array indexes) of every key named like a secret or an address. The last segment is the offending key
+ * itself: a caller must never print it. Never returns a value.
  */
-export function findForbiddenKeys(document: unknown, path: string[] = [], printed: string[] = []): string[] {
-  if (Array.isArray(document)) {
-    return document.flatMap((item, index) => findForbiddenKeys(item, [...path, String(index)], [...printed, String(index)]));
-  }
+export function findForbiddenKeyPaths(document: unknown, path: (string | number)[] = []): (string | number)[][] {
+  if (Array.isArray(document)) return document.flatMap((item, index) => findForbiddenKeyPaths(item, [...path, index]));
   if (document === null || typeof document !== "object") return [];
-  return Object.entries(document as Record<string, unknown>).flatMap(([key, value], index) => {
+  return Object.entries(document as Record<string, unknown>).flatMap(([key, value]) => {
     const here = [...path, key];
     const bad = FORBIDDEN_KEY.test(key) && !ALLOWED_KEY_PATHS.some((allowed) => allowed.test(here.join(".")));
-    const shown = [...printed, bad ? printableKey(key, index + 1) : printableKey(key)];
-    return [...(bad ? [shown.join(".")] : []), ...findForbiddenKeys(value, here, shown)];
+    return [...(bad ? [here] : []), ...findForbiddenKeyPaths(value, here)];
   });
 }
 
