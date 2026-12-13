@@ -45,6 +45,18 @@ export function matchNotApplicable(stateOrReason: string): string {
 export const RECHECK_LINK_NOT_READ = "RECHECK_LINK_NOT_READ";
 
 /**
+ * Recorded closures of a `BLOCKED_DEPENDENCY` task that the post-drain check `blocked_task_on_decided_job` counts and nothing
+ * else would ever close (src/tasks/blockedTaskClosure.ts, scripts/close_stale_blocked_tasks.ts). Each is a deliberate no-op,
+ * not a discharged result, and none is reopened by `enqueuePipelineTask` or a seed (see docs/architecture.md, section 10).
+ */
+/** A stage task waiting for posting content on a job version the job has since replaced: it can never run. */
+export const SUPERSEDED_BY_REPLACED_VERSION = "SUPERSEDED_BY_REPLACED_VERSION";
+/** A fetch task of a job that was decided from other content: the fetch is no longer needed. Nothing is requested. */
+export const FETCH_NOT_NEEDED_JOB_DECIDED = "FETCH_NOT_NEEDED_JOB_DECIDED";
+/** A stage task waiting for posting content on the job's current version, though the job has a current decision that needs no match. */
+export const CONTENT_WAIT_ON_DECIDED_JOB = "CONTENT_WAIT_ON_DECIDED_JOB";
+
+/**
  * The repair_action values under which a COMPLETED stage task legitimately has no result row. The completed-without-result check
  * trusts only these (prefix match): a misspelled or arbitrary repair_action cannot hide a lost result.
  */
@@ -56,6 +68,9 @@ export const DESIGNED_COMPLETION_REPAIR_ACTION_PREFIXES: readonly string[] = [
   "OUTCOME_CONFLICT_ON_TERMINAL_JOB",
   "SKIPPED_ARCHIVED_JOB",
   RECHECK_LINK_NOT_READ,
+  SUPERSEDED_BY_REPLACED_VERSION,
+  FETCH_NOT_NEEDED_JOB_DECIDED,
+  CONTENT_WAIT_ON_DECIDED_JOB,
   // Reconciled as satisfied or superseded by pipelineTaskCurrentness.
   "RECONCILED_",
 ];

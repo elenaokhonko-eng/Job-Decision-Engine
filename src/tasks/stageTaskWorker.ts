@@ -334,7 +334,24 @@ export interface PipelineStageWorkerDependencies {
   availabilityRecheck?: AvailabilityRecheckDependencies;
 }
 
+/** A task a seed WOULD enqueue, read without enqueueing it (`seedRecoverablePipelineTasks` with `selectOnly`). */
+export interface SeedSelectedCandidate {
+  readonly taskType: PipelineStageTaskType;
+  /** The candidate's task identity (the job version id for the stage seeds). */
+  readonly id: string;
+  readonly payload: Record<string, unknown>;
+}
+
+/** Rows one select-only read of a seed returns at most: wide enough that a bounded seed slot never hides a candidate. */
+export const SELECT_ONLY_READ_LIMIT = 5000;
+
 export interface SeedPipelineTasksSummary {
+  /** Set only by a `selectOnly` run: every candidate the seeds selected, in seed order. Nothing was enqueued. */
+  selectedCandidates?: SeedSelectedCandidate[];
+  /** `selectOnly` only: the seed types whose read returned SELECT_ONLY_READ_LIMIT rows, so a candidate beyond the limit could be missed. */
+  selectLimitHits?: PipelineStageTaskType[];
+  /** `selectOnly` only: the row limit of each seed read (SELECT_ONLY_READ_LIMIT unless a test lowers it). */
+  selectOnlyReadLimit?: number;
   inserted: number;
   existing: number;
   deferredByBudget: number;
@@ -1103,6 +1120,16 @@ async function selectAndEnqueue(
   const liveQuery = taskType === "NORMALIZE_OBSERVATION"
     ? { sql, params }
     : applyLiveJobScope(sql, params, { includeTestFixtures });
+  if (summary.selectedCandidates) {
+    // Select only: the same query, scope and builder as the real seed, read once and never enqueued.
+    const readLimit = summary.selectOnlyReadLimit ?? SELECT_ONLY_READ_LIMIT;
+    const limited = withSeedLimit(liveQuery.sql, liveQuery.params, readLimit);
+    const scopedQuery = scopeSeedQuery(limited.sql, limited.params, seedScope, readLimit);
+    const { rows } = await client.query<Record<string, unknown>>(scopedQuery.sql, scopedQuery.params);
+    for (const row of rows) summary.selectedCandidates.push({ taskType, ...build(row) });
+    if (rows.length >= readLimit && !(summary.selectLimitHits ??= []).includes(taskType)) summary.selectLimitHits.push(taskType);
+    return;
+  }
   let skippedArchived = 0;
   const result = await seedPastQueuedWork(maxSeedPerType, async (readLimit, slots) => {
     const limited = withSeedLimit(liveQuery.sql, liveQuery.params, readLimit);
@@ -1255,6 +1282,14 @@ export async function seedRecoverablePipelineTasks(
     includeTestFixtures?: boolean;
     routingDeferredReplayVersion?: string;
     timeBudgetMs?: number;
+    /**
+     * Read what the seeds would select and enqueue nothing: no seed task, no reopened blocked decision, no availability
+     * recheck. The candidates are returned in `summary.selectedCandidates`. Only the lane configuration read may seed an empty
+     * registry, as in a real run.
+     */
+    selectOnly?: boolean;
+    /** With `selectOnly`: a lower read limit per seed than SELECT_ONLY_READ_LIMIT (tests only). */
+    selectOnlyReadLimit?: number;
     /** The running gate version; defaults to GATE_VERSION. Injectable so the unparseable-version path is testable. */
     gateVersion?: string;
   } = {}
@@ -1269,6 +1304,7 @@ export async function seedRecoverablePipelineTasks(
     timeBudgetExceeded: false,
     skippedArchived: 0,
     byType: {},
+    ...(options.selectOnly ? { selectedCandidates: [], selectOnlyReadLimit: options.selectOnlyReadLimit ?? SELECT_ONLY_READ_LIMIT } : {}),
   };
   const maxPerType = options.maxSeedPerType ?? 200;
   const timeBudgetMs = Math.max(1, Math.min(options.timeBudgetMs ?? 15_000, 60_000));
@@ -1293,7 +1329,12 @@ export async function seedRecoverablePipelineTasks(
     // Registry-backed routing version, independent of lane budgets. Null when lanes come from FILES.
     let laneRoutingVersion: string | null = null;
     if (!routingDeferredReplayVersion || needsLaneRoutingVersion) {
-      const lanes = await loadWorkspaceLanesConfig(client as any, { context: ctx, seedIfEmpty: true });
+      // A select-only run never seeds the lane registry: seeding upserts lane revisions with their own BEGIN / COMMIT on this
+      // connection, which would commit a caller's simulated transaction. Without registry lanes it refuses instead.
+      const lanes = await loadWorkspaceLanesConfig(client as any, { context: ctx, seedIfEmpty: !options.selectOnly });
+      if (options.selectOnly && lanes.source !== "LANE_REGISTRY_DB") {
+        throw new Error("Refusing: the workspace has no active lanes in its lane registry, so the seeds cannot be read without seeding it; nothing was changed. Seed the registry first.");
+      }
       if (!routingDeferredReplayVersion) {
         routingDeferredReplayVersion = lanes.config.version || "routing_deferred_replay_v1";
       }
@@ -2210,7 +2251,7 @@ export async function seedRecoverablePipelineTasks(
     );
 
     // Before the seed: a blocked decision counts as outstanding and holds later work for its job version back.
-    if (!enabledTypes || enabledTypes.has("DECIDE_RECOMMENDATION")) {
+    if (!options.selectOnly && (!enabledTypes || enabledTypes.has("DECIDE_RECOMMENDATION"))) {
       summary.reopenedBlockedDecisions = await reopenBlockedDecisionTasks(client as any, ctx, { includeTestFixtures, jobVersionIds: seedScope.jobVersionIds });
     }
 
@@ -2325,7 +2366,7 @@ export async function seedRecoverablePipelineTasks(
     );
 
     // Postings whose verified-open window ran out are re-read through the normal queue.
-    if (!enabledTypes || enabledTypes.has("RECHECK_AVAILABILITY")) {
+    if (!options.selectOnly && (!enabledTypes || enabledTypes.has("RECHECK_AVAILABILITY"))) {
       const rechecks = await seedAvailabilityRechecks(client as pg.PoolClient, ctx, {
         limit: maxPerType,
         jobVersionIds: options.jobVersionIds,
