@@ -33,6 +33,9 @@ describe("local workspace launch plan", () => {
     expect(plan.streamlitArgs).toEqual([
       "-m", "streamlit", "run", "streamlit_app.py",
       "--server.address", API_HOST, "--server.port", "8501",
+      "--server.headless", "true",
+      "--server.enableCORS", "true", "--server.enableXsrfProtection", "true",
+      "--browser.gatherUsageStats", "false",
     ]);
   });
 
@@ -61,7 +64,7 @@ describe("local workspace launch plan", () => {
       envFile: {}, platform: "win32", generateToken: () => "t",
     });
     expect(plan.apiBaseUrl).toBe("http://127.0.0.1:3100");
-    expect(plan.streamlitArgs.at(-1)).toBe("8600");
+    expect(plan.streamlitArgs[plan.streamlitArgs.indexOf("--server.port") + 1]).toBe("8600");
     expect(plan.pythonCommand).toBe("C:/Python312/python.exe");
     expect(() => buildWorkspaceLaunchPlan({ env: { JDEC_WORKSPACE_API_PORT: "abc" }, envFile: {}, platform: "linux" }))
       .toThrow(/port number/);

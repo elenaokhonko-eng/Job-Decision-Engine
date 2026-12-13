@@ -112,6 +112,19 @@ either process, or pressing Ctrl+C, stops both. Without it, `python -m streamlit
 shows read-only data, and actions such as **Add to tracker**, **Prepare application documents**
 and the technical-error actions report that the local API isn't running.
 
+- With a database that is not a local PostgreSQL (for example Neon), name the branch you expect:
+  `npm run workspace -- --expect-branch=<br-...>` (or set `JDEC_WORKSPACE_EXPECT_BRANCH`). Before
+  anything starts, the launcher connects read-only, refuses unless the connection reports that branch
+  and the default workspace/user has an ACTIVE membership, and creates nothing. A local PostgreSQL is
+  not connected to and needs no branch.
+- It refuses to start while a Streamlit `secrets.toml` exists in `~/.streamlit` or `.streamlit/`
+  (Streamlit would copy its values into the environment). Keep keys in `.env.local` or your shell.
+- Each process gets only an allow-listed environment: the API gets the database URL, the token, the
+  model/provider settings and provider keys that document generation reads; Streamlit gets the
+  database URL (read-only fallback), the API address and token, and no provider key. Gmail, search,
+  LinkedIn, archiving, GitHub, evaluation, replay and proxy variables are not passed. The launcher
+  prints which model and key names were passed (names only).
+- Streamlit runs with CORS and XSRF protection on, bound to `127.0.0.1`.
 - The API token is `JDEC_API_TOKEN` from the environment or `.env.local`; when neither sets one, a
   random token is generated for the session. It is passed to both processes through their
   environment and is never printed.
