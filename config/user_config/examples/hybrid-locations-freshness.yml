@@ -1,5 +1,5 @@
-# A persona that exercises work_mode (accepted office days, ISO places, regions) and freshness. Every value is invented,
-# including the freshness numbers, which are examples and not recommendations.
+# A persona that exercises work_mode (accepted office days, ISO places, regions) and the list age limit. Every value is
+# invented, including the age limit, which is an example and not a recommendation.
 schema_version: user_config_v1
 config_name: Locations and freshness example
 profile_ref:
@@ -40,9 +40,6 @@ work_mode:
       enabled: true
     employer_exceptions: [Example Research Institute]
 stage3:
-  freshness:
-    max_posting_age_days: 45
-    list_age_limit_days: 30
   application_priority_weights:
     base_rank_pct: 60
     freshness_pct: 25
@@ -77,6 +74,14 @@ roles:
       status: NEUTRAL
       ordering: STANDARD
       kinds: [PRODUCT, DELIVERY_MANAGEMENT, AI_STRATEGY_LEADERSHIP, ENGINEERING_MANAGEMENT]
+lists:
+  list_age_limit_days: 30
+  size: 10
+  overall_size: 10
+  comparison_size: 10
+  comparison_unknown_role_size: 3
+  comparison_band: [0.2, 0.8]
+  seed: example-seed-2
 schedule:
   nightly_pipeline:
     min_interval_minutes: 720

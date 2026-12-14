@@ -12,6 +12,8 @@ export {
   MODEL_ROUTE_KEYS,
   USER_CONFIG_VERSION,
   buildUserConfigSchema,
+  crossSectionProblems,
+  crossSectionWarnings,
   OPAQUE_SECTION_SCHEMAS,
   findForbiddenKeyPaths,
   findStrippedKeys,

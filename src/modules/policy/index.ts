@@ -3,7 +3,11 @@ export {
   CatalogueMetaSchema,
   IsoCountryCatalogueSchema,
   M49CatalogueSchema,
+  REQUIRES_EMPLOYER_LISTS,
+  REQUIRES_POSTING_CONCEPTS,
   RejectRuleCatalogueSchema,
+  RequiresEvidence,
+  RequiresList,
   WORLD_REGION,
   buildLocationReference,
   unknownMembers,
@@ -12,6 +16,7 @@ export {
   type LocationReference,
   type M49Catalogue,
   type RejectRuleCatalogue,
+  type RequiresEvidenceItem,
 } from "./domain/catalogues.js";
 export {
   MAX_PHRASES_PER_MATCH,
@@ -35,9 +40,15 @@ export {
   TIMEZONE_REGIONS,
   TOLERANCE_OPTIONS,
   WORK_MODES,
+  WORK_MODE_FIELD_EFFECT,
+  WORK_MODE_RANK_NESTED_PATHS,
   buildWorkModeSchema,
+  joinWorkMode,
+  splitWorkMode,
   workModeWarnings,
   type WorkMode,
+  type WorkModeGatePayload,
+  type WorkModeRankingPayload,
   type WorkModeSection,
 } from "./domain/workMode.js";
 export { WorkRulesSchema, type WorkRulesSection } from "./domain/workRules.js";

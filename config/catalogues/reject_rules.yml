@@ -2,8 +2,9 @@
 # Generic engine content: no personal data, no employers. A rule rejects only when its match holds on the title (or on
 # its main role) and its exception does not; unclear titles are never rejected. Each template is itself checked by the
 # same validator as a user rule (a test runs it), so its examples must behave as written.
-# Not here yet, pending ADR 0002 questions 14 and 15: a never-list template that takes its phrases from
-# roles.never_title_phrases, and a consulting or client-facing architecture template that needs quotable evidence.
+# A rule may carry `unless` (a qualifier that keeps the job) and `requires` (evidence needed beyond the title, any one of
+# a closed list: EMPLOYER_IN_LIST consulting, or POSTING_SENTENCE CLIENT_FACING_WORK; without it the rule never rejects).
+# Not here yet, pending ADR 0002 question 14: a never-list template that takes its phrases from roles.never_title_phrases.
 _meta:
   catalogue: reject_rules
   version: "1"
@@ -74,3 +75,22 @@ templates:
     examples:
       reject: [Senior Firmware Engineer]
       keep: ["Software Engineer, Hardware Accelerators"]
+  - id: consulting_client_facing_architecture
+    label: Client-facing or consulting architecture titles
+    description: Architect titles that name client-facing or consulting work. Rejects only with evidence beyond the title (a consulting employer, or a quotable client-facing sentence); an AI or ML role word keeps the job.
+    reason_code: NON_TARGET_ROLE_FAMILY
+    scope: TITLE
+    match:
+      kind: PHRASES
+      any: [client facing architect, customer facing architect, consulting architect]
+    unless:
+      kind: PHRASES
+      any: [ai, ml, machine learning]
+    requires:
+      - kind: EMPLOYER_IN_LIST
+        list: consulting
+      - kind: POSTING_SENTENCE
+        concept: CLIENT_FACING_WORK
+    examples:
+      reject: [Client Facing Architect, Consulting Architect Cloud]
+      keep: ["Client Facing Architect, Applied AI", "Platform Architect"]

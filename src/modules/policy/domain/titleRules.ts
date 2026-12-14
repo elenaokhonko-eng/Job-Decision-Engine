@@ -7,7 +7,7 @@
  */
 import { z } from "zod";
 
-import { PhraseMatch, RegexMatch, TitleScope, type RejectRuleCatalogue } from "./catalogues.js";
+import { PhraseMatch, RegexMatch, RequiresList, TitleScope, type RejectRuleCatalogue } from "./catalogues.js";
 
 export const MAX_REGEX_LENGTH = 200;
 export const MAX_PHRASES_PER_MATCH = 100;
@@ -182,11 +182,19 @@ function matches(match: TitleMatch, text: string): boolean {
 export interface TitleRuleShape {
   scope: z.infer<typeof TitleScope>;
   match: TitleMatch;
+  /** A qualifier that keeps the job: when it holds on the same text as the match, the rule does not reject. */
   unless?: TitleMatch | undefined;
+  /** Evidence needed beyond the title, any one of which is enough. Without it the rule never rejects. */
+  requires?: z.infer<typeof RequiresList> | undefined;
 }
 
-/** True when the rule rejects the title: its match holds and its exception does not. Assumes valid patterns. */
-export function titleRuleRejects(rule: TitleRuleShape, title: string): boolean {
+/**
+ * True when the rule rejects the title: its match holds, its `unless` does not, and, if the rule has `requires`, the
+ * caller says the evidence is quoted (`evidenceFound`, false unless stated: no evidence, no rejection). The caller
+ * that reads a job finds the evidence (employer list, posting sentence); this function never does. Assumes valid patterns.
+ */
+export function titleRuleRejects(rule: TitleRuleShape, title: string, evidenceFound = false): boolean {
+  if (rule.requires !== undefined && !evidenceFound) return false;
   const text = rule.scope === "TITLE_MAIN_ROLE" ? mainRoleOf(title) : title;
   if (!matches(rule.match, text)) return false;
   return !(rule.unless && matches(rule.unless, text));
@@ -224,7 +232,14 @@ export function buildTitleRulesSchema(catalogue: RejectRuleCatalogue) {
     reason_code: z.string(),
     scope: TitleScope,
     match: Match,
+    /** A qualifier (phrases or a pattern) that keeps the job: an AI or ML role word, say. Judged on the same text as `match`. */
     unless: Match.optional(),
+    /**
+     * Evidence the rule needs beyond the title, as a closed list (any one is enough): the employer is in a named
+     * employer list of `sectors`, or the posting states a named concept in a quotable sentence. Without it the rule
+     * does not reject and the job ranks lower. Absent means the title alone decides.
+     */
+    requires: RequiresList.optional(),
     note: z.string().trim().min(1).max(300).optional(),
     /** The catalogue template this rule started from, if any. Informational. */
     template: Id.optional(),
@@ -239,13 +254,15 @@ export function buildTitleRulesSchema(catalogue: RejectRuleCatalogue) {
     const matchOk = matchProblems(rule.match, ["match"], context);
     const unlessOk = rule.unless ? matchProblems(rule.unless, ["unless"], context) : true;
     if (!matchOk || !unlessOk) return;
+    // A reject example is judged as if the evidence were found (an example is a title, it carries no employer); a keep
+    // example must be kept even then, so an `unless` word in a title always keeps it.
     for (const [index, title] of rule.examples.reject.entries()) {
-      if (!titleRuleRejects(rule, title)) {
+      if (!titleRuleRejects(rule, title, true)) {
         context.addIssue({ code: "custom", path: ["examples", "reject", index], message: "This example should be rejected by the rule and is not." });
       }
     }
     for (const [index, title] of rule.examples.keep.entries()) {
-      if (titleRuleRejects(rule, title)) {
+      if (titleRuleRejects(rule, title, true)) {
         context.addIssue({ code: "custom", path: ["examples", "keep", index], message: "This example should be kept and the rule rejects it." });
       }
     }

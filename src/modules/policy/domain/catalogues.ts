@@ -114,6 +114,35 @@ const Described = z.object({ id: z.string().regex(/^[A-Z][A-Z0-9_]*$/), label: T
 export const PhraseMatch = z.object({ kind: z.literal("PHRASES"), any: z.array(Text).min(1) }).strict();
 export const RegexMatch = z.object({ kind: z.literal("REGEX"), pattern: Text }).strict();
 
+/** The employer lists (fields of the `sectors` section) a rule may name as evidence. Closed: a new list is a code change. */
+export const REQUIRES_EMPLOYER_LISTS = ["consulting"] as const;
+/** The posting-sentence concepts a rule may name as evidence. Each is found by engine code and stored as a quoted sentence. */
+export const REQUIRES_POSTING_CONCEPTS = ["CLIENT_FACING_WORK"] as const;
+
+/**
+ * One kind of evidence a title rule needs beyond the title. A closed structure, never free text and never code.
+ * EMPLOYER_IN_LIST: the employer is in the named list of the `sectors` section.
+ * POSTING_SENTENCE: the posting holds a quotable sentence that states the named concept.
+ */
+export const RequiresEvidence = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("EMPLOYER_IN_LIST"), list: z.enum(REQUIRES_EMPLOYER_LISTS) }).strict(),
+  z.object({ kind: z.literal("POSTING_SENTENCE"), concept: z.enum(REQUIRES_POSTING_CONCEPTS) }).strict(),
+]);
+export type RequiresEvidenceItem = z.infer<typeof RequiresEvidence>;
+
+/**
+ * `requires` of a title rule: a list of evidence, any one of which is enough. Without evidence the rule does not reject.
+ * At most one entry per distinct evidence.
+ */
+export const RequiresList = z.array(RequiresEvidence).min(1).max(4).superRefine((list, context) => {
+  const seen = new Set<string>();
+  for (const [index, entry] of list.entries()) {
+    const key = entry.kind === "EMPLOYER_IN_LIST" ? `E:${entry.list}` : `P:${entry.concept}`;
+    if (seen.has(key)) context.addIssue({ code: "custom", path: [index], message: "The same evidence is listed twice." });
+    seen.add(key);
+  }
+});
+
 export const RejectRuleCatalogueSchema = z.object({
   _meta: CatalogueMetaSchema,
   effects: z.array(Described).min(1),
@@ -130,6 +159,7 @@ export const RejectRuleCatalogueSchema = z.object({
     scope: TitleScope,
     match: z.discriminatedUnion("kind", [PhraseMatch, RegexMatch]),
     unless: z.discriminatedUnion("kind", [PhraseMatch, RegexMatch]).optional(),
+    requires: RequiresList.optional(),
     examples: z.object({ reject: z.array(Text).min(1), keep: z.array(Text).min(1) }).strict(),
   }).strict()).min(1),
 }).strict().superRefine((catalogue, context) => {

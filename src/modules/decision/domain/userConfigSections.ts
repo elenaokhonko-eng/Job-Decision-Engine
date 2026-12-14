@@ -54,7 +54,16 @@ export const SectorsSchema = z.object(sectorFields).strict().superRefine((sector
 });
 export type SectorsSection = z.infer<typeof SectorsSchema>;
 
-export const ListsSchema = z.object(listFields).strict().superRefine((lists, context) => {
+/**
+ * How old a posting may be and still appear in the top lists (ADR 0002 decision 12). It has NO default and no
+ * `.default()`: the user sets it (the wizard has a screen for it), so a `lists` section without it is invalid. Age
+ * counts from the later of posting and repost date; a posting without a date counts from the day it was first seen
+ * (fixed engine rule, not a field). Past the limit a job moves to the older-postings group and returns on a repost.
+ * It never rejects. It sits in `lists`, which no stage reads for currentness, so changing it re-gates nothing.
+ */
+export const ListAgeLimitDays = z.number().int().positive();
+
+export const ListsSchema = z.object({ ...listFields, list_age_limit_days: ListAgeLimitDays }).strict().superRefine((lists, context) => {
   refineLists(lists, (message) => context.addIssue({ code: "custom", message }));
 });
 export type ListsSection = z.infer<typeof ListsSchema>;

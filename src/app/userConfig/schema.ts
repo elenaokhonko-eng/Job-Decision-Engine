@@ -48,7 +48,12 @@ export const ProfileRefSchema = z.object({ profile_key: z.string().regex(/^[a-z_
 export const AiBudgetSchema = z.object({
   requirements: z.object({ daily_budget: Count, per_pass_cap: Count }).strict().optional(),
   embedding: z.object({ total_cap: Count }).strict().optional(),
-  evaluation: z.object({ daily_cap: Count }).strict().optional(),
+  /**
+   * `daily_cap`: the most jobs sent to AI evaluation in one day. A positive whole number, no default (the owner sets
+   * the starting value). It sits BESIDE the per-run limit (`maximum_ai_interpretations_per_run` in each lane file), it
+   * does not replace it: the lower of the two applies. Enforcement is a later change; today this is only validated.
+   */
+  evaluation: z.object({ daily_cap: z.number().int().positive().max(1_000_000) }).strict().optional(),
 }).strict().superRefine((budget, context) => {
   if (budget.requirements && budget.requirements.per_pass_cap > budget.requirements.daily_budget) {
     context.addIssue({ code: "custom", path: ["requirements", "per_pass_cap"], message: "per_pass_cap cannot exceed daily_budget." });
@@ -104,17 +109,18 @@ export function buildSourcesSchema(catalogues: Pick<UserConfigCatalogues, "sourc
 }
 
 /**
- * The `stage3` section reuses `Stage3WorkPreferencesSchema` unchanged, with three differences that only the authoring
- * file has: `mobility` is refused (every field of it now lives in `work_mode`), the two freshness fields that no code
- * reads are refused (posting age never rejects), and `freshness.list_age_limit_days` is added. A key the stage3 schema
- * does not know is an error here, where the stored schema would drop it silently.
+ * The `stage3` section reuses `Stage3WorkPreferencesSchema` unchanged, with differences that only the authoring file
+ * has: `mobility` is refused (every field of it now lives in `work_mode`); every `freshness` field is refused, because
+ * posting age never rejects and the one age number, the list limit, is `lists.list_age_limit_days` (ADR 0002 decisions
+ * 3 and 12). `stage3` gets no new field. The stored `Stage3WorkPreferencesSchema` is not touched, so a stored revision
+ * that holds `freshness.max_posting_age_days` still parses; only the converter that writes a file drops it. A key the
+ * stage3 schema does not know is an error here, where the stored schema would drop it silently.
  */
 const Stage3Authoring = Stage3WorkPreferencesSchema.extend({
   mobility: z.undefined({ message: "Moved: every mobility field is now under work_mode." }).optional(),
   freshness: z.object({
-    max_posting_age_days: z.number().int().min(1).optional(),
-    /** TODO(ADR 0002 question 17): no default and no value is settled; required once ranking is published. */
-    list_age_limit_days: z.number().int().min(1).optional(),
+    max_posting_age_days: z.undefined({ message: "Dropped: it was information only. The one age number is lists.list_age_limit_days." }).optional(),
+    list_age_limit_days: z.undefined({ message: "Moved: it is lists.list_age_limit_days." }).optional(),
     stale_gate_disposition: z.undefined({ message: "Retired: posting age never rejects, so this setting no longer exists." }).optional(),
     freshness_ranking_weight: z.undefined({ message: "Retired: the Top 10 weight is application_priority_weights.freshness_pct." }).optional(),
   }).strict().default({}),
@@ -195,7 +201,7 @@ export function buildUserConfigSchema(catalogues: UserConfigCatalogues) {
     profile_ref: ProfileRefSchema,
     work_mode: buildWorkModeSchema(places),
     work_rules: WorkRulesSchema.optional(),
-    /** TODO(ADR 0002 questions 14, 15): never-list roles and `requires` evidence are not settled; no field yet. */
+    /** TODO(ADR 0002 question 14): a never-list rule that takes its phrases from roles.never_title_phrases is not built yet. */
     title_rules: buildTitleRulesSchema(catalogues.rejectRules).optional(),
     stage3: Stage3Field.optional(),
     lane_intent: LaneIntentField,
@@ -209,3 +215,30 @@ export function buildUserConfigSchema(catalogues: UserConfigCatalogues) {
   }).strict();
 }
 export type UserConfig = z.infer<ReturnType<typeof buildUserConfigSchema>>;
+
+/**
+ * Problems that need two sections at once, so no single section schema can see them. Pure; paths and fixed messages
+ * only, never a value.
+ */
+export function crossSectionProblems(config: UserConfig): { path: (string | number)[]; message: string }[] {
+  const problems: { path: (string | number)[]; message: string }[] = [];
+  const consulting = config.sectors?.consulting;
+  const hasConsultingList = consulting !== undefined && (consulting.employers.length > 0 || consulting.employer_name_words.length > 0);
+  for (const [index, rule] of (config.title_rules ?? []).entries()) {
+    const needsList = rule.requires?.some((entry) => entry.kind === "EMPLOYER_IN_LIST" && entry.list === "consulting") ?? false;
+    const hasSentence = rule.requires?.some((entry) => entry.kind === "POSTING_SENTENCE") ?? false;
+    if (needsList && !hasSentence && !hasConsultingList) {
+      problems.push({ path: ["title_rules", index, "requires"], message: "The rule needs the consulting employer list, and sectors.consulting holds no employer and no employer-name word, so it can never reject." });
+    }
+  }
+  return problems;
+}
+
+/** Things worth a second look across sections that are not errors. Never holds a value from the file. */
+export function crossSectionWarnings(config: UserConfig): string[] {
+  const warnings: string[] = [];
+  if (config.lists === undefined) {
+    warnings.push("lists is missing, so no list age limit is set (lists.list_age_limit_days has no default); set it before ranking is published.");
+  }
+  return warnings;
+}

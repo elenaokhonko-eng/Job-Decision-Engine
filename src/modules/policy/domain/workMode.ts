@@ -111,3 +111,75 @@ export function workModeWarnings(mode: WorkModeSection): string[] {
   }
   return warnings;
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Storage split (ADR 0002 decision 1). The user edits one `work_mode` section. Publishing stores it as two domains:
+// `work_mode` (what the gate reads) and `work_mode_ranking` (what only ranking reads), so an edit to a ranking-only
+// field provably re-gates nothing. The declaration below says which field is which; the split is pure and lossless.
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * Who reads each top-level field of the section. GATE: the gate reads it, so a change can re-gate jobs. RANK: only
+ * ranking reads it. `satisfies` makes a new field of the schema a compile error until it is classified here.
+ */
+export const WORK_MODE_FIELD_EFFECT = {
+  accepted_modes: "GATE",
+  preference_order: "RANK",
+  office_days: "GATE",
+  home_base: "GATE",
+  preferred_locations: "RANK",
+  remote_accepted_from: "GATE",
+  work_authorization: "GATE",
+  travel: "GATE",
+  living_travel: "GATE",
+  timezone_preference: "RANK",
+  exceptions: "GATE",
+} as const satisfies Record<keyof WorkModeSection, "GATE" | "RANK">;
+
+/** Fields that are RANK inside a section that is otherwise GATE: dotted paths, one level deep. */
+export const WORK_MODE_RANK_NESTED_PATHS = ["living_travel.max_days_single_foreign_location"] as const;
+
+type RankTop = { [K in keyof typeof WORK_MODE_FIELD_EFFECT]: (typeof WORK_MODE_FIELD_EFFECT)[K] extends "RANK" ? K : never }[keyof typeof WORK_MODE_FIELD_EFFECT];
+type LivingTravel = NonNullable<WorkModeSection["living_travel"]>;
+
+/** The part of the section the gate reads: the `work_mode` domain. */
+export type WorkModeGatePayload = Omit<WorkModeSection, RankTop | "living_travel"> & { living_travel?: Omit<LivingTravel, "max_days_single_foreign_location"> };
+/** The part only ranking reads: the `work_mode_ranking` domain. */
+export type WorkModeRankingPayload = Pick<WorkModeSection, RankTop> & { living_travel?: Pick<LivingTravel, "max_days_single_foreign_location"> };
+
+const has = (object: object, key: string): boolean => Object.prototype.hasOwnProperty.call(object, key);
+
+/**
+ * Splits a validated `work_mode` section into the two domain payloads. Every field lands in exactly one of them and
+ * `joinWorkMode` returns the input. A GATE parent that holds a RANK field keeps its place in the gate payload (empty
+ * if nothing else is left), so the join needs no guess about whether the parent existed.
+ */
+export function splitWorkMode(section: WorkModeSection): { work_mode: WorkModeGatePayload; work_mode_ranking: WorkModeRankingPayload } {
+  const gate: Record<string, unknown> = {};
+  const rank: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(section)) {
+    (WORK_MODE_FIELD_EFFECT[key as keyof typeof WORK_MODE_FIELD_EFFECT] === "RANK" ? rank : gate)[key] = structuredClone(value);
+  }
+  for (const nested of WORK_MODE_RANK_NESTED_PATHS) {
+    const [parent, child] = nested.split(".") as [string, string];
+    const source = gate[parent];
+    if (source !== null && typeof source === "object" && has(source, child)) {
+      const object = source as Record<string, unknown>;
+      rank[parent] = { ...(rank[parent] as object | undefined), [child]: object[child] };
+      delete object[child];
+    }
+  }
+  return { work_mode: gate as WorkModeGatePayload, work_mode_ranking: rank as WorkModeRankingPayload };
+}
+
+/** Joins the two payloads back into the section. The inverse of `splitWorkMode`; it does not validate. */
+export function joinWorkMode(gate: WorkModeGatePayload, ranking: WorkModeRankingPayload): WorkModeSection {
+  const joined: Record<string, unknown> = structuredClone(gate) as Record<string, unknown>;
+  for (const [key, value] of Object.entries(ranking)) {
+    const existing = joined[key];
+    joined[key] = existing !== null && typeof existing === "object" && !Array.isArray(existing)
+      ? { ...existing, ...structuredClone(value as object) }
+      : structuredClone(value);
+  }
+  return joined as WorkModeSection;
+}

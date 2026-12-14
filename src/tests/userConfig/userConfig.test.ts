@@ -15,18 +15,22 @@ import {
   runUserConfigCheck,
   type UserConfigCatalogues,
 } from "../../app/userConfig/index.js";
-import { ROLE_KINDS } from "../../modules/decision/index.js";
+import { ListsSchema, ROLE_KINDS } from "../../modules/decision/index.js";
 import {
   TIMEZONE_REGIONS,
   TOLERANCE_OPTIONS,
+  WORK_MODE_FIELD_EFFECT,
+  WORK_MODE_RANK_NESTED_PATHS,
   buildLocationReference,
+  joinWorkMode,
+  splitWorkMode,
   buildTitleRulesSchema,
   mainRoleOf,
   regexProblem,
   compilePattern,
   titleRuleRejects,
 } from "../../modules/policy/index.js";
-import { TimezoneRegionSchema, ToleranceOptionSchema } from "../../policy/stage3Contracts.js";
+import { Stage3WorkPreferencesSchema, TimezoneRegionSchema, ToleranceOptionSchema } from "../../policy/stage3Contracts.js";
 
 const ROOT = path.resolve(__dirname, "../../..");
 const EXAMPLES = path.join(ROOT, "config/user_config/examples");
@@ -179,28 +183,48 @@ describe("work_mode", () => {
   });
 });
 
-describe("freshness", () => {
-  it("accepts max_posting_age_days and list_age_limit_days, both optional", () => {
+describe("list age limit and freshness", () => {
+  it("has the limit in lists, set by the starter files", () => {
+    expect(locations().lists.list_age_limit_days).toBe(30);
+    expect(example("ai-data-engineer.yml").lists.list_age_limit_days).toBe(45);
+    expect(errorsOf(locations())).toEqual([]);
+  });
+  it("has no default: a lists section without the limit is invalid, and no default is filled in", () => {
     const document = locations();
-    expect(document.stage3.freshness.list_age_limit_days).toBeDefined();
-    expect(errorsOf(document)).toEqual([]);
-    delete document.stage3.freshness.list_age_limit_days;
-    delete document.stage3.freshness.max_posting_age_days;
-    expect(errorsOf(document)).toEqual([]);
+    delete document.lists.list_age_limit_days;
+    expect(mentions(document, "lists.list_age_limit_days")).toBe(true);
+    expect(ListsSchema.safeParse(document.lists).success).toBe(false);
+    expect(ListsSchema.safeParse({ ...locations().lists }).success).toBe(true);
+  });
+  it("warns, without failing, when there is no lists section at all", () => {
+    const result = checkUserConfigDocument(minimal(), catalogues);
+    expect(result.errors).toEqual([]);
+    expect(result.warnings.some((warning) => warning.includes("lists.list_age_limit_days"))).toBe(true);
+    expect(checkUserConfigDocument(locations(), catalogues).warnings.some((warning) => warning.includes("list_age_limit_days"))).toBe(false);
   });
   it("refuses a limit that is not a positive whole number", () => {
-    for (const value of [0, -3, 2.5, "30"]) {
+    for (const value of [0, -3, 2.5, "30", null]) {
       const document = locations();
-      document.stage3.freshness.list_age_limit_days = value;
-      expect(mentions(document, "stage3.freshness.list_age_limit_days"), String(value)).toBe(true);
+      document.lists.list_age_limit_days = value;
+      expect(mentions(document, "lists.list_age_limit_days"), String(value)).toBe(true);
     }
   });
-  it("refuses the retired fields, so age can never reject", () => {
-    for (const key of ["stale_gate_disposition", "freshness_ranking_weight"]) {
+  it("refuses every freshness field under stage3: the limit moved, the information-only number is dropped, two are retired", () => {
+    const wanted: Record<string, string> = {
+      list_age_limit_days: "Moved",
+      max_posting_age_days: "Dropped",
+      stale_gate_disposition: "Retired",
+      freshness_ranking_weight: "Retired",
+    };
+    for (const [key, word] of Object.entries(wanted)) {
       const document = locations();
-      document.stage3.freshness[key] = key === "stale_gate_disposition" ? "HARD_REJECT" : 10;
-      expect(mentions(document, `stage3.freshness.${key}: Retired`), key).toBe(true);
+      document.stage3.freshness = { [key]: key === "stale_gate_disposition" ? "HARD_REJECT" : 10 };
+      expect(mentions(document, `stage3.freshness.${key}: ${word}`), key).toBe(true);
     }
+  });
+  it("keeps the stored stage3 schema unchanged, so a stored revision with max_posting_age_days still parses", () => {
+    const stored = Stage3WorkPreferencesSchema.safeParse({ freshness: { max_posting_age_days: 45, stale_gate_disposition: "WARN", freshness_ranking_weight: 10 } });
+    expect(stored.success).toBe(true);
   });
   it("refuses stage3.mobility, which moved to work_mode", () => {
     const document = locations();
@@ -395,8 +419,23 @@ describe("other sections", () => {
     document.ai_budget.requirements.per_pass_cap = 500;
     expect(mentions(document, "ai_budget.requirements.per_pass_cap")).toBe(true);
     const evaluation = example("ai-data-engineer.yml");
-    evaluation.ai_budget.evaluation.daily_cap = -1;
-    expect(mentions(evaluation, "ai_budget.evaluation.daily_cap")).toBe(true);
+    for (const value of [-1, 0, 1.5, "40"]) {
+      evaluation.ai_budget.evaluation = { daily_cap: value };
+      expect(mentions(evaluation, "ai_budget.evaluation.daily_cap"), String(value)).toBe(true);
+    }
+    evaluation.ai_budget.evaluation = { daily_cap: 25 };
+    expect(errorsOf(evaluation)).toEqual([]);
+  });
+  it("leaves daily_cap out of the starter files: the owner sets it, and it has no default", () => {
+    const document = example("ai-data-engineer.yml");
+    expect(document.ai_budget.evaluation).toBeUndefined();
+    expect(errorsOf(document)).toEqual([]);
+    document.ai_budget.evaluation = {};
+    expect(mentions(document, "ai_budget.evaluation.daily_cap")).toBe(true);
+  });
+  it("documents in the schema source that the daily cap sits beside the per-run limit and the lower applies", () => {
+    const source = fs.readFileSync(path.join(ROOT, "src/app/userConfig/schema.ts"), "utf8");
+    expect(source).toMatch(/BESIDE the per-run limit[\s\S]*the lower of the two applies/);
   });
   it("has no field for the AI switch", () => {
     const document = example("ai-data-engineer.yml");
@@ -510,7 +549,7 @@ describe("key names in output", () => {
     document.work_mode.work_authorization = { PT: "MAYBE", NL: "PERMIT" };
     document.work_mode.timezone_preference = { EUROPE: 500 };
     document.lane_intent.lane_weights.CORE_AI_DATA = 99;
-    document.stage3.freshness.list_age_limit_days = 0;
+    document.stage3.freshness = { list_age_limit_days: 0 };
     const errors = errorsOf(document);
     expect(errors.some((error) => error.startsWith("work_mode.office_days.accepted.0:"))).toBe(true);
     expect(errors.some((error) => error.startsWith("work_mode.work_authorization.PT:"))).toBe(true);
@@ -726,5 +765,181 @@ describe("record schemas whose keys are a closed set", () => {
     closedRecords(buildUserConfigSchema(catalogues), "", found, seen);
     for (const [name, section] of Object.entries(OPAQUE_SECTION_SCHEMAS)) closedRecords(section, name, found, seen);
     expect(found.sort()).toEqual([...REVIEWED].sort());
+  });
+});
+
+describe("title rules: requires and unless", () => {
+  const schema = buildTitleRulesSchema(catalogues.rejectRules);
+  const rule = (overrides: Record<string, unknown> = {}) => ({
+    id: "client_architect",
+    effect: "HARD_REJECT",
+    reason_code: "NON_TARGET_ROLE_FAMILY",
+    scope: "TITLE",
+    match: { kind: "PHRASES", any: ["client facing architect"] },
+    unless: { kind: "PHRASES", any: ["ai", "ml"] },
+    requires: [{ kind: "EMPLOYER_IN_LIST", list: "consulting" }, { kind: "POSTING_SENTENCE", concept: "CLIENT_FACING_WORK" }],
+    examples: { reject: ["Client Facing Architect"], keep: ["Client Facing Architect, Applied AI", "Platform Architect"] },
+    ...overrides,
+  });
+  const problems = (rules: unknown[]) => {
+    const result = schema.safeParse(rules);
+    return result.success ? [] : result.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`);
+  };
+  const parsed = () => {
+    const result = schema.safeParse([rule()]);
+    if (!result.success) throw new Error("rule should be valid");
+    return result.data[0]!;
+  };
+
+  it("accepts a rule with requires and unless", () => expect(problems([rule()])).toEqual([]));
+  it("without evidence the rule never rejects; with evidence it rejects, unless the qualifier holds", () => {
+    const valid = parsed();
+    expect(titleRuleRejects(valid, "Client Facing Architect")).toBe(false);
+    expect(titleRuleRejects(valid, "Client Facing Architect", false)).toBe(false);
+    expect(titleRuleRejects(valid, "Client Facing Architect", true)).toBe(true);
+    expect(titleRuleRejects(valid, "Client Facing Architect, ML Platform", true)).toBe(false);
+    expect(titleRuleRejects(valid, "Platform Architect", true)).toBe(false);
+  });
+  it("a rule without requires is decided by the title alone", () => {
+    const result = schema.safeParse([rule({ requires: undefined })]);
+    expect(result.success).toBe(true);
+    if (result.success) expect(titleRuleRejects(result.data[0]!, "Client Facing Architect")).toBe(true);
+  });
+  it("requires is a closed structure: unknown kinds, lists, concepts, extra keys, free text and empty lists are refused", () => {
+    const bad: unknown[] = [
+      [],
+      "the employer is a consultancy",
+      ["EMPLOYER_IN_LIST"],
+      [{ kind: "EMPLOYER_IN_LIST", list: "made_up" }],
+      [{ kind: "EMPLOYER_IN_LIST" }],
+      [{ kind: "POSTING_SENTENCE", concept: "SOMETHING_ELSE" }],
+      [{ kind: "FREE_TEXT", text: "x" }],
+      [{ kind: "EMPLOYER_IN_LIST", list: "consulting", extra: 1 }],
+      [{ kind: "EMPLOYER_IN_LIST", list: "consulting" }, { kind: "EMPLOYER_IN_LIST", list: "consulting" }],
+      Array.from({ length: 5 }, () => ({ kind: "POSTING_SENTENCE", concept: "CLIENT_FACING_WORK" })),
+    ];
+    for (const requires of bad) expect(problems([rule({ requires })]).some((line) => line.startsWith("0.requires")), JSON.stringify(requires)).toBe(true);
+  });
+  it("unless is validated like match: shape, size and pattern grammar", () => {
+    expect(problems([rule({ unless: { kind: "PHRASES", any: [] } })]).some((line) => line.startsWith("0.unless"))).toBe(true);
+    expect(problems([rule({ unless: { kind: "PHRASES", any: ["ai"], extra: 1 } })]).some((line) => line.startsWith("0.unless"))).toBe(true);
+    expect(problems([rule({ unless: { kind: "REGEX", pattern: "(a+)+b" } })]).some((line) => line.startsWith("0.unless"))).toBe(true);
+    expect(problems([rule({ unless: { kind: "PHRASES", any: ["  "] } })]).some((line) => line.startsWith("0.unless"))).toBe(true);
+  });
+  it("the checker honours unless in examples: a reject example with an unless word, and a keep example that is rejected, both fail", () => {
+    expect(problems([rule({ examples: { reject: ["Client Facing Architect, ML Platform"], keep: ["Platform Architect"] } })]))
+      .toContain("0.examples.reject.0: This example should be rejected by the rule and is not.");
+    expect(problems([rule({ examples: { reject: ["Client Facing Architect"], keep: ["Client Facing Architect, Cloud"] } })]))
+      .toContain("0.examples.keep.0: This example should be kept and the rule rejects it.");
+    // A keep example holding an unless word is kept, even though the evidence is present.
+    expect(problems([rule({ examples: { reject: ["Client Facing Architect"], keep: ["Client Facing Architect ML"] } })])).toEqual([]);
+  });
+  it("every rule still needs reject and keep examples", () => {
+    expect(problems([rule({ examples: { reject: [], keep: ["Platform Architect"] } })]).length).toBeGreaterThan(0);
+    expect(problems([rule({ examples: { reject: ["Client Facing Architect"], keep: [] } })]).length).toBeGreaterThan(0);
+  });
+  it("a rule that needs the consulting list is refused when sectors holds no consulting employer", () => {
+    const document = example("ai-data-engineer.yml");
+    const index = document.title_rules.findIndex((entry: any) => entry.id === "consulting_client_facing_architecture");
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(errorsOf(document)).toEqual([]);
+    document.title_rules[index].requires = [{ kind: "EMPLOYER_IN_LIST", list: "consulting" }];
+    expect(errorsOf(document)).toEqual([]);
+    document.sectors.consulting = { employers: [], employer_name_words: [] };
+    expect(mentions(document, `title_rules.${index}.requires`)).toBe(true);
+    // A quotable sentence alone needs no list.
+    document.title_rules[index].requires = [{ kind: "POSTING_SENTENCE", concept: "CLIENT_FACING_WORK" }];
+    expect(errorsOf(document)).toEqual([]);
+  });
+  it("never repeats a phrase from requires or unless in an error", () => {
+    const document = example("ai-data-engineer.yml");
+    const index = document.title_rules.findIndex((entry: any) => entry.id === "consulting_client_facing_architecture");
+    document.title_rules[index].requires = [{ kind: "EMPLOYER_IN_LIST", list: SECRET }, { kind: SECRET }];
+    document.title_rules[index].unless = { kind: "REGEX", pattern: `(${SECRET}+)+` };
+    const text = errorsOf(document).join("\n");
+    expect(text).toContain(`title_rules.${index}.`);
+    expect(text).not.toContain(SECRET);
+  });
+});
+
+describe("work_mode storage split", () => {
+  const full = () => {
+    const document = locations();
+    document.work_mode.work_authorization = { SG: "CITIZEN", DE: "PERMIT" };
+    document.work_mode.travel = { max_percent: 20, frequent_travel: "ACCEPT" };
+    return document.work_mode;
+  };
+  const leaves = (value: unknown, prefix: string[] = []): string[] => {
+    if (Array.isArray(value) || value === null || typeof value !== "object") return [prefix.join(".")];
+    const entries = Object.entries(value as Record<string, unknown>);
+    return entries.length === 0 ? [prefix.join(".")] : entries.flatMap(([key, child]) => leaves(child, [...prefix, key]));
+  };
+
+  it("holds a valid, fully populated section (every optional field present)", () => {
+    const document = locations();
+    document.work_mode = full();
+    expect(errorsOf(document)).toEqual([]);
+    const keys = Object.keys(document.work_mode).sort();
+    expect(keys).toEqual(Object.keys(WORK_MODE_FIELD_EFFECT).sort());
+    expect(Object.keys(document.work_mode.living_travel)).toContain("max_days_single_foreign_location");
+  });
+  it("declares every field, and the rank fields are the ones only ranking reads", () => {
+    const rank = Object.entries(WORK_MODE_FIELD_EFFECT).filter(([, effect]) => effect === "RANK").map(([key]) => key).sort();
+    expect(rank).toEqual(["preference_order", "preferred_locations", "timezone_preference"]);
+    expect([...WORK_MODE_RANK_NESTED_PATHS]).toEqual(["living_travel.max_days_single_foreign_location"]);
+  });
+  it("puts every field in exactly one payload", () => {
+    const section = full();
+    const { work_mode, work_mode_ranking } = splitWorkMode(section);
+    const gate = new Set(leaves(work_mode));
+    const rank = new Set(leaves(work_mode_ranking));
+    expect([...gate].filter((leaf) => rank.has(leaf))).toEqual([]);
+    expect([...new Set([...gate, ...rank])].sort()).toEqual([...new Set(leaves(section))].sort());
+    for (const key of ["preference_order", "preferred_locations", "timezone_preference"]) {
+      expect(key in work_mode, key).toBe(false);
+      expect(key in work_mode_ranking, key).toBe(true);
+    }
+    expect(work_mode_ranking.living_travel).toEqual({ max_days_single_foreign_location: 21 });
+    expect("max_days_single_foreign_location" in (work_mode.living_travel ?? {})).toBe(false);
+    expect(work_mode.living_travel?.acceptable_regions).toBeDefined();
+    expect(Object.keys(work_mode_ranking).sort()).toEqual(["living_travel", "preference_order", "preferred_locations", "timezone_preference"]);
+  });
+  it("is lossless: joining the two payloads returns the input, and the split does not change the input", () => {
+    const section = full();
+    const before = structuredClone(section);
+    const { work_mode, work_mode_ranking } = splitWorkMode(section);
+    expect(section).toEqual(before);
+    expect(joinWorkMode(work_mode, work_mode_ranking)).toEqual(before);
+  });
+  it("is lossless for the smallest section, for living_travel with only a rank field, and for a missing living_travel", () => {
+    const small = minimal().work_mode;
+    expect(joinWorkMode(...(Object.values(splitWorkMode(small)) as [any, any]))).toEqual(small);
+    const only = { ...full(), living_travel: { max_days_single_foreign_location: 7 } };
+    const split = splitWorkMode(only);
+    expect(split.work_mode.living_travel).toEqual({});
+    expect(joinWorkMode(split.work_mode, split.work_mode_ranking)).toEqual(only);
+    const none = full();
+    delete none.living_travel;
+    const noneSplit = splitWorkMode(none);
+    expect("living_travel" in noneSplit.work_mode).toBe(false);
+    expect("living_travel" in noneSplit.work_mode_ranking).toBe(false);
+    expect(joinWorkMode(noneSplit.work_mode, noneSplit.work_mode_ranking)).toEqual(none);
+  });
+  it("a rank-only edit leaves the gate payload byte-identical", () => {
+    const a = full();
+    const b = full();
+    b.preference_order = [...b.preference_order].reverse();
+    b.timezone_preference = { EUROPE: 10 };
+    b.preferred_locations = [...(b.preferred_locations ?? [])].reverse();
+    b.living_travel.max_days_single_foreign_location = 3;
+    expect(JSON.stringify(splitWorkMode(b).work_mode)).toBe(JSON.stringify(splitWorkMode(a).work_mode));
+    expect(JSON.stringify(splitWorkMode(b).work_mode_ranking)).not.toBe(JSON.stringify(splitWorkMode(a).work_mode_ranking));
+  });
+  it("splits the section of each starter file losslessly", () => {
+    for (const name of fs.readdirSync(EXAMPLES).filter((file) => file.endsWith(".yml"))) {
+      const section = example(name).work_mode;
+      const split = splitWorkMode(section);
+      expect(joinWorkMode(split.work_mode, split.work_mode_ranking), name).toEqual(section);
+    }
   });
 });

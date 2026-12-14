@@ -42,6 +42,27 @@ title_rules:
     examples:
       reject: [Senior Infrastructure Architect, DevOps Engineer]
       keep: ["Program Lead, Cloud Governance", "Cloud Architect, Applied AI"]
+  - id: consulting_client_facing_architecture
+    template: consulting_client_facing_architecture
+    effect: HARD_REJECT
+    reason_code: NON_TARGET_ROLE_FAMILY
+    scope: TITLE
+    match:
+      kind: PHRASES
+      any: [client facing architect, customer facing architect, consulting architect]
+    # An AI or ML role word keeps the job.
+    unless:
+      kind: PHRASES
+      any: [ai, ml, machine learning]
+    # No evidence beyond the title (a consulting employer or a quotable client-facing sentence), no rejection.
+    requires:
+      - kind: EMPLOYER_IN_LIST
+        list: consulting
+      - kind: POSTING_SENTENCE
+        concept: CLIENT_FACING_WORK
+    examples:
+      reject: [Client Facing Architect, Consulting Architect Cloud]
+      keep: ["Client Facing Architect, Applied AI", "Platform Architect"]
   - id: hardware_titles
     template: hardware_titles
     effect: HARD_REJECT
@@ -116,6 +137,8 @@ sectors:
     employer_name_words: [consulting]
   top_technology_employers: [Example Cloud Corp]
 lists:
+  # No default: the user sets it. Example value only.
+  list_age_limit_days: 45
   size: 10
   overall_size: 10
   comparison_size: 10
@@ -128,5 +151,5 @@ ai_budget:
     per_pass_cap: 50
   embedding:
     total_cap: 5000
-  evaluation:
-    daily_cap: 40
+  # evaluation.daily_cap (a positive whole number, beside the per-run lane limit; the lower applies) is left out: the
+  # starting value is the owner's to set.

@@ -20,7 +20,7 @@ import {
   workModeWarnings,
 } from "../../modules/policy/index.js";
 import { maskedKey, printPath } from "./keys.js";
-import { OPAQUE_SECTION_SCHEMAS, buildUserConfigSchema, findForbiddenKeyPaths, type UserConfigCatalogues } from "./schema.js";
+import { OPAQUE_SECTION_SCHEMAS, buildUserConfigSchema, crossSectionProblems, crossSectionWarnings, findForbiddenKeyPaths, type UserConfigCatalogues } from "./schema.js";
 
 export const MAX_CONFIG_BYTES = 1_000_000;
 
@@ -111,7 +111,8 @@ export function checkUserConfigDocument(document: unknown, catalogues: UserConfi
       return `${print(issue.path)}: ${describeIssue(issue, keys)}`;
     }));
   } else {
-    warnings.push(...workModeWarnings(result.data.work_mode));
+    errors.push(...crossSectionProblems(result.data).map((problem) => `${print(problem.path)}: ${problem.message}`));
+    warnings.push(...workModeWarnings(result.data.work_mode), ...crossSectionWarnings(result.data));
   }
   return { ok: errors.length === 0, errors, warnings };
 }
