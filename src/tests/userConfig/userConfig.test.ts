@@ -13,6 +13,10 @@ import {
   OPAQUE_SECTION_SCHEMAS,
   loadCatalogues,
   runUserConfigCheck,
+  STAGE3_FIELD_EFFECT,
+  STAGE3_LEAF_EFFECT,
+  joinStage3,
+  splitStage3,
   type UserConfigCatalogues,
 } from "../../app/userConfig/index.js";
 import { ListsSchema, ROLE_KINDS } from "../../modules/decision/index.js";
@@ -30,7 +34,16 @@ import {
   compilePattern,
   titleRuleRejects,
 } from "../../modules/policy/index.js";
-import { Stage3WorkPreferencesSchema, TimezoneRegionSchema, ToleranceOptionSchema } from "../../policy/stage3Contracts.js";
+import {
+  CompanyStagePreferencesSchema,
+  CompensationPolicySchema,
+  EmployerWatchlistPreferencesSchema,
+  EmploymentStructurePreferencesSchema,
+  MarketOpportunityPreferencesSchema,
+  ResearchGeographyPreferencesSchema,
+  Stage3ApplicationPriorityWeightsSchema,
+  Stage3WorkPreferencesSchema,
+  TimezoneRegionSchema, ToleranceOptionSchema } from "../../policy/stage3Contracts.js";
 
 const ROOT = path.resolve(__dirname, "../../..");
 const EXAMPLES = path.join(ROOT, "config/user_config/examples");
@@ -982,5 +995,137 @@ describe("work_mode storage split", () => {
       const split = splitWorkMode(section);
       expect(joinWorkMode(split.work_mode, split.work_mode_ranking), name).toEqual(section);
     }
+  });
+});
+
+describe("stage3 storage split", () => {
+  const SECTIONS = {
+    employment_structure: EmploymentStructurePreferencesSchema,
+    compensation: CompensationPolicySchema,
+    application_priority_weights: Stage3ApplicationPriorityWeightsSchema,
+    company_stage_preferences: CompanyStagePreferencesSchema,
+    market_opportunities: MarketOpportunityPreferencesSchema,
+    research_geographies: ResearchGeographyPreferencesSchema,
+    watchlist: EmployerWatchlistPreferencesSchema,
+  } as const;
+  /** The section as the checker parses it: the full example, so every field the example holds is present. */
+  const parsed = (document: Record<string, any>) => {
+    expect(errorsOf(document)).toEqual([]);
+    return buildUserConfigSchema(catalogues).parse(document).stage3!;
+  };
+  const full = () => parsed(example("ai-data-engineer.yml"));
+  const keysWith = (effect: string) => Object.entries(STAGE3_FIELD_EFFECT).filter(([, value]) => value === effect).map(([key]) => key);
+
+  it("classifies every field of the stored stage3 schema, and nothing else", () => {
+    expect(Object.keys(STAGE3_FIELD_EFFECT).sort()).toEqual(Object.keys(Stage3WorkPreferencesSchema.shape).sort());
+    expect(keysWith("MOVED")).toEqual(["mobility"]);
+    expect(keysWith("RETIRED")).toEqual(["freshness"]);
+  });
+  it("classifies every field of every section, the same side as its section", () => {
+    const expected: string[] = [];
+    for (const [section, schema] of Object.entries(SECTIONS)) {
+      const object = (schema instanceof z.ZodEffects ? schema._def.schema : schema) as z.AnyZodObject;
+      for (const key of Object.keys(object.shape)) expected.push(`${section}.${key}`);
+    }
+    expect(Object.keys(STAGE3_LEAF_EFFECT).sort()).toEqual(expected.sort());
+    for (const [leaf, effect] of Object.entries(STAGE3_LEAF_EFFECT)) {
+      expect(effect, leaf).toBe(STAGE3_FIELD_EFFECT[leaf.split(".")[0] as keyof typeof STAGE3_FIELD_EFFECT]);
+    }
+  });
+  it("keeps what the gate and the decider read on the gate side", () => {
+    for (const key of ["compensation", "watchlist"]) expect(STAGE3_FIELD_EFFECT[key as keyof typeof STAGE3_FIELD_EFFECT], key).toBe("GATE");
+    expect(STAGE3_LEAF_EFFECT["watchlist.excluded_operating_models"]).toBe("GATE");
+    expect(STAGE3_LEAF_EFFECT["watchlist.excluded_employers"]).toBe("GATE");
+    expect(STAGE3_LEAF_EFFECT["compensation.disposition_below_floor"]).toBe("GATE");
+  });
+  it("puts the ranking-only fields on the ranking side", () => {
+    expect(keysWith("RANK").sort()).toEqual([
+      "application_priority_weights", "company_stage_preferences", "culture_priorities", "employment_structure",
+      "market_opportunities", "research_geographies",
+    ]);
+  });
+  it("holds a fully populated example, so the tests below touch every ranking field", () => {
+    const section = full();
+    // profile_key is classified but cannot be written in the file: its name trips the secret-key rule (profile_ref holds it).
+    for (const key of [...keysWith("GATE"), ...keysWith("RANK")].filter((name) => name !== "profile_key")) expect(key in section, key).toBe(true);
+    expect(errorsOf({ ...example("ai-data-engineer.yml"), stage3: { profile_key: "example_ai_data" } }).length).toBeGreaterThan(0);
+    expect("mobility" in section).toBe(false);
+    expect("freshness" in section).toBe(false);
+  });
+  it("puts every field in exactly one payload, as the classification says", () => {
+    const section = full();
+    const { stage3, stage3_ranking } = splitStage3(section);
+    expect(Object.keys(stage3).sort()).toEqual(keysWith("GATE").filter((name) => name !== "profile_key").sort());
+    expect(Object.keys(stage3_ranking).sort()).toEqual(keysWith("RANK").sort());
+    expect(Object.keys(stage3).filter((key) => key in stage3_ranking)).toEqual([]);
+    expect(Object.keys(section).sort()).toEqual([...Object.keys(stage3), ...Object.keys(stage3_ranking)].sort());
+  });
+  it("round trip is exact, and the split does not change the input", () => {
+    const section = full();
+    const before = structuredClone(section);
+    const { stage3, stage3_ranking } = splitStage3(section);
+    expect(section).toEqual(before);
+    expect(joinStage3(stage3, stage3_ranking)).toEqual(before);
+    expect(JSON.stringify(Object.keys(joinStage3(stage3, stage3_ranking)).sort())).toBe(JSON.stringify(Object.keys(before).sort()));
+  });
+  it("round trip is exact for the starter files and for a smallest section", () => {
+    for (const name of fs.readdirSync(EXAMPLES).filter((file) => file.endsWith(".yml"))) {
+      const document = example(name);
+      if (document.stage3 === undefined) continue;
+      const section = parsed(document);
+      const split = splitStage3(section);
+      expect(joinStage3(split.stage3, split.stage3_ranking), name).toEqual(section);
+    }
+    const small = Stage3WorkPreferencesSchema.parse({}) as any;
+    delete small.mobility;
+    delete small.freshness;
+    const split = splitStage3(small);
+    expect(joinStage3(split.stage3, split.stage3_ranking)).toEqual(small);
+  });
+  it("a ranking-only edit changes only the stage3_ranking payload", () => {
+    const edits: ((section: any) => void)[] = [
+      (section) => { section.application_priority_weights = { base_rank_pct: 50, freshness_pct: 25, remote_freedom_pct: 25 }; },
+      (section) => { section.culture_priorities = [{ priority_order: 1, name: "Quiet offices", configured_weight: 10 }]; },
+      (section) => { section.employment_structure.structure_ranking = ["EOR_EMPLOYEE", "SG_EMPLOYEE"]; },
+      (section) => { section.company_stage_preferences.preferred = ["BIG_TECH"]; },
+      (section) => { section.market_opportunities.preferred = ["Another market"]; },
+      (section) => { section.research_geographies.preferred_regions = ["Europe"]; },
+    ];
+    const base = splitStage3(full());
+    for (const [index, edit] of edits.entries()) {
+      const section = structuredClone(full()) as any;
+      edit(section);
+      const edited = splitStage3(section);
+      expect(JSON.stringify(edited.stage3), `edit ${index}`).toBe(JSON.stringify(base.stage3));
+      expect(JSON.stringify(edited.stage3_ranking), `edit ${index}`).not.toBe(JSON.stringify(base.stage3_ranking));
+    }
+  });
+  it("a gate-side edit changes only the stage3 payload", () => {
+    const edits: ((section: any) => void)[] = [
+      (section) => { section.compensation.commercial_min_annual_sgd = 1; },
+      (section) => { section.watchlist.excluded_employers = ["Another Staffing House"]; },
+      (section) => { section.watchlist.excluded_operating_models = ["CLIENT_LEASING_BODYSHOPPING_OUTSOURCING"]; },
+    ];
+    const base = splitStage3(full());
+    for (const [index, edit] of edits.entries()) {
+      const section = structuredClone(full()) as any;
+      edit(section);
+      const edited = splitStage3(section);
+      expect(JSON.stringify(edited.stage3_ranking), `edit ${index}`).toBe(JSON.stringify(base.stage3_ranking));
+      expect(JSON.stringify(edited.stage3), `edit ${index}`).not.toBe(JSON.stringify(base.stage3));
+    }
+  });
+  it("a collision throws, from either side, and the join does not guess", () => {
+    const { stage3, stage3_ranking } = splitStage3(full());
+    expect(() => joinStage3({ ...stage3, culture_priorities: [] } as any, stage3_ranking)).toThrow(/collide on "culture_priorities"/);
+    expect(() => joinStage3(stage3, { ...stage3_ranking, compensation: {} } as any)).toThrow(/collide on "compensation"/);
+    expect(() => joinStage3(stage3, { ...stage3_ranking, schema_version: "3.0.0" } as any)).toThrow(/collide on "schema_version"/);
+    expect(joinStage3(stage3, stage3_ranking)).toEqual(full());
+  });
+  it("refuses to split a field that has no storage side", () => {
+    const section = { ...full(), mobility: { travel_max_pct: 10 } } as any;
+    expect(() => splitStage3(section)).toThrow(/stage3 field "mobility" has no storage side \(MOVED\)/);
+    expect(() => splitStage3({ ...full(), freshness: {} } as any)).toThrow(/"freshness" has no storage side \(RETIRED\)/);
+    expect(() => splitStage3({ ...full(), invented_field: 1 } as any)).toThrow(/not classified/);
   });
 });

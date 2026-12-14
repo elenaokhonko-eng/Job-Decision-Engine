@@ -2,7 +2,11 @@
  * The authoring file of a user config (`user_config_v1`): one document that holds every section. Each section is
  * validated by the schema of the module that will read it; the sections that no module owns yet (profile reference,
  * AI budget and models, sources, schedule) are defined here. Nothing reads this document yet: it is checked, never
- * published (ADR 0002, proposed, pending owner approval).
+ * published (ADR 0002, approved by the owner on 2026-12-14 with amendments; publishing is a later change).
+ *
+ * Two sections are one section in the file and two preference domains in storage (ADR 0002 decision 1): `work_mode`
+ * (`splitWorkMode`) and `stage3` (`splitStage3`, ./stage3Split.ts). Each field sits on one side: the gate side holds
+ * what the gate or the decider reads, the ranking side what only ranking reads.
  *
  * Pure apart from the catalogues, which the caller loads and passes in. No secret, key, token, password or address may
  * appear anywhere in the document: `findForbiddenKeys` refuses any key that is named like one.
@@ -140,7 +144,13 @@ export function findStrippedKeys(input: unknown, parsed: unknown, path: (string 
   return [];
 }
 
-const Stage3Field = z.unknown().transform((raw, context): z.infer<typeof Stage3Authoring> => {
+/**
+ * A validated `stage3` section as the file holds it. `mobility` and `freshness` are removed from the parsed value: both
+ * are refused in the file (the first moved to `work_mode`, the second is retired), so they can only be empty.
+ */
+export type Stage3Section = Omit<z.infer<typeof Stage3Authoring>, "mobility" | "freshness">;
+
+const Stage3Field = z.unknown().transform((raw, context): Stage3Section => {
   const result = Stage3Authoring.safeParse(raw);
   if (!result.success) {
     for (const issue of result.error.issues) context.addIssue({ ...issue, path: issue.path });
@@ -149,7 +159,8 @@ const Stage3Field = z.unknown().transform((raw, context): z.infer<typeof Stage3A
   for (const path of findStrippedKeys(raw, result.data)) {
     context.addIssue({ code: "custom", path, message: "Unknown key: it is not part of the stage3 schema." });
   }
-  return result.data;
+  const { mobility: _mobility, freshness: _freshness, ...section } = result.data;
+  return section;
 });
 
 /** `LaneIntentPreferencesSchema` unchanged, plus an error for a key it would drop silently (an unknown lane in lane_weights). */

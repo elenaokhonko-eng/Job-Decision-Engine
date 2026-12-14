@@ -74,15 +74,40 @@ title_rules:
     examples:
       reject: [Senior Firmware Engineer]
       keep: ["Software Engineer, Hardware Accelerators"]
+# One section in the file. Publishing stores it as two domains: `stage3` (what the gate and the decider read: compensation,
+# watchlist) and `stage3_ranking` (what only ranking reads: the rest), so a ranking-only edit re-gates nothing. You do not
+# choose the side; each field has one. mobility is under work_mode and freshness is under lists.
 stage3:
+  # Gate side.
   compensation:
     target_salary_basis: GROSS
     commercial_min_annual_sgd: 90000
     disposition_below_floor: WARN
+  watchlist:
+    watchlist_companies: [Example Cloud Corp]
+    excluded_employers: [Example Staffing House]
+    excluded_operating_models: [STAFFING_AGENCY_EMPLOYMENT]
+  # Ranking side.
   application_priority_weights:
     base_rank_pct: 70
     freshness_pct: 15
     remote_freedom_pct: 15
+  employment_structure:
+    structure_ranking: [SG_EMPLOYEE, EOR_EMPLOYEE]
+  culture_priorities:
+    - priority_order: 1
+      name: Written decision records
+      configured_weight: 60
+    - priority_order: 2
+      name: Small teams
+      configured_weight: 40
+  company_stage_preferences:
+    preferred: [PROFITABLE_SCALEUP, SERIES_C_PLUS]
+    excluded: [UNDERFUNDED_EARLY_STARTUP]
+  market_opportunities:
+    preferred: [Applied research tooling]
+  research_geographies:
+    preferred_regions: [North America]
 lane_intent:
   schema_version: "1.0.0"
   lane_weights:
