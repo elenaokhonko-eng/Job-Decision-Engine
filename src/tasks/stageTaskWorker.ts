@@ -710,6 +710,34 @@ async function enqueueStageTask(
 }
 
 /**
+ * Queues the ONE forced re-extraction of a job version whose active requirement set an older extractor version made: the same
+ * task the MATCH guard queues (`reprocess`, `repair_existing_state`, keyed `reextract-<stale set id>` by `buildStageTaskInput`),
+ * so an earlier COMPLETED repair task of the same extractor version cannot suppress it and a repeat queues nothing more.
+ * Used by `src/tasks/staleRequirementReextraction.ts` (the operator command `scripts/reextract_stale_requirements.ts`).
+ */
+export async function enqueueStaleRequirementReextraction(
+  input: { jobVersionId: string; canonicalJobId: string; staleRequirementSetId: string },
+  clientOrPool: pg.Pool | pg.PoolClient,
+  context: WorkspaceContext,
+  producer: string,
+) {
+  return enqueueStageTaskResult(
+    "EXTRACT_DETERMINISTIC_REQUIREMENTS",
+    input.jobVersionId,
+    {
+      canonical_job_id: input.canonicalJobId,
+      job_version_id: input.jobVersionId,
+      repair_existing_state: true,
+      reprocess: true,
+      stale_requirement_set_id: input.staleRequirementSetId,
+    },
+    clientOrPool,
+    context,
+    { producer },
+  );
+}
+
+/**
  * A reassessment of a terminal job would change its stored outcome. Deterministic, so never retried and never an engine error:
  * the task is closed with a repair action, the job is untouched, and the terminal_outcome_conflict zero check keeps it visible.
  */
