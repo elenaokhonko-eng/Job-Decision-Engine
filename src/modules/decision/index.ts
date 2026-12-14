@@ -3,6 +3,7 @@ export { OTHER_UNCONFIRMED, unconfirmedLabels } from "./domain/openFacts.js";
 export { classifyJob, classifySector, roleKindOfTitle, statedTravelPercent, type CompanyIndustryTags, type JobClassification } from "./domain/jobClassifier.js";
 export {
   FUNCTION_TAGS,
+  RankingDesignSchema,
   parseRankingDesign,
   requireApprovedDesign,
   type RankingDesign,

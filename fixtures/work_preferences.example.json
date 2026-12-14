@@ -1,0 +1,176 @@
+{
+  "profile_key": "example_converter",
+  "work_mode": {
+    "preferred": [
+      "REMOTE_FIRST",
+      "HYBRID"
+    ],
+    "acceptable": [
+      "REMOTE",
+      "HYBRID"
+    ],
+    "max_office_days_per_week": 3,
+    "onsite_only_allowed": false,
+    "hybrid_without_office_days_allowed": true,
+    "authorized_regions": [
+      "Southern Europe"
+    ],
+    "remote_without_territory_allowed": true,
+    "reject_explicit_foreign_territory": true,
+    "unknown_work_authorization_needs_verification": true
+  },
+  "work_composition": {
+    "preferred_building_research_pct_min": 70,
+    "minimum_building_research_pct": 50,
+    "preferred_interaction_pct_max": 20,
+    "external_client_primary_allowed": false,
+    "people_management_primary_allowed": false
+  },
+  "operations": {
+    "regular_on_call_allowed": false,
+    "shift_work_allowed": false,
+    "frequent_travel_allowed": true
+  },
+  "employment": {
+    "full_time_preferred": true,
+    "contract_allowed": true
+  },
+  "lane_intent": {
+    "schema_version": "1.0.0",
+    "lane_weights": {
+      "CORE_AI_DATA": 30,
+      "LEGAL_REGTECH": 20,
+      "UNIVERSITY_AI_RESEARCH": 10,
+      "HEALTH_BIO_PHARMA": 10,
+      "INVESTMENT_MARKETS_FINTECH": 10,
+      "SOCIAL_IMPACT_MULTILATERAL": 20
+    },
+    "lane_preferences": {
+      "CORE_AI_DATA": {
+        "interest_rating": 5,
+        "preferred_role_families": [
+          "builder"
+        ],
+        "acceptable_role_families": [],
+        "excluded_role_families": [],
+        "preferred_subdomains": [],
+        "acceptable_subdomains": [],
+        "excluded_subdomains": [],
+        "preferred_organization_types": [],
+        "acceptable_organization_types": [],
+        "excluded_organization_types": []
+      }
+    },
+    "cross_lane_work_style_signals": {
+      "positive": [
+        "hands-on"
+      ],
+      "negative": []
+    }
+  },
+  "mobility": {
+    "employment_home_base": "Portugal",
+    "preferred_work_mode": "FULLY_REMOTE",
+    "temporary_foreign_work_days_per_year": 60,
+    "preferred_max_days_single_foreign_location": 21,
+    "accept_country_list_remote": true,
+    "requires_residency_in_home_base": false,
+    "quarterly_office_visit": "ACCEPTABLE",
+    "company_gatherings_1_2_per_year": "ACCEPTABLE_LOW_PREFERENCE",
+    "travel_max_pct": 20,
+    "hybrid_sg_1_3_days": "ACCEPTABLE",
+    "timezone_preferences": {
+      "EUROPE": 100,
+      "US_EAST": 60,
+      "APAC": 20
+    },
+    "living_travel_excluded_regions": [
+      "France",
+      "Atlantis"
+    ],
+    "living_travel_acceptable_regions": [
+      "Northern Europe",
+      "021"
+    ],
+    "onsite_exception_employers": [
+      "Example Zebra Works"
+    ]
+  },
+  "employment_structure": {
+    "structure_ranking": [
+      "SG_EMPLOYEE",
+      "EOR_EMPLOYEE"
+    ],
+    "stability_ranking": [
+      "PERMANENT",
+      "LONG_CONTRACT"
+    ]
+  },
+  "compensation": {
+    "target_salary_basis": "GROSS",
+    "fx_rate_max_age_days": 7,
+    "startup_min_cash_salary_monthly_sgd": 6000,
+    "commercial_min_annual_sgd": 100000,
+    "commercial_target_annual_sgd": 140000,
+    "university_research_min_annual_sgd": 80000,
+    "mission_multilateral_min_annual_sgd": 90000,
+    "disposition_below_floor": "PREVENT_APPLY_NOW"
+  },
+  "freshness": {
+    "max_posting_age_days": 30,
+    "stale_gate_disposition": "WARN",
+    "freshness_ranking_weight": 25
+  },
+  "application_priority_weights": {
+    "base_rank_pct": 60,
+    "freshness_pct": 25,
+    "remote_freedom_pct": 15
+  },
+  "company_stage_preferences": {
+    "preferred": [
+      "SERIES_C_PLUS"
+    ],
+    "conditional": [
+      "SERIES_A_B"
+    ],
+    "excluded": [
+      "UNDERFUNDED_EARLY_STARTUP"
+    ],
+    "underfunded_startup_prevents_apply_now": true
+  },
+  "market_opportunities": {
+    "preferred": [
+      "orchards"
+    ],
+    "excluded": [
+      "fireworks"
+    ]
+  },
+  "research_geographies": {
+    "preferred_regions": [
+      "Europe"
+    ],
+    "excluded_regions": [],
+    "excluded_institution_countries": []
+  },
+  "watchlist": {
+    "watchlist_companies": [
+      "Example Zebra Works"
+    ],
+    "preferred_categories": [
+      "DEVELOPER_TOOLS"
+    ],
+    "excluded_employers": [],
+    "excluded_operating_models": [
+      "staffing"
+    ],
+    "allowed_exceptions": []
+  },
+  "culture_priorities": [
+    {
+      "priority_order": 1,
+      "name": "Autonomy",
+      "configured_weight": 50
+    }
+  ]
+}

@@ -29,3 +29,15 @@ export {
   type Stage3GatePayload,
   type Stage3RankingPayload,
 } from "./stage3Split.js";
+export {
+  DROP_REASONS,
+  LEGACY_DISPOSITION,
+  convertLegacySources,
+  formatReport,
+  getPath,
+  type ConversionReport,
+  type ConversionResult,
+  type DispositionEntry,
+  type LegacySources,
+} from "./convert.js";
+export { checkOutputPath, parseConvertArgs, runConvert } from "./convertCommand.js";
