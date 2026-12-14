@@ -10,7 +10,7 @@
  * - A name that exists in more than one country (a city such as "Paris", a state such as "Georgia") is never guessed. It
  *   resolves only when another place in the same text names the country or subdivision that picks one.
  * - Two cities never narrow each other. Only a country, a subdivision or a state abbreviation narrows a city.
- * - Every code carries a quote that is a substring of the posting text (or the joined structured values).
+ * - Every code carries verbatim quotes: one per input field it came from, each a substring of that field exactly as given.
  */
 import { z } from "zod";
 
@@ -75,8 +75,11 @@ export interface LocationInput {
   countryCode?: string | null;
 }
 
-export interface QuotedCountry { code: string; quote: string; field: LocationField }
-export interface QuotedRegion { code: string; quote: string; field: LocationField }
+/** Text copied from one input field, character for character. */
+export interface Quote { field: LocationField; text: string }
+/** `quotes` holds one verbatim quote per input field the code came from (the free text, the city, the region, ...). */
+export interface QuotedCountry { code: string; quotes: Quote[] }
+export interface QuotedRegion { code: string; quotes: Quote[] }
 
 export type UnresolvedReason =
   | "UNKNOWN_NAME"          // no table knows the name
@@ -103,8 +106,9 @@ export interface RemoteInfo {
   worldwide: boolean;
   regions: QuotedRegion[];
   countries: QuotedCountry[];
-  /** The quoted words that state it is remote. */
+  /** The quoted words that state it is remote, and the field they were in. */
   quote: string;
+  quoteField: LocationField;
 }
 
 export interface LocationResult {
@@ -215,11 +219,35 @@ interface Tables {
 
 const UNIVERSAL_WORLDWIDE = new Set(["global", "globally"]);
 
+/** Stable text of a JSON value: object keys in code-unit order, so the order in a file does not matter. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/** 64 bits of two FNV-1a runs over the canonical text, as 16 hex digits. Detects an edit; it is not a security hash. */
+export function contentDigest(parts: readonly unknown[]): string {
+  const text = canonical(parts);
+  let a = 0x811c9dc5;
+  let b = 0x9747b28c;
+  for (let i = 0; i < text.length; i += 1) {
+    const unit = text.charCodeAt(i);
+    a = Math.imul(a ^ unit, 0x01000193) >>> 0;
+    b = Math.imul(b ^ unit, 0x85ebca6b) >>> 0;
+    b = (b ^ (b >>> 13)) >>> 0;
+  }
+  return a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
+}
+
 function buildTables(iso: IsoCountryCatalogue, m49: M49Catalogue, aliases: LocationAliases): Tables {
   const countryByName = new Map<string, string>();
   for (const country of iso.countries) {
     const name = country.name;
-    const variants = new Set([name, name.replace(/\s*\([^)]*\)/g, ""), name.replace(/\bSt\.? /g, "Saint ")]);
+    const variants = new Set([name, name.replace(/\s*\([^)]*\)/g, ""), name.replace(/\bSt\.? /g, "Saint "), name.replace(/\bSt\.? /g, "Saint ").replace(/,.*$/, "")]);
     const parenthetical = /\(([^)]+)\)/.exec(name)?.[1];
     if (parenthetical && !/^keeling$/i.test(parenthetical)) variants.add(parenthetical);
     for (const variant of variants) {
@@ -233,7 +261,7 @@ function buildTables(iso: IsoCountryCatalogue, m49: M49Catalogue, aliases: Locat
   for (const [name, code] of Object.entries(aliases.region_words)) regionByName.set(name, code);
   const worldwide = new Set(aliases.worldwide_words);
   return {
-    versionKey: `${LOCATION_NORMALISER_VERSION}+${aliases._meta.version}`,
+    versionKey: `${LOCATION_NORMALISER_VERSION}+${aliases._meta.version}+${contentDigest([iso, m49, aliases])}`,
     aliasVersion: aliases._meta.version,
     countryByName,
     subdivisionByName: new Map(Object.entries(aliases.subdivisions)),
@@ -245,7 +273,7 @@ function buildTables(iso: IsoCountryCatalogue, m49: M49Catalogue, aliases: Locat
     unresolvableRegions: new Set(aliases.unresolvable_region_words),
     worldwide,
     worldwideNeedsRemote: new Set([...worldwide].filter((word) => UNIVERSAL_WORLDWIDE.has(word))),
-    remotePhrases: [...aliases.remote_words].sort((a, b) => b.length - a.length || a.localeCompare(b)),
+    remotePhrases: [...aliases.remote_words].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0)),
     noise: new Set(aliases.noise_words.flatMap((phrase) => phrase.split(" "))),
     placeholders: new Set(aliases.placeholders),
   };
@@ -256,31 +284,40 @@ function isKnownName(tables: Tables, key: string): boolean {
     || tables.groups.has(key) || tables.unresolvableRegions.has(key) || tables.worldwide.has(key);
 }
 
-/** Puts back a name that a separator cut in two ("Trinidad and Tobago", "Washington, D.C."). */
+const MAX_MERGED_SEGMENTS = 6;
+
+/** Puts back a name that a separator cut apart ("Trinidad and Tobago", "Washington, D.C.", "Cocos (Keeling) Islands"): the longest run of segments that reads as one known name. */
 function mergeKnownNames(tables: Tables, raw: string, segments: Segment[]): Segment[] {
   const out: Segment[] = [];
   for (let i = 0; i < segments.length; i += 1) {
-    let current = segments[i];
+    const current = segments[i];
     if (!current) continue;
-    for (;;) {
-      const next = segments[i + 1];
-      if (!next || next.field !== current.field || current.sep === "HARD") break;
-      const joined = keyOf(raw.slice(current.start, next.end));
-      const alone = isKnownName(tables, keyOf(current.text)) && isKnownName(tables, keyOf(next.text));
-      if (!isKnownName(tables, joined) || alone) break;
-      current = { ...current, end: next.end, text: raw.slice(current.start, next.end), sep: next.sep, joiner: next.joiner };
-      i += 1;
+    let merged: Segment | undefined;
+    let used = 1;
+    for (let length = Math.min(MAX_MERGED_SEGMENTS, segments.length - i); length >= 2 && !merged; length -= 1) {
+      const run = segments.slice(i, i + length);
+      const last = run[length - 1] as Segment;
+      if (run.some((piece) => piece.field !== current.field) || run.slice(0, -1).some((piece) => piece.sep === "HARD")) continue;
+      const allKnownAlone = run.every((piece) => isKnownName(tables, keyOf(piece.text)));
+      if (allKnownAlone || !isKnownName(tables, keyOf(raw.slice(current.start, last.end)))) continue;
+      merged = { ...current, end: last.end, text: raw.slice(current.start, last.end), sep: last.sep, joiner: last.joiner };
+      used = length;
     }
-    out.push(current);
+    out.push(merged ?? current);
+    i += used - 1;
   }
   return out;
 }
+
+const MAX_EXTRA_WORDS = 4;
 
 /** The shortest run of whole words of the segment that reads as the matched name; the whole segment when none does. */
 function tighten(seg: Segment, matchedKey: string | undefined): Segment {
   if (!matchedKey) return seg;
   const words = [...seg.text.matchAll(/\S+/g)].map((match) => ({ start: match.index ?? 0, end: (match.index ?? 0) + match[0].length }));
-  for (let length = 1; length <= words.length; length += 1) {
+  // The runs tried are bounded by the words of the matched name plus a few punctuation-only words, so the work is linear in the segment.
+  const longest = Math.min(words.length, matchedKey.split(" ").length + MAX_EXTRA_WORDS);
+  for (let length = 1; length <= longest; length += 1) {
     for (let i = 0; i + length <= words.length; i += 1) {
       const first = words[i] as { start: number; end: number };
       const last = words[i + length - 1] as { start: number; end: number };
@@ -328,7 +365,13 @@ function classifyKey(tables: Tables, seg: Segment, chainHasRemote: (seg: Segment
   let hi = words.length;
   while (lo < hi && tables.noise.has(words[lo] ?? "")) lo += 1;
   while (hi > lo && tables.noise.has(words[hi - 1] ?? "")) hi -= 1;
-  if (lo === hi) return { ...base, kind: "REMOTE_ONLY" };
+  // A stripped all-capital 2 or 3 letter word may be a code or a state ("Remote in IN"): it is read, not dropped.
+  const strippedCaps = seg.text.split(/[\s,;/()]+/).find((word) => /^[A-Z]{2,3}$/.test(word) && tables.noise.has(word.toLowerCase()) && !(lo < hi && words.slice(lo, hi).includes(word.toLowerCase())));
+  const readCaps = (): Classified | undefined => {
+    if (!strippedCaps) return undefined;
+    return lookup(tables, base, strippedCaps.toLowerCase(), strippedCaps) ?? { ...base, kind: "UNRESOLVED", reason: "UNKNOWN_NAME" };
+  };
+  if (lo === hi) return readCaps() ?? { ...base, kind: "REMOTE_ONLY" };
   if (lo > 0 || hi < words.length) {
     const stripped = words.slice(lo, hi).join(" ");
     if (tables.worldwide.has(stripped) && (!tables.worldwideNeedsRemote.has(stripped) || remote || chainHasRemote(seg))) {
@@ -337,7 +380,7 @@ function classifyKey(tables: Tables, seg: Segment, chainHasRemote: (seg: Segment
     const second = attempt(stripped);
     if (second) return second;
   }
-  return { ...base, kind: "UNRESOLVED", reason: "UNKNOWN_NAME" };
+  return readCaps() ?? { ...base, kind: "UNRESOLVED", reason: "UNKNOWN_NAME" };
 }
 
 function lookup(tables: Tables, base: Omit<Classified, "kind">, key: string, rawText: string): Classified | undefined {
@@ -382,16 +425,16 @@ function resolveChain(items: Classified[]): { resolved: Map<number, Contribution
     }
     let current = item.candidates;
     const used: number[] = [];
-    let narrowers = 0;
+    let conflict = false;
     items.forEach((other, otherIndex) => {
       if (otherIndex === index || other.kind !== "PLACE" || other.level === item.level) return;
-      narrowers += 1;
       const overlap = current.filter((code) => other.candidates.includes(code));
-      if (overlap.length === 0) return;
+      // The qualifiers must all agree. One that shares no country with what is left is a conflict, never skipped.
+      if (overlap.length === 0) { conflict = true; return; }
       current = overlap;
       used.push(otherIndex);
     });
-    if (narrowers > 0 && used.length === 0) {
+    if (conflict) {
       unresolved.set(index, { reason: "CONFLICTING_PLACES", candidates: item.candidates });
     } else if (current.length === 1) {
       resolved.set(index, { code: current[0] as string, indexes: [index, ...used] });
@@ -406,21 +449,34 @@ function resolveChain(items: Classified[]): { resolved: Map<number, Contribution
 
 interface Source { field: LocationField; raw: string }
 
-function quoteOf(sources: Map<LocationField, string>, segments: Segment[]): string {
-  const first = segments[0];
-  if (!first) return "";
-  if (segments.every((segment) => segment.field === first.field)) {
-    const raw = sources.get(first.field) ?? "";
-    const start = Math.min(...segments.map((s) => s.start));
-    let end = Math.max(...segments.map((s) => s.end));
-    const quote = raw.slice(start, end);
+function quotesOf(sources: Map<LocationField, string>, segments: Segment[]): Quote[] {
+  const out: Quote[] = [];
+  const fields = [...new Set(segments.map((segment) => segment.field))];
+  for (const field of fields) {
+    const own = segments.filter((segment) => segment.field === field);
+    const raw = sources.get(field) ?? "";
+    const start = Math.min(...own.map((segment) => segment.start));
+    let end = Math.max(...own.map((segment) => segment.end));
     // Keep a bracket pair whole: "Munich (Germany)" and not "Munich (Germany".
     for (const [open, close] of [["(", ")"], ["[", "]"]] as const) {
+      const quote = raw.slice(start, end);
       if (quote.split(open).length > quote.split(close).length && raw.charAt(end) === close) end += 1;
     }
-    return raw.slice(start, end).trim();
+    out.push({ field, text: raw.slice(start, end).trim() });
   }
-  return [...new Set(segments.map((segment) => segment.text))].join(", ");
+  return out;
+}
+
+function mergeQuotes(into: Quote[], more: Quote[]): void {
+  for (const quote of more) {
+    // A quote inside a longer quote of the same field adds nothing ("France" inside "Paris, France"); the longer one is kept.
+    if (into.some((entry) => entry.field === quote.field && entry.text.includes(quote.text))) continue;
+    for (let i = into.length - 1; i >= 0; i -= 1) {
+      const entry = into[i];
+      if (entry && entry.field === quote.field && quote.text.includes(entry.text)) into.splice(i, 1);
+    }
+    into.push(quote);
+  }
 }
 
 export function buildLocationNormaliser(iso: IsoCountryCatalogue, m49: M49Catalogue, aliases: LocationAliases): LocationNormaliser {
@@ -431,18 +487,26 @@ export function buildLocationNormaliser(iso: IsoCountryCatalogue, m49: M49Catalo
     const regions: QuotedRegion[] = [];
     const unresolved: UnresolvedPlace[] = [];
     let remote: RemoteInfo | null = null;
-    const addCountry = (code: string, quote: string, field: LocationField): void => {
-      if (!countries.some((entry) => entry.code === code)) countries.push({ code, quote, field });
+    const addTo = <T extends { code: string; quotes: Quote[] }>(list: T[], code: string, quotes: Quote[]): void => {
+      const existing = list.find((entry) => entry.code === code);
+      if (existing) mergeQuotes(existing.quotes, quotes);
+      else list.push({ code, quotes: [...quotes] } as T);
     };
-    const addRegion = (code: string, quote: string, field: LocationField): void => {
-      if (!regions.some((entry) => entry.code === code)) regions.push({ code, quote, field });
-    };
+    const addCountry = (code: string, quotes: Quote[]): void => addTo(countries, code, quotes);
+    const addRegion = (code: string, quotes: Quote[]): void => addTo(regions, code, quotes);
     const result = (): LocationResult => {
       const anyResolved = countries.length > 0 || regions.length > 0 || remote !== null;
       const status = unresolved.length > 0 ? (anyResolved ? "PARTIAL" : "UNRESOLVED") : anyResolved ? "RESOLVED" : "EMPTY";
       return { normaliserVersion: LOCATION_NORMALISER_VERSION, aliasVersion: tables.aliasVersion, status, countries, regions, remote, unresolved };
     };
 
+    // The length is checked first, on the raw value, before anything folds, splits or trims it.
+    for (const [field, value] of [["text", input.text], ["city", input.city], ["region", input.region], ["country", input.country], ["country_code", input.countryCode]] as const) {
+      if (typeof value === "string" && value.length > MAX_LOCATION_TEXT_LENGTH) {
+        unresolved.push({ text: value.slice(0, 80), field, reason: "TOO_LONG", candidates: [] });
+        return result();
+      }
+    }
     const sources: Source[] = [];
     const present = (value: string | null | undefined): value is string => typeof value === "string" && value.trim() !== "" && !tables.placeholders.has(keyOf(value));
     if (present(input.text)) sources.push({ field: "text", raw: input.text });
@@ -451,13 +515,8 @@ export function buildLocationNormaliser(iso: IsoCountryCatalogue, m49: M49Catalo
     }
     const code = typeof input.countryCode === "string" ? input.countryCode.trim() : "";
     const validCode = /^[A-Za-z]{2}$/.test(code) && tables.isoCodes.has(code.toUpperCase());
-    if (validCode) sources.push({ field: "country_code", raw: code.toUpperCase() });
+    if (validCode) sources.push({ field: "country_code", raw: code });
     const rawByField = new Map(sources.map((source) => [source.field, source.raw]));
-    if (sources.some((source) => source.raw.length > MAX_LOCATION_TEXT_LENGTH)) {
-      const long = sources.find((source) => source.raw.length > MAX_LOCATION_TEXT_LENGTH) as Source;
-      unresolved.push({ text: long.raw.slice(0, 80), field: long.field, reason: "TOO_LONG", candidates: [] });
-      return result();
-    }
 
     // Chains: the free text is read on its own; the structured fields form one chain in the order city, region, country.
     type Chain = { items: Classified[]; inheritsFrom: number | undefined; soft: boolean };
@@ -502,6 +561,7 @@ export function buildLocationNormaliser(iso: IsoCountryCatalogue, m49: M49Catalo
     const remoteRegions: QuotedRegion[] = [];
     let remoteWorldwide = false;
     let remoteQuote = "";
+    let remoteField: LocationField = "text";
     const remoteChain = new Set<number>();
 
     chains.forEach((chain, chainIndex) => {
@@ -514,25 +574,26 @@ export function buildLocationNormaliser(iso: IsoCountryCatalogue, m49: M49Catalo
       const inherits = chain.inheritsFrom !== undefined && remoteChain.has(chain.inheritsFrom) && placesOnly;
       const isRemote = chainRemote || inherits || chain.items.some((item) => item.kind === "WORLDWIDE");
       if (isRemote) remoteChain.add(chainIndex);
-      if (chainRemote && !remoteQuote && remoteSeg) remoteQuote = remoteSeg.seg.text;
+      if (chainRemote && !remoteQuote && remoteSeg) { remoteQuote = remoteSeg.seg.text; remoteField = remoteSeg.seg.field; }
       const note = (c: string, indexes: number[]): void => {
-        const quote = quoteOf(rawByField, indexes.map((i) => segmentsOfItems[i] as Segment).sort((a, b) => a.start - b.start));
-        const field = (segmentsOfItems[indexes[0] as number] as Segment).field;
-        addCountry(c, quote, field);
-        if (isRemote && !remoteCountries.some((entry) => entry.code === c)) remoteCountries.push({ code: c, quote, field });
+        const quotes = quotesOf(rawByField, indexes.map((i) => segmentsOfItems[i] as Segment).sort((a, b) => a.start - b.start));
+        addCountry(c, quotes);
+        if (isRemote) addTo(remoteCountries, c, quotes);
       };
       chain.items.forEach((item, index) => {
         const seg = item.seg;
         if (item.kind === "WORLDWIDE") {
           remoteWorldwide = true;
-          if (!remoteQuote) remoteQuote = seg.text;
+          if (!remoteQuote) { remoteQuote = seg.text; remoteField = seg.field; }
         } else if (item.kind === "REGION" && item.region) {
-          addRegion(item.region, item.place.text, seg.field);
-          if (isRemote && !remoteRegions.some((entry) => entry.code === item.region)) remoteRegions.push({ code: item.region, quote: item.place.text, field: seg.field });
+          const quotes = quotesOf(rawByField, [item.place]);
+          addRegion(item.region, quotes);
+          if (isRemote) addTo(remoteRegions, item.region, quotes);
         } else if (item.kind === "GROUP" && item.group) {
           for (const member of item.group) {
-            addCountry(member, item.place.text, seg.field);
-            if (isRemote && !remoteCountries.some((entry) => entry.code === member)) remoteCountries.push({ code: member, quote: item.place.text, field: seg.field });
+            const quotes = quotesOf(rawByField, [item.place]);
+            addCountry(member, quotes);
+            if (isRemote) addTo(remoteCountries, member, quotes);
           }
         } else if (item.kind === "PLACE") {
           const hit = resolved.get(index);
@@ -551,7 +612,7 @@ export function buildLocationNormaliser(iso: IsoCountryCatalogue, m49: M49Catalo
       const kinds = Number(remoteWorldwide) + Number(remoteRegions.length > 0) + Number(remoteCountries.length > 0);
       const scope: RemoteInfo["scope"] = kinds === 0 ? "UNSTATED" : kinds > 1 ? "MIXED"
         : remoteWorldwide ? "WORLDWIDE" : remoteRegions.length > 0 ? "REGION" : "COUNTRIES";
-      remote = { scope, worldwide: remoteWorldwide, regions: remoteRegions, countries: remoteCountries, quote: remoteQuote };
+      remote = { scope, worldwide: remoteWorldwide, regions: remoteRegions, countries: remoteCountries, quote: remoteQuote, quoteField: remoteField };
     }
     return result();
   }

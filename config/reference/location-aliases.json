@@ -1,7 +1,7 @@
 {
 "_meta": {
  "catalogue": "location_aliases",
- "version": "2026-12-14.1",
+ "version": "2026-12-14.2",
  "retrieved_on": "2026-12-14",
  "sources": [
   {
@@ -9,7 +9,7 @@
    "licence": "Project content, same licence as the repository. The facts (which country a city is in) are not copyrightable."
   }
  ],
- "notes": "Keys are written in plain lower case without accents; the normaliser applies the same folding to the text it reads. A city with more than one country is listed with all of them and is never guessed: it resolves only when the text names a country or subdivision that picks one. This is a starter set, not a gazetteer. A name that is missing gives no code (it is unknown, not foreign)."
+ "notes": "Keys are written in plain lower case without accents; the normaliser applies the same folding to the text it reads. A city with more than one country is listed with all of them and is never guessed: it resolves only when the text names a country or subdivision that picks one. This is a starter set, not a gazetteer. An entry with ONE country is a claim that the name has no common namesake in another country that a job could plausibly be located in; where a namesake is plausible the entry lists every country. A name that is missing gives no code (it is unknown, not foreign)."
 },
 "countries": {
  "usa": "US", "us": "US", "u s": "US", "u s a": "US", "united states": "US", "united states of america": "US", "america": "US",
@@ -28,9 +28,9 @@
  "new hampshire": ["US"], "new jersey": ["US"], "new mexico": ["US"], "new york state": ["US"], "north carolina": ["US"], "north dakota": ["US"],
  "ohio": ["US"], "oklahoma": ["US"], "oregon": ["US"], "pennsylvania": ["US"], "rhode island": ["US"], "south carolina": ["US"], "south dakota": ["US"],
  "tennessee": ["US"], "texas": ["US"], "utah": ["US"], "vermont": ["US"], "virginia": ["US"], "washington state": ["US"], "west virginia": ["US"],
- "wisconsin": ["US"], "wyoming": ["US"], "district of columbia": ["US"], "ontario": ["CA"], "quebec": ["CA"], "british columbia": ["CA"],
+ "wisconsin": ["US"], "wyoming": ["US"], "district of columbia": ["US"], "ontario": ["CA", "US"], "quebec": ["CA"], "british columbia": ["CA"],
  "alberta": ["CA"], "manitoba": ["CA"], "saskatchewan": ["CA"], "nova scotia": ["CA"], "new brunswick": ["CA"], "new south wales": ["AU"],
- "victoria": ["AU"], "queensland": ["AU"], "western australia": ["AU"], "south australia": ["AU"], "tasmania": ["AU"], "bavaria": ["DE"],
+ "victoria": ["AU", "CA", "SC"], "queensland": ["AU"], "western australia": ["AU"], "south australia": ["AU"], "tasmania": ["AU"], "bavaria": ["DE"],
  "bayern": ["DE"], "berlin state": ["DE"], "catalonia": ["ES"], "andalusia": ["ES"], "ile de france": ["FR"], "lombardy": ["IT"], "karnataka": ["IN"],
  "maharashtra": ["IN"], "telangana": ["IN"], "tamil nadu": ["IN"]
 },
@@ -44,25 +44,25 @@
  "VIC": ["AU"], "QLD": ["AU"]
 },
 "cities": {
- "new york": ["US"], "new york city": ["US"], "nyc": ["US"], "san francisco": ["US"], "los angeles": ["US"], "seattle": ["US"], "boston": ["US"],
+ "new york": ["US"], "new york city": ["US"], "nyc": ["US"], "san francisco": ["US"], "los angeles": ["US"], "seattle": ["US"], "boston": ["US", "GB"],
  "chicago": ["US"], "austin": ["US"], "denver": ["US"], "atlanta": ["US"], "miami": ["US"], "houston": ["US"], "dallas": ["US"], "san diego": ["US"],
- "washington dc": ["US"], "washington d c": ["US"], "palo alto": ["US"], "springfield": ["US"], "portland": ["US", "GB"], "birmingham": ["GB", "US"],
- "cambridge": ["GB", "US"], "oxford": ["GB", "US"], "manchester": ["GB", "US"], "london": ["GB", "CA"], "edinburgh": ["GB"], "glasgow": ["GB"],
- "bristol": ["GB"], "leeds": ["GB"], "belfast": ["GB"], "cardiff": ["GB"], "toronto": ["CA"], "vancouver": ["CA", "US"], "montreal": ["CA"],
- "ottawa": ["CA"], "calgary": ["CA"], "paris": ["FR", "US"], "lyon": ["FR"], "marseille": ["FR"], "toulouse": ["FR"], "berlin": ["DE"],
- "munich": ["DE"], "hamburg": ["DE"], "frankfurt": ["DE"], "cologne": ["DE"], "dusseldorf": ["DE"], "stuttgart": ["DE"], "amsterdam": ["NL"],
- "rotterdam": ["NL"], "the hague": ["NL"], "utrecht": ["NL"], "eindhoven": ["NL"], "dublin": ["IE", "US"], "cork": ["IE"], "galway": ["IE"],
- "madrid": ["ES"], "barcelona": ["ES", "VE"], "valencia": ["ES", "VE"], "seville": ["ES"], "lisbon": ["PT"], "porto": ["PT"], "rome": ["IT", "US"],
- "milan": ["IT"], "turin": ["IT"], "zurich": ["CH"], "geneva": ["CH", "US"], "basel": ["CH"], "bern": ["CH"], "vienna": ["AT", "US"],
- "brussels": ["BE"], "antwerp": ["BE"], "luxembourg city": ["LU"], "copenhagen": ["DK"], "stockholm": ["SE"], "gothenburg": ["SE"], "oslo": ["NO"],
- "helsinki": ["FI"], "warsaw": ["PL"], "krakow": ["PL"], "prague": ["CZ"], "budapest": ["HU"], "bucharest": ["RO"], "sofia": ["BG"],
- "athens": ["GR", "US"], "tallinn": ["EE"], "riga": ["LV"], "vilnius": ["LT"], "singapore": ["SG"], "kuala lumpur": ["MY"], "jakarta": ["ID"],
- "bangkok": ["TH"], "manila": ["PH"], "hanoi": ["VN"], "ho chi minh city": ["VN"], "tokyo": ["JP"], "osaka": ["JP"], "seoul": ["KR"], "beijing": ["CN"],
- "shanghai": ["CN"], "shenzhen": ["CN"], "taipei": ["TW"], "mumbai": ["IN"], "bangalore": ["IN"], "bengaluru": ["IN"], "delhi": ["IN"],
- "new delhi": ["IN"], "hyderabad": ["IN", "PK"], "chennai": ["IN"], "pune": ["IN"], "karachi": ["PK"], "lahore": ["PK"], "dhaka": ["BD"],
- "colombo": ["LK"], "sydney": ["AU", "CA"], "melbourne": ["AU", "US"], "brisbane": ["AU"], "perth": ["AU", "GB"], "canberra": ["AU"],
- "auckland": ["NZ"], "wellington": ["NZ"], "dubai": ["AE"], "abu dhabi": ["AE"], "doha": ["QA"], "riyadh": ["SA"], "tel aviv": ["IL"],
- "jerusalem": ["IL", "PS"], "istanbul": ["TR"], "cairo": ["EG", "US"], "nairobi": ["KE"], "lagos": ["NG", "PT"], "accra": ["GH"],
+ "washington dc": ["US"], "washington d c": ["US"], "palo alto": ["US"], "springfield": ["US", "CA", "AU"], "portland": ["US", "GB"],
+ "birmingham": ["GB", "US"], "cambridge": ["GB", "US"], "oxford": ["GB", "US"], "manchester": ["GB", "US"], "london": ["GB", "CA"], "edinburgh": ["GB"],
+ "glasgow": ["GB"], "bristol": ["GB", "US"], "leeds": ["GB"], "belfast": ["GB"], "cardiff": ["GB"], "toronto": ["CA"], "vancouver": ["CA", "US"],
+ "montreal": ["CA"], "ottawa": ["CA"], "calgary": ["CA"], "paris": ["FR", "US"], "lyon": ["FR"], "marseille": ["FR"], "toulouse": ["FR"],
+ "berlin": ["DE"], "munich": ["DE"], "hamburg": ["DE"], "frankfurt": ["DE"], "cologne": ["DE"], "dusseldorf": ["DE"], "stuttgart": ["DE"],
+ "amsterdam": ["NL"], "rotterdam": ["NL"], "the hague": ["NL"], "utrecht": ["NL"], "eindhoven": ["NL"], "dublin": ["IE", "US"], "cork": ["IE"],
+ "galway": ["IE"], "madrid": ["ES"], "barcelona": ["ES", "VE"], "valencia": ["ES", "VE"], "seville": ["ES"], "lisbon": ["PT"], "porto": ["PT"],
+ "rome": ["IT", "US"], "milan": ["IT"], "turin": ["IT"], "zurich": ["CH"], "geneva": ["CH", "US"], "basel": ["CH"], "bern": ["CH"],
+ "vienna": ["AT", "US"], "brussels": ["BE"], "antwerp": ["BE"], "luxembourg city": ["LU"], "copenhagen": ["DK"], "stockholm": ["SE"],
+ "gothenburg": ["SE"], "oslo": ["NO"], "helsinki": ["FI"], "warsaw": ["PL"], "krakow": ["PL"], "prague": ["CZ"], "budapest": ["HU"],
+ "bucharest": ["RO"], "sofia": ["BG"], "athens": ["GR", "US"], "tallinn": ["EE"], "riga": ["LV"], "vilnius": ["LT"], "singapore": ["SG"],
+ "kuala lumpur": ["MY"], "jakarta": ["ID"], "bangkok": ["TH"], "manila": ["PH"], "hanoi": ["VN"], "ho chi minh city": ["VN"], "tokyo": ["JP"],
+ "osaka": ["JP"], "seoul": ["KR"], "beijing": ["CN"], "shanghai": ["CN"], "shenzhen": ["CN"], "taipei": ["TW"], "mumbai": ["IN"], "bangalore": ["IN"],
+ "bengaluru": ["IN"], "delhi": ["IN"], "new delhi": ["IN"], "hyderabad": ["IN", "PK"], "chennai": ["IN"], "pune": ["IN"], "karachi": ["PK"],
+ "lahore": ["PK"], "dhaka": ["BD"], "colombo": ["LK"], "sydney": ["AU", "CA"], "melbourne": ["AU", "US"], "brisbane": ["AU"], "perth": ["AU", "GB"],
+ "canberra": ["AU"], "auckland": ["NZ"], "wellington": ["NZ", "GB", "US"], "dubai": ["AE"], "abu dhabi": ["AE"], "doha": ["QA"], "riyadh": ["SA"],
+ "tel aviv": ["IL"], "jerusalem": ["IL", "PS"], "istanbul": ["TR"], "cairo": ["EG", "US"], "nairobi": ["KE"], "lagos": ["NG", "PT"], "accra": ["GH"],
  "johannesburg": ["ZA"], "cape town": ["ZA"], "kigali": ["RW"], "addis ababa": ["ET"], "mexico city": ["MX"], "sao paulo": ["BR"],
  "rio de janeiro": ["BR"], "buenos aires": ["AR"], "santiago": ["CL", "ES", "DO"], "bogota": ["CO"], "lima": ["PE", "US"], "medellin": ["CO"]
 },
