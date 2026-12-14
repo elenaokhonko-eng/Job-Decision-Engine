@@ -47,7 +47,10 @@ export const RECHECK_LINK_NOT_READ = "RECHECK_LINK_NOT_READ";
 /**
  * Recorded closures of a `BLOCKED_DEPENDENCY` task that the post-drain check `blocked_task_on_decided_job` counts and nothing
  * else would ever close (src/tasks/blockedTaskClosure.ts, scripts/close_stale_blocked_tasks.ts). Each is a deliberate no-op,
- * not a discharged result, and none is reopened by `enqueuePipelineTask` or a seed (see docs/architecture.md, section 10).
+ * not a discharged result. The first three codes below are REOPENABLE (REOPENABLE_NO_OP_REPAIR_ACTIONS in
+ * src/tasks/pipelineTasks.ts): when the same task key is needed again, `enqueuePipelineTask` and the seeds reopen the closed
+ * row as PENDING, and the reopen keeps the closure's `CLOSED_BY ...` note in `last_error` as `REOPENED_AFTER_CLOSURE: ...`.
+ * `JOB_MANUALLY_REMOVED` is the exception: it is never reopened.
  */
 /** A stage task waiting for posting content on a job version the job has since replaced: it can never run. */
 export const SUPERSEDED_BY_REPLACED_VERSION = "SUPERSEDED_BY_REPLACED_VERSION";
