@@ -442,6 +442,12 @@ export async function runRequirementsExtraction(
             'NEEDS_VERIFICATION', 'LANE_ROUTED', 'ROUTING_DEFERRED', 'MATCHED', 'QUEUED_FOR_AI', 'EVALUATING', 'AI_EVALUATED', 'EVALUATED'
           )
         )
+        -- A job the matcher parked UNMATCHED can be re-matched later and the re-match reads its requirement set, so the set must
+        -- be current. A POLICY_NO_MATCH job belongs to the lane router and never matches.
+        OR (
+          COALESCE(c.processing_state, c.processing_status) = 'UNMATCHED'
+          AND c.routing_disposition IS DISTINCT FROM 'POLICY_NO_MATCH'
+        )
       )
       ${jobVersionFilter}
       ${completedRequirementClause}
