@@ -1,0 +1,42 @@
+# Role kinds the engine can tell apart from a job title. A user config groups them into its own role types
+# (roles.role_types[].kinds); every kind below must belong to exactly one role type. Generic engine content: no
+# personal data. The ids equal ROLE_KINDS in src/modules/decision/domain/rankingDesign.ts (a test keeps them equal).
+_meta:
+  catalogue: role_kinds
+  version: "1"
+  retrieved_on: "2026-12-14"
+  sources:
+    - name: Job Decision Engine, role kinds of the title classifier
+      url: https://github.com/elenaokhonko-eng/Job-Decision-Engine
+      licence: Same as the repository
+role_kinds:
+  - id: AI_ENGINEERING
+    label: AI engineering
+    description: Builds applied machine-learning or language-model systems in code.
+  - id: ARCHITECTURE
+    label: Architecture
+    description: Designs systems or solutions; owns technical structure rather than a single component.
+  - id: RESEARCH_ENGINEERING
+    label: Research engineering
+    description: Turns research into working systems; works beside researchers.
+  - id: DATA_ML
+    label: Data and machine learning
+    description: Data science, data engineering and classical machine-learning roles.
+  - id: SOFTWARE
+    label: Software engineering
+    description: General software development without an AI or data focus in the title.
+  - id: PRODUCT
+    label: Product
+    description: Owns what is built and why; product management and product ownership.
+  - id: DELIVERY_MANAGEMENT
+    label: Delivery management
+    description: Runs programmes, projects and delivery; coordinates people and schedules.
+  - id: AI_STRATEGY_LEADERSHIP
+    label: AI strategy and leadership
+    description: Sets AI direction for an organisation; head-of or director-level strategy roles.
+  - id: ENGINEERING_MANAGEMENT
+    label: Engineering management
+    description: Manages engineers; people management is the main duty.
+  - id: FORWARD_DEPLOYED
+    label: Forward deployed
+    description: Works at or with customers to deploy a product; customer-facing engineering.

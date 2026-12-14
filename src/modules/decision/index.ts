@@ -8,6 +8,17 @@ export {
   type RankingDesign,
   type RoleKind,
 } from "./domain/rankingDesign.js";
+export {
+  ListsSchema,
+  RoleKindCatalogueSchema,
+  SectorsSchema,
+  buildRolesSchema,
+  type ListsSection,
+  type RoleKindCatalogue,
+  type RolesSection,
+  type SectorsSection,
+} from "./domain/userConfigSections.js";
+export { ROLE_KINDS } from "./domain/rankingDesign.js";
 export { buildReviewLists, collapsePool, jobIdOrder, sheetJobs, type PoolJob, type ReviewLists } from "./domain/reviewLists.js";
 export {
   MAX_REMOVED_SHARE,

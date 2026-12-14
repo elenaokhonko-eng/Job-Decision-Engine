@@ -1,0 +1,196 @@
+# A generic persona: an applied AI and data engineer open to remote and light hybrid work. Every value is invented.
+schema_version: user_config_v1
+config_name: Applied AI and data engineer (example)
+profile_ref:
+  profile_key: example_ai_data
+work_mode:
+  accepted_modes: [REMOTE, HYBRID]
+  preference_order: [REMOTE, HYBRID]
+  office_days:
+    accepted: [0, 1, 2]
+    without_stated_days: ACCEPT
+  home_base:
+    country: CA
+    city: Toronto
+  remote_accepted_from:
+    scope: REGION
+    region: "021"
+  travel:
+    max_percent: 15
+    frequent_travel: REJECT
+work_rules:
+  operations:
+    regular_on_call_allowed: false
+    shift_work_allowed: false
+  work_composition:
+    minimum_building_research_pct: 60
+    external_client_primary_allowed: false
+    people_management_primary_allowed: false
+title_rules:
+  - id: infra_hands_on
+    template: infra_hands_on
+    effect: HARD_REJECT
+    reason_code: NON_TARGET_ROLE_FAMILY
+    scope: TITLE_MAIN_ROLE
+    match:
+      kind: PHRASES
+      any: [infrastructure architect, site reliability, devops, network engineer]
+    unless:
+      kind: PHRASES
+      any: [program, governance, risk, compliance]
+    note: Hands-on infrastructure is not a target family.
+    examples:
+      reject: [Senior Infrastructure Architect, DevOps Engineer]
+      keep: ["Program Lead, Cloud Governance", "Cloud Architect, Applied AI"]
+  - id: consulting_client_facing_architecture
+    template: consulting_client_facing_architecture
+    effect: HARD_REJECT
+    reason_code: NON_TARGET_ROLE_FAMILY
+    scope: TITLE
+    match:
+      kind: PHRASES
+      any: [client facing architect, customer facing architect, consulting architect]
+    # An AI or ML role word keeps the job.
+    unless:
+      kind: PHRASES
+      any: [ai, ml, machine learning]
+    # No evidence beyond the title (a consulting employer or a quotable client-facing sentence), no rejection.
+    requires:
+      - kind: EMPLOYER_IN_LIST
+        list: consulting
+      - kind: POSTING_SENTENCE
+        concept: CLIENT_FACING_WORK
+    examples:
+      reject: [Client Facing Architect, Consulting Architect Cloud]
+      keep: ["Client Facing Architect, Applied AI", "Platform Architect"]
+  - id: hardware_titles
+    template: hardware_titles
+    effect: HARD_REJECT
+    reason_code: NON_TARGET_ROLE_FAMILY
+    scope: TITLE_MAIN_ROLE
+    match:
+      kind: REGEX
+      pattern: '\b(hardware|firmware)\s+(engineer|technician)\b'
+    examples:
+      reject: [Senior Firmware Engineer]
+      keep: ["Software Engineer, Hardware Accelerators"]
+  - id: never_list_roles
+    template: never_list_roles
+    effect: HARD_REJECT
+    reason_code: NON_TARGET_ROLE_FAMILY
+    scope: TITLE_MAIN_ROLE
+    # No phrases here: they are roles.never_title_phrases.
+    match:
+      kind: NEVER_LIST
+    unless:
+      kind: PHRASES
+      any: [ai, ml, machine learning]
+    examples:
+      reject: [ERP Consultant, "Conference Interpreter, Mandarin", Music Therapist]
+      keep: ["Therapist Matching ML Engineer", Software Engineer]
+# One section in the file. Publishing stores it as two domains: `stage3` (what the gate and the decider read: compensation,
+# watchlist) and `stage3_ranking` (what only ranking reads: the rest), so a ranking-only edit re-gates nothing. You do not
+# choose the side; each field has one. mobility is under work_mode and freshness is under lists.
+stage3:
+  # Gate side.
+  compensation:
+    target_salary_basis: GROSS
+    commercial_min_annual_sgd: 90000
+    disposition_below_floor: WARN
+  watchlist:
+    watchlist_companies: [Example Cloud Corp]
+    excluded_employers: [Example Staffing House]
+    excluded_operating_models: [STAFFING_AGENCY_EMPLOYMENT]
+  # Ranking side.
+  application_priority_weights:
+    base_rank_pct: 70
+    freshness_pct: 15
+    remote_freedom_pct: 15
+  employment_structure:
+    structure_ranking: [SG_EMPLOYEE, EOR_EMPLOYEE]
+  culture_priorities:
+    - priority_order: 1
+      name: Written decision records
+      configured_weight: 60
+    - priority_order: 2
+      name: Small teams
+      configured_weight: 40
+  company_stage_preferences:
+    preferred: [PROFITABLE_SCALEUP, SERIES_C_PLUS]
+    excluded: [UNDERFUNDED_EARLY_STARTUP]
+  market_opportunities:
+    preferred: [Applied research tooling]
+  research_geographies:
+    preferred_regions: [North America]
+lane_intent:
+  schema_version: "1.0.0"
+  lane_weights:
+    CORE_AI_DATA: 50
+    LEGAL_REGTECH: 5
+    UNIVERSITY_AI_RESEARCH: 15
+    HEALTH_BIO_PHARMA: 10
+    INVESTMENT_MARKETS_FINTECH: 10
+    SOCIAL_IMPACT_MULTILATERAL: 5
+    TECHNICAL_PRODUCT_TRANSFORMATION: 5
+roles:
+  unknown_role_status: NEUTRAL
+  # One list, read by the role types and by the never_list_roles rule above. Multi-word phrases reject with the quoted
+  # title; a single word (therapist) rejects only because the rule has an unless qualifier.
+  never_title_phrases: [erp consultant, conference interpreter, therapist]
+  management_without_hands_on: NEVER
+  stakeholder_heavy_min_mentions: 4
+  role_types:
+    - key: HANDS_ON_AI
+      label: Hands-on AI and data
+      priority: 1
+      status: TARGET
+      ordering: STANDARD
+      kinds: [AI_ENGINEERING, RESEARCH_ENGINEERING, DATA_ML, SOFTWARE]
+    - key: ARCHITECT
+      label: Architecture
+      priority: 2
+      status: NEUTRAL
+      ordering: STANDARD
+      kinds: [ARCHITECTURE, FORWARD_DEPLOYED]
+      status_when:
+        consulting_employer: NEVER
+        in_house: TARGET
+    - key: LEADERSHIP
+      label: Product and leadership
+      priority: 3
+      status: TRANSITION
+      ordering: LOAD_AWARE
+      kinds: [PRODUCT, DELIVERY_MANAGEMENT, AI_STRATEGY_LEADERSHIP, ENGINEERING_MANAGEMENT]
+sectors:
+  industries:
+    preferred: [Health technology, Research]
+    neutral: [Software]
+    never: [Gambling]
+  company_tag_industries: {}
+  employers:
+    - industry: Health technology
+      names: [Example Health Labs]
+  employer_name_words:
+    - industry: Gambling
+      words: [casino]
+  consulting:
+    employers: [Example Consulting Group]
+    employer_name_words: [consulting]
+  top_technology_employers: [Example Cloud Corp]
+lists:
+  # No default: the user sets it. Example value only.
+  list_age_limit_days: 45
+  size: 10
+  overall_size: 10
+  comparison_size: 10
+  comparison_unknown_role_size: 3
+  comparison_band: [0.2, 0.8]
+  seed: example-seed
+ai_budget:
+  requirements:
+    daily_budget: 200
+    per_pass_cap: 50
+  embedding:
+    total_cap: 5000
+  # evaluation.daily_cap (a positive whole number, beside the per-run lane limit; the lower applies) is left out: the
+  # starting value is the owner's to set.
