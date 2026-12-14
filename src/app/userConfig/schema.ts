@@ -13,7 +13,7 @@
  */
 import { z } from "zod";
 
-import { LaneIntentPreferencesSchema } from "../../policy/laneIntentContracts.js";
+import { LaneIntentPreferencesSchema, TARGET_LANE_KEYS } from "../../policy/laneIntentContracts.js";
 import { Stage3WorkPreferencesSchema } from "../../policy/stage3Contracts.js";
 import { ListsSchema, SectorsSchema, buildRolesSchema, type RoleKindCatalogue } from "../../modules/decision/index.js";
 import {
@@ -165,11 +165,24 @@ const Stage3Field = z.unknown().transform((raw, context): Stage3Section => {
 });
 
 /**
- * `LaneIntentPreferencesSchema` with one difference: `lane_weights` may be left out (ADR 0002 decision 4). Given, it is
- * the same schema (known lanes only, total 100). Left out, `resolveLaneWeights` (./laneWeights.ts) gives each enabled
- * lane an equal share once the enabled set is derived. The stored schema is not touched.
+ * The weights of the lanes the user has turned on, as the file holds them: any subset of the target lanes, total 100,
+ * or none. The stored schema (`LaneIntentPreferencesSchema`) needs the six original lanes, so publishing stores the
+ * full set with 0 for every lane that is not enabled (`toStoredLaneWeights`, ./laneWeights.ts). Whether the keys equal
+ * the derived enabled set is checked by `resolveLaneWeights` once the derivation exists. An unknown lane is an error.
  */
-const LaneIntentAuthoring = LaneIntentPreferencesSchema.extend({ lane_weights: LaneIntentPreferencesSchema.shape.lane_weights.optional() });
+const FileLaneWeights = z.object(
+  Object.fromEntries(TARGET_LANE_KEYS.map((lane) => [lane, z.number().min(0).max(100).optional()])) as Record<(typeof TARGET_LANE_KEYS)[number], z.ZodOptional<z.ZodNumber>>,
+).superRefine((weights, context) => {
+  const total = Object.values(weights).reduce<number>((sum, weight) => sum + (weight ?? 0), 0);
+  if (total !== 100) context.addIssue({ code: "custom", message: `Lane preference weights must total 100; received ${total}.` });
+});
+
+/**
+ * `LaneIntentPreferencesSchema` with one difference: `lane_weights` may be left out, or hold only the enabled lanes
+ * (ADR 0002 decision 4). Left out, `resolveLaneWeights` (./laneWeights.ts) gives each enabled lane an equal share once
+ * the enabled set is derived. The stored schema is not touched.
+ */
+const LaneIntentAuthoring = LaneIntentPreferencesSchema.extend({ lane_weights: FileLaneWeights.optional() });
 
 /** `LaneIntentAuthoring`, plus an error for a key it would drop silently (an unknown lane in lane_weights). */
 const LaneIntentField = z.unknown().transform((raw, context): z.infer<typeof LaneIntentAuthoring> => {

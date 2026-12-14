@@ -18,6 +18,7 @@ import {
   joinStage3,
   splitStage3,
   resolveLaneWeights,
+  toStoredLaneWeights,
   type UserConfigCatalogues,
 } from "../../app/userConfig/index.js";
 import { ListsSchema, ROLE_KINDS } from "../../modules/decision/index.js";
@@ -47,6 +48,7 @@ import {
   Stage3ApplicationPriorityWeightsSchema,
   Stage3WorkPreferencesSchema,
   TimezoneRegionSchema, ToleranceOptionSchema } from "../../policy/stage3Contracts.js";
+import { LaneIntentPreferencesSchema, TARGET_LANE_KEYS } from "../../policy/laneIntentContracts.js";
 
 const ROOT = path.resolve(__dirname, "../../..");
 const EXAMPLES = path.join(ROOT, "config/user_config/examples");
@@ -1072,6 +1074,19 @@ describe("stage3 storage split", () => {
     expect(joinStage3(stage3, stage3_ranking)).toEqual(before);
     expect(JSON.stringify(Object.keys(joinStage3(stage3, stage3_ranking)).sort())).toBe(JSON.stringify(Object.keys(before).sort()));
   });
+  it("each split payload, re-joined, parses with the stored Stage3WorkPreferencesSchema; the payloads alone parse too", () => {
+    for (const name of fs.readdirSync(EXAMPLES).filter((file) => file.endsWith(".yml"))) {
+      const document = example(name);
+      if (document.stage3 === undefined) continue;
+      const split = splitStage3(parsed(document));
+      const joined = Stage3WorkPreferencesSchema.safeParse(joinStage3(split.stage3, split.stage3_ranking));
+      expect(joined.success, name).toBe(true);
+      expect(Stage3WorkPreferencesSchema.safeParse(split.stage3).success, `${name} gate`).toBe(true);
+      expect(Stage3WorkPreferencesSchema.safeParse(split.stage3_ranking).success, `${name} ranking`).toBe(true);
+    }
+    const split = splitStage3(full());
+    expect(Stage3WorkPreferencesSchema.parse(joinStage3(split.stage3, split.stage3_ranking)).compensation).toEqual(full().compensation);
+  });
   it("round trip is exact for the starter files and for a smallest section", () => {
     for (const name of fs.readdirSync(EXAMPLES).filter((file) => file.endsWith(".yml"))) {
       const document = example(name);
@@ -1185,8 +1200,8 @@ describe("lane weights: optional, with an equal default (ADR 0002 decision 4)", 
     expect(problems(["CORE_AI_DATA", "LEGAL_REGTECH"], { CORE_AI_DATA: 120, LEGAL_REGTECH: -20 })).toContain("not a number from 0 to 100");
   });
   it("refuses an unknown or duplicate enabled lane", () => {
-    expect(resolveLaneWeights(["MADE_UP_LANE"]).ok).toBe(false);
-    expect(resolveLaneWeights(["CORE_AI_DATA", "CORE_AI_DATA"]).ok).toBe(false);
+    expect(resolveLaneWeights(["MADE_UP_LANE"], undefined, REGISTRY).ok).toBe(false);
+    expect(resolveLaneWeights(["CORE_AI_DATA", "CORE_AI_DATA"], undefined, REGISTRY).ok).toBe(false);
   });
   it("gives an error, not an empty map, for an empty enabled set, with or without weights", () => {
     for (const given of [undefined, {}]) {
@@ -1203,6 +1218,45 @@ describe("lane weights: optional, with an equal default (ADR 0002 decision 4)", 
     expect(mentions(document, "lane_intent.lane_weights")).toBe(true);
     document.lane_intent.lane_weights = { CORE_AI_DATA: 100, MADE_UP_LANE: 0 };
     expect(mentions(document, "lane_intent.lane_weights")).toBe(true);
+  });
+  it("stores the full set: 0 for every lane that is not enabled, and it parses against the stored lane_intent schema (1, 3, 6, 8 lanes)", () => {
+    for (const count of [1, 3, 6, 8]) {
+      const enabled = REGISTRY.slice(0, count);
+      const stored = toStoredLaneWeights(ok(enabled));
+      expect(Object.keys(stored).sort(), `${count} lanes`).toEqual([...TARGET_LANE_KEYS].sort());
+      for (const lane of TARGET_LANE_KEYS) if (!enabled.includes(lane)) expect(stored[lane], `${count} lanes, ${lane}`).toBe(0);
+      expect(total(stored), `${count} lanes`).toBe(100);
+      const parsed = LaneIntentPreferencesSchema.safeParse({ lane_weights: stored });
+      expect(parsed.success, `${count} lanes`).toBe(true);
+    }
+    // enabled lanes outside the six original ones also store, with the six filled with 0
+    const odd = toStoredLaneWeights(ok(["TECHNICAL_PRODUCT_TRANSFORMATION"]));
+    expect(odd.CORE_AI_DATA).toBe(0);
+    expect(LaneIntentPreferencesSchema.safeParse({ lane_weights: odd }).success).toBe(true);
+    // given weights are stored the same way
+    const given = toStoredLaneWeights(ok(["CORE_AI_DATA", "LEGAL_REGTECH"], { CORE_AI_DATA: 70, LEGAL_REGTECH: 30 }));
+    expect(given.CORE_AI_DATA).toBe(70);
+    expect(given.HEALTH_BIO_PHARMA).toBe(0);
+    expect(() => toStoredLaneWeights(resolveLaneWeights([], undefined, REGISTRY))).toThrow();
+  });
+  it("accepts in the file the weights of the enabled subset only, for 1, 3 and 6 lanes", () => {
+    for (const weights of [{ CORE_AI_DATA: 100 }, { CORE_AI_DATA: 50, LEGAL_REGTECH: 30, TECHNICAL_PRODUCT_TRANSFORMATION: 20 }, { CORE_AI_DATA: 20, LEGAL_REGTECH: 20, HEALTH_BIO_PHARMA: 20, INVESTMENT_MARKETS_FINTECH: 20, SOCIAL_IMPACT_MULTILATERAL: 10, UNIVERSITY_AI_RESEARCH: 10 }]) {
+      const document = minimal();
+      document.lane_intent.lane_weights = weights;
+      expect(errorsOf(document), Object.keys(weights).join()).toEqual([]);
+    }
+  });
+  it("the order of TARGET_LANE_KEYS is not registry order, so the remainder lands on a different lane when the wrong order is passed", () => {
+    expect([...TARGET_LANE_KEYS]).not.toEqual(REGISTRY);
+    const enabled = ["HEALTH_BIO_PHARMA", "UNIVERSITY_AI_RESEARCH", "SOCIAL_IMPACT_MULTILATERAL"];
+    const right = ok(enabled).weights;
+    const wrong = (() => { const r = resolveLaneWeights(enabled, undefined, [...TARGET_LANE_KEYS]); if (!r.ok) throw new Error("x"); return r.weights; })();
+    expect(right.HEALTH_BIO_PHARMA).toBe(34);
+    expect(wrong.UNIVERSITY_AI_RESEARCH).toBe(34);
+    expect(right).not.toEqual(wrong);
+  });
+  it("refuses an enabled lane that is missing from the registry order", () => {
+    expect(resolveLaneWeights(["CORE_AI_DATA"], undefined, ["LEGAL_REGTECH"]).ok).toBe(false);
   });
   it("does not use the owner's approved weights", () => {
     expect(fs.readFileSync(path.join(ROOT, "src/app/userConfig/laneWeights.ts"), "utf8")).not.toContain("APPROVED_STAGE2");
@@ -1254,6 +1308,43 @@ describe("never-list rule (ADR 0002 decision 11)", () => {
       "0.match: Never-list phrase #3 is a single word, and a single word rejects only when the rule has an unless qualifier.",
     ]);
     expect(problems.join("\n")).not.toMatch(/therapist|interpreter/);
+  });
+  it("punctuation cannot turn a broad word into two: a phrase is one word if the written OR the normalised form has one token", () => {
+    expect(isSingleWordPhrase("ml .")).toBe(true);
+    expect(isSingleWordPhrase("legal -")).toBe(true);
+    expect(isSingleWordPhrase("co-op")).toBe(true);
+    expect(isSingleWordPhrase("erp - consultant")).toBe(false);
+    const bare = rule({ unless: undefined });
+    for (const phrase of ["ml .", "legal -"]) {
+      expect(crossProblems([bare], [phrase]).join(), phrase).toContain("Never-list phrase #1 is a single word");
+      expect(rejects([bare], [phrase], "Legal Counsel"), phrase).toBe(false);
+    }
+    expect(rejects([rule()], ["legal -"], "Legal Counsel")).toBe(true);
+  });
+  it("a phrase with no letter or digit is refused by index, with or without a rule, and a rule check says so too", () => {
+    for (const phrase of ["...", "- -", "!"]) {
+      expect(crossProblems([rule()], ["erp consultant", phrase]), phrase).toEqual(["0.match: Never-list phrase #2 has no letter or digit."]);
+      const document = structuredClone(example("ai-data-engineer.yml"));
+      document.roles.never_title_phrases = ["erp consultant", phrase];
+      expect(errorsOf(document).join("\n"), phrase).toContain("roles.never_title_phrases.1: Never-list phrase #2 has no letter or digit.");
+      expect(errorsOf(document).join("\n")).not.toContain(phrase === "..." ? "..." : "\u0000");
+    }
+    const noRule = structuredClone(minimal());
+    noRule.roles.never_title_phrases = ["--"];
+    expect(mentions(noRule, "Never-list phrase #1 has no letter or digit")).toBe(true);
+  });
+  it("caps never_title_phrases at 100 entries of at most 80 characters", () => {
+    const document = structuredClone(example("ai-data-engineer.yml"));
+    document.roles.never_title_phrases = Array.from({ length: 100 }, (_, index) => `phrase number ${index}`);
+    expect(mentions(document, "roles.never_title_phrases")).toBe(false);
+    document.title_rules = document.title_rules.filter((entry: any) => entry.match.kind !== "NEVER_LIST");
+    expect(errorsOf(document)).toEqual([]);
+    document.roles.never_title_phrases.push("one more phrase");
+    expect(mentions(document, "roles.never_title_phrases")).toBe(true);
+    document.roles.never_title_phrases = ["x".repeat(81)];
+    expect(mentions(document, "roles.never_title_phrases.0")).toBe(true);
+    document.roles.never_title_phrases = ["x".repeat(80)];
+    expect(mentions(document, "roles.never_title_phrases")).toBe(false);
   });
   it("a single word rejects with an unless, and the unless keeps the job", () => {
     expect(rejects([rule()], ["therapist"], "Music Therapist")).toBe(true);

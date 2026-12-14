@@ -19,11 +19,14 @@ const Match = z.discriminatedUnion("kind", [PhraseMatch, RegexMatch, NeverListMa
 export type TitleMatch = z.infer<typeof Match>;
 
 /**
- * True when a never-list phrase is one word: one token after trim, split on whitespace. A hyphenated token ("co-op")
- * is one word. Decided on the phrase as written, never on its normalised form.
+ * True when a never-list phrase is one word: one token after trim, split on whitespace, in the written form OR in the
+ * normalised form (letters and digits only). A hyphenated token ("co-op") is one word as written; "ml ." is one word
+ * once the punctuation is gone. Either form with one token counts, so punctuation cannot make a broad word look like
+ * two. A phrase with no letter or digit has no tokens in the normalised form and is a problem of its own.
  */
 export function isSingleWordPhrase(phrase: string): boolean {
-  return phrase.trim().split(/\s+/).length === 1;
+  const tokens = (text: string) => (text.trim() === "" ? 0 : text.trim().split(/\s+/).length);
+  return tokens(phrase) === 1 || tokens(normalizeWords(phrase)) === 1;
 }
 
 const Id = z.string().regex(/^[a-z][a-z0-9_]{1,63}$/);
@@ -326,6 +329,9 @@ export function neverListRuleProblems(rules: readonly TitleRule[], neverPhrases:
       problems.push({ path: [index, "match"], message: "The rule takes its phrases from roles.never_title_phrases, which is empty, so it can never reject." });
       continue;
     }
+    const empty = neverPhrases.flatMap((text, phrase) => (normalizeWords(text) === "" ? [phrase] : []));
+    for (const phrase of empty) problems.push({ path: [index, "match"], message: `Never-list phrase #${phrase + 1} has no letter or digit.` });
+    if (empty.length > 0) continue;
     if (rule.unless === undefined) {
       const broad = neverPhrases.flatMap((text, phrase) => (isSingleWordPhrase(text) ? [phrase] : []));
       for (const phrase of broad) {

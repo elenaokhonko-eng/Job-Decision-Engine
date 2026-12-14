@@ -5,7 +5,7 @@
  * and total 100. Publishing (a later change) stores the resolved weights, so leaving them out does not change the
  * stored revision. The enabled set is an argument: `deriveEnabledLanes` does not exist yet. Pure.
  */
-import { TARGET_LANE_KEYS, type TargetLaneKey } from "../../policy/laneIntentContracts.js";
+import { TARGET_LANE_KEYS, type LaneIntentPreferences, type TargetLaneKey } from "../../policy/laneIntentContracts.js";
 
 export type LaneWeights = Partial<Record<TargetLaneKey, number>>;
 export type ResolvedLaneWeights = { ok: true; weights: LaneWeights; source: "GIVEN" | "DEFAULT" } | { ok: false; problems: string[] };
@@ -15,14 +15,14 @@ const isLane = (key: string): key is TargetLaneKey => (TARGET_LANE_KEYS as reado
 /**
  * @param enabledLanes the derived enabled lanes, each once.
  * @param given `lane_intent.lane_weights` from the file, or undefined when it was left out.
- * @param registryOrder lane keys in registry order (config/lanes/registry.yml); the remainder goes in this order and
- *   the result is keyed in it. Default: the order of `enabledLanes`. Every enabled lane must be in it.
+ * @param registryOrder lane keys in registry order (config/lanes/registry.yml), REQUIRED: the remainder goes in this
+ *   order and the result is keyed in it. `TARGET_LANE_KEYS` is not registry order. Every enabled lane must be in it.
  * Problems are fixed sentences that name lane keys (engine content) and never a value of the file.
  */
 export function resolveLaneWeights(
   enabledLanes: readonly string[],
-  given?: Readonly<Record<string, number>>,
-  registryOrder: readonly string[] = enabledLanes,
+  given: Readonly<Record<string, number>> | undefined,
+  registryOrder: readonly string[],
 ): ResolvedLaneWeights {
   const problems: string[] = [];
   if (enabledLanes.length === 0) return { ok: false, problems: ["No lane is enabled, so there is nothing to weigh."] };
@@ -57,4 +57,14 @@ export function resolveLaneWeights(
     source: "DEFAULT",
     weights: Object.fromEntries(enabled.map((lane, index) => [lane, share + (index < remainder ? 1 : 0)])) as LaneWeights,
   };
+}
+
+/**
+ * The stored form of resolved weights: every target lane present, 0 for every lane that is not enabled (0 means off in
+ * storage). It parses against `LaneIntentPreferencesSchema`, which needs the six original lanes. Throws on a failed
+ * resolution, so a caller cannot store a problem list.
+ */
+export function toStoredLaneWeights(resolved: ResolvedLaneWeights): LaneIntentPreferences["lane_weights"] {
+  if (!resolved.ok) throw new Error("Lane weights did not resolve, so there is nothing to store.");
+  return Object.fromEntries(TARGET_LANE_KEYS.map((lane) => [lane, resolved.weights[lane] ?? 0])) as LaneIntentPreferences["lane_weights"];
 }
