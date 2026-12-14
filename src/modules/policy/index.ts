@@ -19,6 +19,23 @@ export {
   type RequiresEvidenceItem,
 } from "./domain/catalogues.js";
 export {
+  LOCATION_NORMALISER_VERSION,
+  LocationAliasesSchema,
+  MAX_LOCATION_TEXT_LENGTH,
+  buildLocationNormaliser,
+  unknownAliasTargets,
+  type LocationAliases,
+  type LocationField,
+  type LocationInput,
+  type LocationNormaliser,
+  type LocationResult,
+  type QuotedCountry,
+  type QuotedRegion,
+  type RemoteInfo,
+  type UnresolvedPlace,
+  type UnresolvedReason,
+} from "./domain/locationNormaliser.js";
+export {
   MAX_PHRASES_PER_MATCH,
   MAX_PHRASE_LENGTH,
   MAX_MATCHED_CHARS,
