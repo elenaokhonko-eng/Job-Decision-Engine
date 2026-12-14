@@ -10,6 +10,7 @@
     "dev": "tsx server.ts",
     "archive:hold-list": "tsx scripts/hold_jobs_from_list.ts",
     "tasks:close-stale-blocked": "tsx scripts/close_stale_blocked_tasks.ts",
+    "reextract:stale": "tsx scripts/reextract_stale_requirements.ts",
     "build": "npm run desktop:build:backend && vite build",
     "preview": "vite preview",
     "desktop:web": "npm run dev",
