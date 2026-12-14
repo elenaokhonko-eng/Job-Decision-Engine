@@ -51,3 +51,4 @@ Each alternative and why it was not chosen.
 | No. | Title | Status |
 |---|---|---|
 | [0001](0001-modular-monolith-with-enforced-boundaries.md) | Modular monolith with enforced boundaries | Accepted |
+| [0002](0002-user-config-as-preference-domains.md) | One versioned user config, stored as preference domains | Accepted |
