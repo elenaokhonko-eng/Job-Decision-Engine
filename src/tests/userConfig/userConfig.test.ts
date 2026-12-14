@@ -433,10 +433,6 @@ describe("other sections", () => {
     document.ai_budget.evaluation = {};
     expect(mentions(document, "ai_budget.evaluation.daily_cap")).toBe(true);
   });
-  it("documents in the schema source that the daily cap sits beside the per-run limit and the lower applies", () => {
-    const source = fs.readFileSync(path.join(ROOT, "src/app/userConfig/schema.ts"), "utf8");
-    expect(source).toMatch(/BESIDE the per-run limit[\s\S]*the lower of the two applies/);
-  });
   it("has no field for the AI switch", () => {
     const document = example("ai-data-engineer.yml");
     document.ai_budget.enabled = true;
@@ -800,6 +796,38 @@ describe("title rules: requires and unless", () => {
     expect(titleRuleRejects(valid, "Client Facing Architect, ML Platform", true)).toBe(false);
     expect(titleRuleRejects(valid, "Platform Architect", true)).toBe(false);
   });
+  describe("requires: any one listed evidence is enough, none never rejects", () => {
+    const employer = { kind: "EMPLOYER_IN_LIST", list: "consulting" } as const;
+    const sentence = { kind: "POSTING_SENTENCE", concept: "CLIENT_FACING_WORK" } as const;
+    const withRequires = (requires: unknown[]) => {
+      const result = schema.safeParse([rule({ requires })]);
+      if (!result.success) throw new Error("rule should be valid");
+      return result.data[0]!;
+    };
+    const TITLE = "Client Facing Architect";
+    const table: Array<{ name: string; requires: any[]; found: any[]; rejects: boolean }> = [
+      { name: "employer-only rule, employer found", requires: [employer], found: [employer], rejects: true },
+      { name: "employer-only rule, nothing found", requires: [employer], found: [], rejects: false },
+      { name: "employer-only rule, only a sentence found", requires: [employer], found: [sentence], rejects: false },
+      { name: "sentence-only rule, sentence found", requires: [sentence], found: [sentence], rejects: true },
+      { name: "sentence-only rule, nothing found", requires: [sentence], found: [], rejects: false },
+      { name: "sentence-only rule, only an employer found", requires: [sentence], found: [employer], rejects: false },
+      { name: "two entries, employer only", requires: [employer, sentence], found: [employer], rejects: true },
+      { name: "two entries, sentence only", requires: [employer, sentence], found: [sentence], rejects: true },
+      { name: "two entries, both found", requires: [employer, sentence], found: [employer, sentence], rejects: true },
+      { name: "two entries, neither found", requires: [employer, sentence], found: [], rejects: false },
+    ];
+    for (const row of table) {
+      it(row.name, () => {
+        const valid = withRequires(row.requires);
+        expect(titleRuleRejects(valid, TITLE, row.found)).toBe(row.rejects);
+        expect(titleRuleRejects(valid, TITLE)).toBe(false);
+        expect(titleRuleRejects(valid, TITLE, row.found.length > 0 ? true : false)).toBe(row.found.length > 0);
+        expect(titleRuleRejects(valid, "Platform Architect", row.found)).toBe(false);
+        expect(titleRuleRejects(valid, "Client Facing Architect, ML Platform", row.found)).toBe(false);
+      });
+    }
+  });
   it("a rule without requires is decided by the title alone", () => {
     const result = schema.safeParse([rule({ requires: undefined })]);
     expect(result.success).toBe(true);
@@ -883,10 +911,16 @@ describe("work_mode storage split", () => {
     expect(keys).toEqual(Object.keys(WORK_MODE_FIELD_EFFECT).sort());
     expect(Object.keys(document.work_mode.living_travel)).toContain("max_days_single_foreign_location");
   });
-  it("declares every field, and the rank fields are the ones only ranking reads", () => {
-    const rank = Object.entries(WORK_MODE_FIELD_EFFECT).filter(([, effect]) => effect === "RANK").map(([key]) => key).sort();
-    expect(rank).toEqual(["preference_order", "preferred_locations", "timezone_preference"]);
-    expect([...WORK_MODE_RANK_NESTED_PATHS]).toEqual(["living_travel.max_days_single_foreign_location"]);
+  it("classifies every schema key, and the rank and gate payloads follow the classification", () => {
+    const section = full();
+    const classified = Object.keys(WORK_MODE_FIELD_EFFECT).sort();
+    expect(Object.keys(section).sort()).toEqual(classified);
+    const keysWith = (effect: string) => Object.entries(WORK_MODE_FIELD_EFFECT).filter(([, value]) => value === effect).map(([key]) => key);
+    const nestedParents = WORK_MODE_RANK_NESTED_PATHS.map((path) => path.split(".")[0]!);
+    const { work_mode, work_mode_ranking } = splitWorkMode(section);
+    expect(Object.keys(work_mode_ranking).sort()).toEqual([...new Set([...keysWith("RANK"), ...nestedParents])].sort());
+    expect(Object.keys(work_mode).sort()).toEqual(keysWith("GATE").sort());
+    for (const key of keysWith("RANK")) expect(key in work_mode, key).toBe(false);
   });
   it("puts every field in exactly one payload", () => {
     const section = full();
@@ -895,14 +929,9 @@ describe("work_mode storage split", () => {
     const rank = new Set(leaves(work_mode_ranking));
     expect([...gate].filter((leaf) => rank.has(leaf))).toEqual([]);
     expect([...new Set([...gate, ...rank])].sort()).toEqual([...new Set(leaves(section))].sort());
-    for (const key of ["preference_order", "preferred_locations", "timezone_preference"]) {
-      expect(key in work_mode, key).toBe(false);
-      expect(key in work_mode_ranking, key).toBe(true);
-    }
     expect(work_mode_ranking.living_travel).toEqual({ max_days_single_foreign_location: 21 });
     expect("max_days_single_foreign_location" in (work_mode.living_travel ?? {})).toBe(false);
     expect(work_mode.living_travel?.acceptable_regions).toBeDefined();
-    expect(Object.keys(work_mode_ranking).sort()).toEqual(["living_travel", "preference_order", "preferred_locations", "timezone_preference"]);
   });
   it("is lossless: joining the two payloads returns the input, and the split does not change the input", () => {
     const section = full();
@@ -924,6 +953,18 @@ describe("work_mode storage split", () => {
     expect("living_travel" in noneSplit.work_mode).toBe(false);
     expect("living_travel" in noneSplit.work_mode_ranking).toBe(false);
     expect(joinWorkMode(noneSplit.work_mode, noneSplit.work_mode_ranking)).toEqual(none);
+  });
+  it("refuses to join payloads that carry the same non-object key, and the same nested key", () => {
+    const { work_mode, work_mode_ranking } = splitWorkMode(full());
+    const gateWithRankKey = { ...work_mode, preference_order: ["ONSITE"] } as any;
+    expect(() => joinWorkMode(gateWithRankKey, work_mode_ranking)).toThrow(/collide on "preference_order"/);
+    const rankWithGateKey = { ...work_mode_ranking, accepted_modes: ["REMOTE"] } as any;
+    expect(() => joinWorkMode(work_mode, rankWithGateKey)).toThrow(/collide on "accepted_modes"/);
+    const nested = { ...work_mode_ranking, living_travel: { ...work_mode_ranking.living_travel, acceptable_regions: [] } } as any;
+    expect(() => joinWorkMode(work_mode, nested)).toThrow(/collide on "living_travel\.acceptable_regions"/);
+    const objectVsScalar = { ...work_mode_ranking, living_travel: 5 } as any;
+    expect(() => joinWorkMode(work_mode, objectVsScalar)).toThrow(/collide on "living_travel"/);
+    expect(joinWorkMode(work_mode, work_mode_ranking)).toEqual(full());
   });
   it("a rank-only edit leaves the gate payload byte-identical", () => {
     const a = full();

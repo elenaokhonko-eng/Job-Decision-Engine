@@ -172,14 +172,25 @@ export function splitWorkMode(section: WorkModeSection): { work_mode: WorkModeGa
   return { work_mode: gate as WorkModeGatePayload, work_mode_ranking: rank as WorkModeRankingPayload };
 }
 
-/** Joins the two payloads back into the section. The inverse of `splitWorkMode`; it does not validate. */
+/**
+ * Joins the two payloads back into the section. The inverse of `splitWorkMode`; it does not validate. The payloads
+ * hold different fields, so the only key both may carry is an object parent (`living_travel`). When both carry the same
+ * key and either value is not an object, it throws: neither side may silently overwrite the other.
+ */
 export function joinWorkMode(gate: WorkModeGatePayload, ranking: WorkModeRankingPayload): WorkModeSection {
   const joined: Record<string, unknown> = structuredClone(gate) as Record<string, unknown>;
+  const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
   for (const [key, value] of Object.entries(ranking)) {
+    if (!has(joined, key)) {
+      joined[key] = structuredClone(value);
+      continue;
+    }
     const existing = joined[key];
-    joined[key] = existing !== null && typeof existing === "object" && !Array.isArray(existing)
-      ? { ...existing, ...structuredClone(value as object) }
-      : structuredClone(value);
+    if (!isRecord(existing) || !isRecord(value)) throw new Error(`work_mode payloads collide on "${key}": both carry it and it is not an object.`);
+    for (const child of Object.keys(value)) {
+      if (has(existing, child)) throw new Error(`work_mode payloads collide on "${key}.${child}".`);
+    }
+    joined[key] = { ...existing, ...structuredClone(value) };
   }
   return joined as WorkModeSection;
 }

@@ -7,7 +7,7 @@
  */
 import { z } from "zod";
 
-import { PhraseMatch, RegexMatch, RequiresList, TitleScope, type RejectRuleCatalogue } from "./catalogues.js";
+import { PhraseMatch, RegexMatch, RequiresList, TitleScope, type RejectRuleCatalogue, type RequiresEvidenceItem } from "./catalogues.js";
 
 export const MAX_REGEX_LENGTH = 200;
 export const MAX_PHRASES_PER_MATCH = 100;
@@ -190,14 +190,24 @@ export interface TitleRuleShape {
 
 /**
  * True when the rule rejects the title: its match holds, its `unless` does not, and, if the rule has `requires`, the
- * caller says the evidence is quoted (`evidenceFound`, false unless stated: no evidence, no rejection). The caller
- * that reads a job finds the evidence (employer list, posting sentence); this function never does. Assumes valid patterns.
+ * caller says the evidence is quoted. `evidence` is either a boolean (true: some required evidence is quoted) or the
+ * list of evidence kinds the caller found, in which case any ONE found kind that the rule lists is enough and a found
+ * kind the rule does not list counts for nothing. Default: no evidence, no rejection. The caller that reads a job
+ * finds the evidence (employer list, posting sentence); this function never does. Assumes valid patterns.
  */
-export function titleRuleRejects(rule: TitleRuleShape, title: string, evidenceFound = false): boolean {
-  if (rule.requires !== undefined && !evidenceFound) return false;
+export function titleRuleRejects(rule: TitleRuleShape, title: string, evidence: boolean | readonly RequiresEvidenceItem[] = false): boolean {
+  if (rule.requires !== undefined && !requiresMet(rule.requires, evidence)) return false;
   const text = rule.scope === "TITLE_MAIN_ROLE" ? mainRoleOf(title) : title;
   if (!matches(rule.match, text)) return false;
   return !(rule.unless && matches(rule.unless, text));
+}
+
+const sameEvidence = (a: RequiresEvidenceItem, b: RequiresEvidenceItem): boolean =>
+  a.kind === "EMPLOYER_IN_LIST" ? b.kind === "EMPLOYER_IN_LIST" && a.list === b.list : b.kind === "POSTING_SENTENCE" && a.concept === b.concept;
+
+function requiresMet(requires: readonly RequiresEvidenceItem[], evidence: boolean | readonly RequiresEvidenceItem[]): boolean {
+  if (typeof evidence === "boolean") return evidence;
+  return requires.some((wanted) => evidence.some((found) => sameEvidence(wanted, found)));
 }
 
 function matchProblems(match: TitleMatch, path: (string | number)[], context: z.RefinementCtx): boolean {
