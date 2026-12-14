@@ -21,6 +21,13 @@ from streamlit_database import read_only_database_ssl_options
 from streamlit_formatters import as_number, format_percent, format_score, format_signal
 from streamlit_formatters import awaiting_rematch_label, format_career_track, safe_http_url
 from streamlit_formatters import CLOSING_DATE_MARK, closing_date_passed_label, count_past_closing_date
+from streamlit_list_age import (
+    list_age_limit_notice,
+    posting_age_label,
+    read_list_age_limit_days,
+    remove_closed,
+    split_older_postings,
+)
 from streamlit_job_review import (
     LEAD_LABEL,
     lead_job_ids,
@@ -434,7 +441,7 @@ ARCHIVE_OPERATIONAL_STATUS_QUERY = """
 """
 
 TOP_TEN_READY_QUERY = """
-    SELECT workspace_id, canonical_job_id, job_version_id, profile_version_id,
+    SELECT jobs.workspace_id, jobs.canonical_job_id, jobs.job_version_id, profile_version_id,
            match_run_id, deterministic_decision_id, ai_evaluation_id,
            ranking_policy_version, ranking_context_fingerprint, ranking_position,
            overall_rank_score, ranking_confidence, is_top_ten_ready,
@@ -456,7 +463,8 @@ TOP_TEN_READY_QUERY = """
            current_readiness.application_readiness, current_readiness.readiness_status,
            current_readiness.readiness_fingerprint,
            current_readiness.readiness_expires_at, current_readiness.readiness_reason_codes,
-           current_readiness.availability_status, current_readiness.availability_recheck_at
+           current_readiness.availability_status, current_readiness.availability_recheck_at,
+           posting_age.posting_age_days, posting_age.posting_age_basis, posting_age.posting_age_basis_at
     FROM v_top_ten_ready_jobs_stage3_scoped AS jobs
     LEFT JOIN LATERAL (
       SELECT application_readiness, readiness_status, readiness_fingerprint, readiness_expires_at,
@@ -467,6 +475,10 @@ TOP_TEN_READY_QUERY = """
         AND readiness.job_version_id::text = jobs.job_version_id::text
       LIMIT 1
     ) AS current_readiness ON TRUE
+    LEFT JOIN v_job_posting_age AS posting_age
+      ON posting_age.workspace_id = jobs.workspace_id
+     AND posting_age.canonical_job_id = jobs.canonical_job_id
+     AND posting_age.job_version_id::text = jobs.job_version_id::text
     WHERE jobs.workspace_id = %s
     ORDER BY ranking_position ASC
     LIMIT 10
@@ -499,7 +511,8 @@ APPLY_NOW_JOBS_QUERY = """
            current_readiness.readiness_reason_codes, current_readiness.availability_status,
            current_readiness.availability_recheck_at,
            r.ranking_score, r.raw_match_score, r.score_policy, r.degree_asked_for,
-           r.role_signals, r.evidence_confidence
+           r.role_signals, r.evidence_confidence,
+           posting_age.posting_age_days, posting_age.posting_age_basis, posting_age.posting_age_basis_at
     FROM v_apply_now_jobs_stage3_scoped AS jobs
     LEFT JOIN LATERAL (
       SELECT application_readiness, readiness_status, readiness_fingerprint, readiness_expires_at,
@@ -515,6 +528,10 @@ APPLY_NOW_JOBS_QUERY = """
     LEFT JOIN v_job_ranking_scoped AS r
       ON r.workspace_id = jobs.workspace_id
      AND r.canonical_job_id = jobs.canonical_job_id
+    LEFT JOIN v_job_posting_age AS posting_age
+      ON posting_age.workspace_id = jobs.workspace_id
+     AND posting_age.canonical_job_id = jobs.canonical_job_id
+     AND posting_age.job_version_id::text = jobs.job_version_id::text
     WHERE jobs.workspace_id = %s
     ORDER BY overall_rank_score DESC NULLS LAST,
              CASE jobs.recommendation_outcome WHEN 'PRIORITY' THEN 0 ELSE 1 END,
@@ -1150,6 +1167,20 @@ def past_closing_date_among(rows):
 def awaiting_mark(job):
     job_id = str(job.get("canonical_job_id"))
     return awaiting_rematch_label(job_id in awaiting_rematch, awaiting_rematch.get(job_id))
+
+
+def render_older_postings(rows, list_name):
+    """The older-postings group of a list: text only, every value escaped; nothing here is a rejection."""
+    if not rows:
+        return
+    with st.expander(f"Older postings ({len(rows)}) - past the list age limit of {list_age_limit_days} days", expanded=False):
+        st.caption(f"These jobs left the {list_name} list because of their posting age. A repost brings a job back.")
+        for older in rows:
+            st.markdown(
+                f"{escape_markdown(older.get('title') or 'Untitled role')} - "
+                f"{escape_markdown(older.get('company') or 'Unknown company')} - "
+                f"{escape_markdown(posting_age_label(older))}"
+            )
 
 
 def fetch_jobs_from_postgres_read_model():
@@ -2270,6 +2301,12 @@ except Exception as exc:
     apply_now_jobs = None
     st.error(f"Apply Now is unavailable: {exc}")
 
+# Posting age never rejects. Past the list age limit a job moves from these lists to the older-postings group; a closed
+# availability re-check removes it from Apply Now whatever its age. The limit has no default: no value moves nothing.
+list_age_limit_days = read_list_age_limit_days()
+top_ten_ready_jobs, top_ten_older_postings = split_older_postings(top_ten_ready_jobs, list_age_limit_days)
+apply_now_jobs, apply_now_older_postings = split_older_postings(remove_closed(apply_now_jobs), list_age_limit_days)
+
 try:
     application_records = fetch_applications_from_read_model()
 except Exception as exc:
@@ -2455,6 +2492,8 @@ with tab_dashboard:
     st.caption("PRIORITY = strongest opportunity; REVIEW = apply after review; TRACK = more fit evidence needed; SKIP = completed negative decision.")
     st.markdown("## Top 10 — apply first")
     st.caption(f"Sorted by overall rank, highest first. {OVERALL_RANK_NOTE}")
+    if list_age_limit_notice(list_age_limit_days):
+        st.caption(f"Posting age: {list_age_limit_notice(list_age_limit_days)}, so no job is moved to older postings.")
 
     if top_ten_ready_jobs is None:
         st.error("Ranked opportunities could not be loaded from the current ranking read model.")
@@ -2484,6 +2523,7 @@ with tab_dashboard:
                 detail_columns[1].metric("Autonomy", format_signal(ranked_job.get("autonomy_score")))
                 detail_columns[2].metric("Politics risk", format_signal(ranked_job.get("politics_risk_score")))
                 detail_columns[3].metric("Sensory/workload risk", format_signal(ranked_job.get("sensory_workload_risk_score")))
+                st.caption(f"Posting age: {posting_age_label(ranked_job)}")
                 st.caption(
                     f"Stage 3 — base: {format_score(ranked_job.get('base_rank_score'))} · "
                     f"freshness: {format_score(ranked_job.get('freshness_score'))} · "
@@ -2532,6 +2572,7 @@ with tab_dashboard:
                     current_status = application_record.get("application_status") if application_record else "Not tracked"
                     st.caption(f"Application: {current_status}")
                 render_pipeline_review_action(api_request, ranked_job, f"top_{rank_position}")
+    render_older_postings(top_ten_older_postings, "Top 10")
 
     evidence_options = {}
     if top_ten_ready_jobs is not None:
@@ -2912,6 +2953,8 @@ with tab_dashboard:
             # Render Active (Green & Orange) Jobs
             if active_jobs:
                 st.write(f"Showing {len(active_jobs)} listings:")
+                if workspace_category == "Apply Now":
+                    render_older_postings(apply_now_older_postings, "Apply Now")
                 for idx, job in enumerate(active_jobs):
                     status = job.get("processing_state") or "UNKNOWN"
                     company = job.get("company") or "Unknown"
@@ -2935,6 +2978,8 @@ with tab_dashboard:
                     past_date = f" · {CLOSING_DATE_MARK}" if closing_date_mark(job) else ""
                     with st.expander(f"{badge_style} {escape_markdown(title)} — {escape_markdown(company)} ({escape_markdown(status)}){past_date}"):
                         st.text(f"Decision: {outcome} ({eligibility}) | Gate: {gate_status}")
+                        if "posting_age_basis" in job:
+                            st.text(f"Posting age: {posting_age_label(job)}")
                         if closing_date_mark(job):
                             st.warning(closing_date_mark(job))
                         if awaiting_mark(job):

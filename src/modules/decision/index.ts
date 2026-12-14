@@ -73,3 +73,14 @@ export {
   type PassWork,
   type RescoreState,
 } from "./domain/rescoreRunRules.js";
+export {
+  LIST_AGE_LIMIT_NOT_SET_NOTICE,
+  placeInList,
+  readListAgeLimit,
+  resolvePostingAge,
+  type ListAgeLimit,
+  type ListPlacement,
+  type PostingAge,
+  type PostingAgeBasis,
+  type PostingAgeInput,
+} from "./domain/postingAge.js";

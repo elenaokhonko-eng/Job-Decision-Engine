@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 
-import { materializeApplicationRankings } from "../../services/applicationRankingMaterializer.js";
+import { materializeApplicationRankings, scoreApplyNowRow, type ApplyNowContextRow } from "../../services/applicationRankingMaterializer.js";
 import { Stage3WorkPreferencesSchema } from "../../policy/stage3Contracts.js";
 
 const POLICY_WEIGHTS = {
@@ -122,6 +122,7 @@ describe("application ranking materializer", () => {
       snapshotsAlreadyCurrent: 0,
       missingCurrentEvaluations: 1,
       incompleteRequiredInputs: 0,
+      listAgeLimit: { status: "NOT_SET", notice: "list age limit not set" },
     });
     expect(insert?.params?.slice(0, 9)).toEqual([
       "workspace-1",
@@ -460,5 +461,58 @@ describe("application ranking materializer", () => {
     "scripts/run_stage1_3_staging_evaluation_smoke.ts",
   ])("%s exits non-zero when the ranking policy is invalid", (script) => {
     expect(readFileSync(script, "utf8")).toMatch(/if \(\w+\.policyError\)[\s\S]{0,160}process\.exitCode = 1/);
+  });
+});
+
+describe("ranking freshness on the list age basis (ADR 0002 decision 12)", () => {
+  const AS_OF = new Date("2026-12-14T00:00:00.000Z");
+  const preference = (weights: { base_rank_pct: number; freshness_pct: number; remote_freedom_pct: number }) =>
+    ({ stage3: Stage3WorkPreferencesSchema.parse({ application_priority_weights: weights }) }) as never;
+  const score = (overrides: Record<string, unknown>, weights = { base_rank_pct: 75, freshness_pct: 12.5, remote_freedom_pct: 12.5 }) =>
+    scoreApplyNowRow(currentApplyNowRow(overrides) as ApplyNowContextRow, preference(weights), POLICY_WEIGHTS, AS_OF);
+
+  it("scores a posting date, a repost date and first seen with the basis shown", () => {
+    const posted = score({ posted_at: "2026-12-12T00:00:00.000Z" });
+    expect(posted.postingAge).toMatchObject({ basis: "POSTED_AT", ageDays: 2 });
+    expect(posted.freshnessScore).toBe(100);
+    const reposted = score({ posted_at: "2026-09-01T00:00:00.000Z", reposted_at: "2026-12-05T00:00:00.000Z", freshness_basis: "REPOSTED_AT" });
+    expect(reposted.postingAge).toMatchObject({ basis: "REPOSTED_AT", ageDays: 9 });
+    expect(reposted.freshnessScore).toBe(80);
+    const firstSeen = score({ posted_at: null, reposted_at: null, freshness_basis: null, first_seen_at: "2026-12-13T00:00:00.000Z" });
+    expect(firstSeen.postingAge).toMatchObject({ basis: "FIRST_SEEN", ageDays: 1 });
+    expect(firstSeen.freshnessScore).toBe(100);
+    const unknown = score({ posted_at: null, reposted_at: null, freshness_basis: null, first_seen_at: null });
+    expect(unknown.postingAge.basis).toBe("UNKNOWN");
+    expect(unknown.freshnessScore).toBeNull();
+  });
+
+  it("does not reset on a new version or a re-import: first seen is the earliest over every version", () => {
+    const reimported = score({
+      posted_at: null, reposted_at: null, freshness_basis: null,
+      first_seen_at: "2026-12-13T00:00:00.000Z", // the newest version, written by the re-import
+      job_first_seen_at: "2026-10-01T00:00:00.000Z", // the earliest sighting of the job
+    });
+    expect(reimported.postingAge).toMatchObject({ basis: "FIRST_SEEN", basisAt: "2026-10-01T00:00:00.000Z", ageDays: 74 });
+  });
+
+  it("changes nothing in the order when the freshness weight is 0", () => {
+    const weights = { base_rank_pct: 87.5, freshness_pct: 0, remote_freedom_pct: 12.5 };
+    const fresh = score({ posted_at: "2026-12-13T00:00:00.000Z" }, weights);
+    const old = score({ posted_at: "2026-01-01T00:00:00.000Z" }, weights);
+    expect(fresh.finalPriorityScore).toBe(old.finalPriorityScore);
+    const weighted = { base_rank_pct: 75, freshness_pct: 12.5, remote_freedom_pct: 12.5 };
+    expect(score({ posted_at: "2026-12-13T00:00:00.000Z" }, weighted).finalPriorityScore)
+      .toBeGreaterThan(score({ posted_at: "2026-01-01T00:00:00.000Z" }, weighted).finalPriorityScore as number);
+  });
+
+  it("stores the basis, its date and the clock in the provenance, and reports the limit as not set", async () => {
+    const { pool, calls } = createPool([currentApplyNowRow({ posted_at: "2026-12-04T00:00:00.000Z" })]);
+    const result = await materializeApplicationRankings(pool, "workspace-1", { asOf: AS_OF });
+    const insert = calls.find((call) => call.sql.includes("INSERT INTO job_ranking_snapshots"));
+    const provenance = JSON.parse(String(insert?.params?.[25]));
+    expect(provenance.freshness).toMatchObject({ basis: "POSTED_AT", basis_at: "2026-12-04T00:00:00.000Z", job_age_days: 10, age_computed_at: AS_OF.toISOString() });
+    expect(result.listAgeLimit).toEqual({ status: "NOT_SET", notice: "list age limit not set" });
+    const set = await materializeApplicationRankings(createPool([currentApplyNowRow()]).pool, "workspace-1", { activeLists: { list_age_limit_days: 45 } });
+    expect(set.listAgeLimit).toEqual({ status: "SET", days: 45 });
   });
 });

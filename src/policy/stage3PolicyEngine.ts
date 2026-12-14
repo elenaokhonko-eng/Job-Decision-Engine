@@ -66,7 +66,7 @@ export interface FreshnessEvaluationResult {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-function freshnessCurveScore(ageDays: number): number {
+export function freshnessCurveScore(ageDays: number): number {
   if (ageDays <= 3) return 100;
   if (ageDays <= 7) return 90;
   if (ageDays <= 14) return 80;

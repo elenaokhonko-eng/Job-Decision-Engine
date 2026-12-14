@@ -171,7 +171,7 @@ function priorityFor(scored: ScoredApplyNowRow, composite: number): number {
   return calculateStage3PriorityScore(
     composite,
     {
-      freshnessScore: scored.freshness.status === "UNKNOWN" ? null : scored.freshness.freshness_score,
+      freshnessScore: scored.freshnessScore,
       remoteFreedomScore: scored.mobility.remote_freedom_score,
     },
     {
