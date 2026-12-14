@@ -6,7 +6,7 @@ import {
   type FreshnessEvaluationResult,
   type MobilityEvaluationResult,
 } from "../policy/stage3PolicyEngine.js";
-import { resolveWorkspacePreferenceContext, type ResolvedWorkspacePreferenceContext } from "../policy/workspacePreferenceRegistry.js";
+import { resolveWorkspacePreferenceContext, STAGE_PREFERENCE_DOMAINS, type ResolvedWorkspacePreferenceContext } from "../modules/profile/index.js";
 import type { WorkspaceContext } from "../workspace/context.js";
 import { isRepostFreshnessBasis } from "../contracts/postingFacts.js";
 import type { Stage3ApplicationPriorityWeights, Stage3WorkPreferences } from "../policy/stage3Contracts.js";
@@ -700,7 +700,7 @@ export async function materializeApplicationRankings(
     const preferenceContext = options.preferenceContext !== undefined
       ? options.preferenceContext
       : options.context
-        ? await resolveWorkspacePreferenceContext(client, options.context, ['stage3'])
+        ? await resolveWorkspacePreferenceContext(client, options.context, STAGE_PREFERENCE_DOMAINS.ranking)
         : null;
     const { rows } = await client.query<ApplyNowContextRow>(CURRENT_APPLY_NOW_CONTEXT_QUERY, [
       workspaceId,

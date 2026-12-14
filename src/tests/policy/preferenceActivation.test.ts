@@ -8,16 +8,14 @@ import {
   buildProposedDomainValues,
   computePreferenceDiffHash,
   defaultPreferenceSelectors,
-  describeConnectionTarget,
   describePreferenceFollowUps,
-  resolveTargetDatabase,
   diffPreferenceValues,
   findUnknownKeys,
   parsePreferenceActivationArgs,
   parsePreferenceSelector,
-  runPreferenceActivation,
   validatePreferenceDomainValue,
-} from '../../policy/preferenceActivation.js';
+} from '../../modules/profile/index.js';
+import { describeConnectionTarget, resolveTargetDatabase, runPreferenceActivation } from '../../app/preferenceActivation.js';
 import { MobilityPreferencesSchema, Stage3WorkPreferencesSchema } from '../../policy/stage3Contracts.js';
 
 // Synthetic values only. None of these are real preferences.

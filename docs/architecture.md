@@ -84,7 +84,7 @@ Modules are listed in dependency order. A module may import only the modules abo
 | 1 | `sourcing` | Find postings and fetch their content | `raw_email_alerts`, `raw_job_observations`, `source_*`, `searchapi_*`, `employer_board_resolutions` | `src/ingestion/`, `src/services/gmail.ts`, `src/services/adapters/` |
 | 2 | `catalog` | Hold the canonical job, its versions, confirmed facts and archive state | `canonical_jobs`, `job_versions`, `job_confirmed_facts`, `job_archive_*`, `verification_questions` | `src/pipeline/normalize.ts`, `src/services/jobArchive.ts`, `src/services/jobConfirmedFactService.ts` |
 | 3 | `requirements` | Extract what a posting asks for, with quotes | `job_requirements`, `requirement_sets`, `requirement_extraction_runs`, `taxonomy_concepts` | `src/pipeline/requirementsExtractor.ts`, `src/requirements/` |
-| 4 | `profile` | Hold the owner's facts, evidence, credentials and preferences | `profile_*`, `candidate_profiles`, `evidence_sources`, `workspace_user_preference_*` | `src/profile/` |
+| 4 | `profile` | Hold the owner's facts, evidence, credentials and preferences | `profile_*`, `candidate_profiles`, `evidence_sources`, `workspace_user_preference_*` | `src/profile/`, `src/modules/profile/` (the preference store) |
 | 5 | `policy` | Apply the fixed rules: hard gates and lane routing | `gate_decisions`, `lane_decisions`, `lane_*`, `workspace_policy_snapshots` | `src/pipeline/hardGate.ts`, `src/services/criteria.ts`, `src/pipeline/laneRouter.ts`, `src/lanes/`, `src/policy/` |
 | 6 | `matching` | Match requirements to profile evidence | `match_runs`, `requirement_evidence_matches`, `embedding_*`, `semantic_embeddings` | `src/pipeline/deterministicMatcher.ts`, `src/embeddings/`, `src/modules/matching/` |
 | 7 | `decision` | Turn gates, lane and match into an outcome and a rank | `deterministic_decisions`, `job_ranking_snapshots`, `job_rematch_waits`, `ranking_policies` | `src/pipeline/recommendationDecider.ts`, `src/services/applicationRankingMaterializer.ts` |
@@ -587,6 +587,21 @@ A mandatory requirement blocks a job only when it is a degree or credential that
 
 Task status (pending, retrying, failed) and job status (rejected, review, priority) are different things. Task status belongs to `orchestration`. A failed task never changes a job's decision.
 
+### Preference domains and currentness
+
+A user's preferences are stored as independent **domains** in `workspace_user_preference_*` (owner `profile`, module `src/modules/profile/`). Each domain has one immutable revision per change and one active revision. The registry (`src/modules/profile/domain/preferenceDomains.ts`) names every domain of ADR 0002: `stage3`, `stage3_ranking`, `lane_intent`, `work_mode`, `work_mode_ranking`, `work_rules`, `title_rules`, `roles`, `sectors`, `lists`, `ai_budget`, `sources` and `schedule`. Only `stage3` and `lane_intent` have a validator and stored revisions today; saving any other domain is refused until its validator is registered.
+
+Each stage that reads preferences lists the domains it reads, as a constant (`STAGE_PREFERENCE_DOMAINS`, `src/modules/profile/domain/stagePreferenceDomains.ts`). The stage pins only those domains in its preference context, and a stored result is stale when, for any domain in its stage's list, the revision its context pinned differs from the active revision. A result with no revision for a domain that has none active is not stale; it becomes stale at that domain's first activation. A domain no stage lists never makes a result stale.
+
+| Stage | Domains it reads today |
+|---|---|
+| Hard gate (`gate`) | `stage3` |
+| Lane router (`router`) | `lane_intent` |
+| Decider (`decider`) | `lane_intent`, `stage3` |
+| Application ranking (`ranking`) | `stage3`, `stage3_ranking` |
+
+`stage3_ranking` is read by ranking only, never by the gate. A reader pull request adds its domain to the list of the stage that reads it. `ROUTE_LANE` currentness (`readCurrentLaneContext`, `src/tasks/pipelineTaskCurrentness.ts`) compares the route's stored preference context with the context built from the router's own domains, so activating a domain the router does not read leaves routed jobs current. The gate and the decider still compare `gate_version` and `decider_version`; wiring them to the per-domain test comes with the pull requests that activate a new domain.
+
 ## 11. Lanes
 
 Lanes are defined in `config/lanes/registry.yml`, one file per lane in `config/lanes/`.
@@ -642,7 +657,7 @@ All four stop when the repository variable `WORKFLOW_KILL_SWITCH` is `true`.
 
 ## 14. As built
 
-Most of the code predates the target layout. `src/platform/` holds the `config`, `llm` and `security` (so far the LinkedIn request guard; the rest of that part is still in `src/security/`) parts and the `catalog`, `decision` and `evaluation` repositories; `src/modules/evaluation/` holds the owner's AI switch, the first domain module, and `src/modules/catalog/` holds the lead questions, the employer and location comparison used to recognise one posting under two records, and the owner archive holds command (section 9). `src/modules/decision/` with its repository holds the rule for the stored result of a job that waits for a re-match, the record of when the wait began, and the review lists (section 9), whose wiring is the first file under `src/app/`. `src/modules/matching/` with its repository holds only the stale embedding space command (section 9); the matcher and the embedding code are still in `src/pipeline/` and `src/embeddings/`. Nothing lives under `src/interfaces/` yet.
+Most of the code predates the target layout. `src/platform/` holds the `config`, `llm` and `security` (so far the LinkedIn request guard; the rest of that part is still in `src/security/`) parts and the `catalog`, `decision` and `evaluation` repositories; `src/modules/evaluation/` holds the owner's AI switch, the first domain module, and `src/modules/catalog/` holds the lead questions, the employer and location comparison used to recognise one posting under two records, and the owner archive holds command (section 9). `src/modules/decision/` with its repository holds the rule for the stored result of a job that waits for a re-match, the record of when the wait began, and the review lists (section 9), whose wiring is the first file under `src/app/`. `src/modules/profile/` with its repository (`src/platform/persistence/profile/`) holds the preference store: the registry of preference domains and their validators, save, activate, read, resolve and audit, and the pure part of the guarded activation command (section 10, "Preference domains and currentness"); the command itself, which reads files and the environment, is `src/app/preferenceActivation.ts`; the contract schemas it validates with (`laneIntentContracts.ts`, `stage3Contracts.ts`) moved there from `src/policy/`, which keeps one-line re-exports so existing imports hold. `src/modules/matching/` with its repository holds only the stale embedding space command (section 9); the matcher and the embedding code are still in `src/pipeline/` and `src/embeddings/`. Nothing lives under `src/interfaces/` yet.
 
 | Area today | Holds | Goes to |
 |---|---|---|

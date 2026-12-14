@@ -7,11 +7,10 @@ import { runMigrations } from '../../db/migrate.js';
 import {
   PREFERENCE_ACTIVATION_ENV_FLAG,
   PreferenceActivationRefusal,
-  runPreferenceActivation,
-  type PreferenceActivationReport,
-} from '../../policy/preferenceActivation.js';
+} from '../../modules/profile/index.js';
+import { runPreferenceActivation, type PreferenceActivationReport } from '../../app/preferenceActivation.js';
 import { MobilityPreferencesSchema, STAGE3_SCHEMA_VERSION } from '../../policy/stage3Contracts.js';
-import { saveWorkspacePreferenceRevision } from '../../policy/workspacePreferenceRegistry.js';
+import { saveWorkspacePreferenceRevision } from '../../modules/profile/index.js';
 import { resolveWorkspaceContext, type WorkspaceContext } from '../../workspace/context.js';
 
 const databaseUrl = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL || '';

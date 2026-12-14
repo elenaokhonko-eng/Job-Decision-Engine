@@ -7,7 +7,7 @@ import { RecommendationDecisionSchema } from "../decision/contracts.js";
 import { assessAvailability } from "../decision/availability.js";
 import { evaluateDecisionPolicy } from "../policy/decisionPolicy.js";
 import { resolveWorkspacePolicySnapshot } from "../policy/policySnapshot.js";
-import { resolveWorkspacePreferenceContext } from "../policy/workspacePreferenceRegistry.js";
+import { resolveWorkspacePreferenceContext, STAGE_PREFERENCE_DOMAINS } from "../modules/profile/index.js";
 import { sourceContentEvidencePredicate } from "./descriptionQuality.js";
 import {
   evaluateCompensationPolicy,
@@ -374,7 +374,7 @@ export async function runRecommendationDecider(
 
   try {
     const ctx = options?.context ?? (await resolveWorkspaceContext(client as any));
-    const preferenceContext = await resolveWorkspacePreferenceContext(client as pg.PoolClient, ctx, ['lane_intent', 'stage3']);
+    const preferenceContext = await resolveWorkspacePreferenceContext(client as pg.PoolClient, ctx, STAGE_PREFERENCE_DOMAINS.decider);
     // The same effective policy as the hard gate (including stage3 on-site
     // exception employers), so gate, decision and readiness share one hash.
     const workabilityPolicyResolution = await resolveEffectiveWorkabilityPolicy(client as any, {

@@ -15,7 +15,7 @@ import { SourceBroker } from "../../ingestion/sourceBroker.js";
 import { loadGlobalLanesConfig } from "../../pipeline/laneConfigLoader.js";
 import { runNormalization } from "../../pipeline/normalize.js";
 import { runHardGates } from "../../pipeline/hardGate.js";
-import { saveWorkspacePreferenceRevision } from "../../policy/workspacePreferenceRegistry.js";
+import { saveWorkspacePreferenceRevision } from "../../modules/profile/index.js";
 import { STAGE3_SCHEMA_VERSION } from "../../policy/stage3Contracts.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
 import { processSourcePage } from "../../../scripts/run_adapters.js";

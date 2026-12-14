@@ -4,7 +4,7 @@ import dotenv from 'dotenv';
 import { loadProfile } from '../src/profile/loader.js';
 import { pgPoolConfig } from '../src/db/pgSsl.js';
 import { resolveWorkspaceContext } from '../src/workspace/context.js';
-import { saveWorkspacePreferenceRevision } from '../src/policy/workspacePreferenceRegistry.js';
+import { saveWorkspacePreferenceRevision } from '../src/modules/profile/index.js';
 import { Stage3WorkPreferencesSchema, STAGE3_SCHEMA_VERSION } from '../src/policy/stage3Contracts.js';
 import { LaneIntentPreferencesSchema } from '../src/policy/laneIntentContracts.js';
 

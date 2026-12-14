@@ -1,13 +1,13 @@
 import pg from "pg";
 import { z } from "zod";
 
-import { stableStringify, sha256Hex } from "../config/structuredLoader.js";
 import { GATE_VERSION } from "../contracts/version.js";
 import { loadActiveEvidenceStrengthPolicy } from "../evidence/evidenceStrengthPolicy.js";
 import { DECIDER_VERSION } from "../pipeline/deciderVersion.js";
 import { buildPipelineTaskContextFingerprint } from "../pipeline/artifactContext.js";
 import { completeRetrievedPostingPredicate } from "../pipeline/descriptionQuality.js";
 import { loadWorkspaceLanesConfig } from "../pipeline/laneConfigLoader.js";
+import { preferenceContextHash, STAGE_PREFERENCE_DOMAINS } from "../modules/profile/index.js";
 import { DETERMINISTIC_EXTRACTOR_VERSION } from "../requirements/deterministicExtractors.js";
 import { currentMatcherFingerprintVersion } from "../pipeline/profileMatchCurrency.js";
 import {
@@ -232,7 +232,13 @@ function result(
   return { status, reasonCode, details };
 }
 
-async function readCurrentLaneContext(
+/**
+ * The lane context a stored route is compared with: the preference context the router would pin today. The router
+ * pins only the domains it reads (`STAGE_PREFERENCE_DOMAINS.router`), so only those count here. Hashing every active
+ * domain, as this once did, gave a hash that no stored route could match as soon as a second domain was active, and
+ * made every route stale when a domain the router does not read was activated.
+ */
+export async function readCurrentLaneContext(
   client: pg.PoolClient,
   context: WorkspaceContext,
 ): Promise<PipelineTaskLaneCurrentContext> {
@@ -244,9 +250,10 @@ async function readCurrentLaneContext(
     `SELECT active.preference_domain, active.revision_id
      FROM workspace_user_preference_active_versions AS active
      WHERE active.workspace_id = $1 AND active.user_id = $2
+       AND active.preference_domain = ANY($3::text[])
      ORDER BY active.preference_domain ASC
      FOR SHARE OF active`,
-    [context.workspaceId, context.userId],
+    [context.workspaceId, context.userId, [...STAGE_PREFERENCE_DOMAINS.router]],
   );
   if (activeRevisions.length === 0) {
     return {
@@ -257,12 +264,7 @@ async function readCurrentLaneContext(
   }
 
   const revisions = Object.fromEntries(activeRevisions.map((row) => [row.preference_domain, row.revision_id]));
-  const contextHash = sha256Hex(stableStringify({
-    schema_version: "workspace_preference_context_v1",
-    workspace_id: context.workspaceId,
-    user_id: context.userId,
-    revisions,
-  }));
+  const contextHash = preferenceContextHash(context, revisions);
   const { rows: contexts } = await client.query<{ id: string }>(
     `SELECT id
      FROM workspace_user_preference_contexts

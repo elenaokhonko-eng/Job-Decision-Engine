@@ -11,7 +11,7 @@ import { KNOWN_PRODUCTION_BRANCH_ID } from "../../db/migrationTarget.js";
 import { isLocalPostgresConnectionString } from "../../db/pgSsl.js";
 import { STAGE1_3_STAGING_IDENTITY_EXPECTATIONS } from "../../db/stagingDatabaseIdentity.js";
 import { STAGE3_SCHEMA_VERSION } from "../../policy/stage3Contracts.js";
-import { saveWorkspacePreferenceRevision } from "../../policy/workspacePreferenceRegistry.js";
+import { saveWorkspacePreferenceRevision } from "../../modules/profile/index.js";
 import { openPipelineStack, type PipelineStack, type StackJob } from "../fixtures/pipelineStackFixture.js";
 
 // The re-gate command: it needs an explicit target, checks the branch identity, and its dry run shows each outcome

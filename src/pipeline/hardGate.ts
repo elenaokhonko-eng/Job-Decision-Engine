@@ -53,7 +53,7 @@ import {
   parseCompensationEvidence,
 } from "../policy/stage3PolicyEngine.js";
 import type { Stage3PolicyPreferences } from "../policy/stage3Contracts.js";
-import { resolveWorkspacePreferenceContext } from "../policy/workspacePreferenceRegistry.js";
+import { resolveWorkspacePreferenceContext, STAGE_PREFERENCE_DOMAINS } from "../modules/profile/index.js";
 import { sourceContentEvidencePredicate } from "./descriptionQuality.js";
 import { publicErrorSummary } from "../security/publicErrorSummary.js";
 import {
@@ -1072,7 +1072,7 @@ export async function runHardGates(
     const rollbackJob = () => client.query(preview ? "ROLLBACK TO SAVEPOINT gate_job" : "ROLLBACK");
 
     const ctx = options?.context ?? (await resolveWorkspaceContext(client as any));
-    const preferenceContext = await resolveWorkspacePreferenceContext(client as pg.PoolClient, ctx, ['stage3']);
+    const preferenceContext = await resolveWorkspacePreferenceContext(client as pg.PoolClient, ctx, STAGE_PREFERENCE_DOMAINS.gate);
     const stage3Preferences: Stage3PolicyPreferences = preferenceContext.stage3 ?? {};
     const pipelineRunId = crypto.randomUUID();
     // One effective policy (workspace policy + stage3 on-site exception employers)
@@ -1664,7 +1664,7 @@ export async function flagNeedsVerification(
   // The same policy identity a gate run records: the workability policy hash in force and the preference context it used.
   const flagContext = await resolveWorkspaceContext(client as any);
   if (flagContext.workspaceId !== input.workspaceId) throw new Error("flagNeedsVerification: the workspace does not match the resolved workspace context.");
-  const flagPreferences = await resolveWorkspacePreferenceContext(client as pg.PoolClient, flagContext, ["stage3"]);
+  const flagPreferences = await resolveWorkspacePreferenceContext(client as pg.PoolClient, flagContext, STAGE_PREFERENCE_DOMAINS.gate);
   const flagPolicy = await resolveEffectiveWorkabilityPolicy(client as any, { context: flagContext, stage3: flagPreferences.stage3 ?? {} });
   const envelope = PersistedGateDecisionSchema.parse({
     schema_version: SCHEMA_VERSION,

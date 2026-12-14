@@ -15,7 +15,7 @@ import { runHardGates } from "../../pipeline/hardGate.js";
 import { runNormalization } from "../../pipeline/normalize.js";
 import { carriedScoreDecisionSql, liftedAwaitingRematchSql, restoredAwaitingRematchSql } from "../../pipeline/profileMatchCurrency.js";
 import { runRecommendationDecider } from "../../pipeline/recommendationDecider.js";
-import { saveWorkspacePreferenceRevision } from "../../policy/workspacePreferenceRegistry.js";
+import { saveWorkspacePreferenceRevision } from "../../modules/profile/index.js";
 import { STAGE3_SCHEMA_VERSION } from "../../policy/stage3Contracts.js";
 import {
   AVAILABILITY_RECHECK_ARCHIVE_RULE,

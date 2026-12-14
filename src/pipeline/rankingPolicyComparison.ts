@@ -11,7 +11,7 @@ import {
   type RankingAiLabels,
   type RankingComponents,
 } from "../services/applicationRanking.js";
-import type { ResolvedWorkspacePreferenceContext } from "../policy/workspacePreferenceRegistry.js";
+import type { ResolvedWorkspacePreferenceContext } from "../modules/profile/index.js";
 
 /**
  * Report-only comparison of two ranking policy versions. It never writes: it reads the current

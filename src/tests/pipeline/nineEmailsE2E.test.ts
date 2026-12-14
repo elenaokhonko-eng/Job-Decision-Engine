@@ -18,7 +18,7 @@ import { buildEvidenceRevisionHash, buildJobSourceEvidence } from "../../ingesti
 import { htmlToPlainText } from "../../ingestion/emailAlertExtractor.js";
 import { SourceBroker } from "../../ingestion/sourceBroker.js";
 import { JobSourceEvidenceSchema, type JobSourceEvidence } from "../../contracts/jobSourceEvidence.js";
-import { saveWorkspacePreferenceRevision } from "../../policy/workspacePreferenceRegistry.js";
+import { saveWorkspacePreferenceRevision } from "../../modules/profile/index.js";
 import { batchEmbeddingFromPerInput } from "../fixtures/embeddingBatchMock.js";
 import { openAiWorkForSuite } from "../fixtures/aiWorkSwitch.js";
 

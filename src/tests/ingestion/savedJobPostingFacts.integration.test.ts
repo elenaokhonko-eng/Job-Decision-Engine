@@ -23,7 +23,7 @@ import { parseMcfSavedExport } from "../../ingestion/mcfSavedExport.js";
 import { importMcfSavedJobs } from "../../ingestion/mcfSavedImport.js";
 import { runNormalization } from "../../pipeline/normalize.js";
 import { runRecommendationDecider } from "../../pipeline/recommendationDecider.js";
-import { saveWorkspacePreferenceRevision } from "../../policy/workspacePreferenceRegistry.js";
+import { saveWorkspacePreferenceRevision } from "../../modules/profile/index.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL || "";

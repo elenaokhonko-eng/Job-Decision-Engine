@@ -19,7 +19,7 @@ import {
 } from "./laneConfigLoader.js";
 import { sha256Hex, stableStringify } from "../config/structuredLoader.js";
 import { PersistedLaneDecisionSchema, SCHEMA_VERSION } from "../contracts/index.js";
-import { resolveWorkspacePreferenceContext } from "../policy/workspacePreferenceRegistry.js";
+import { resolveWorkspacePreferenceContext, STAGE_PREFERENCE_DOMAINS } from "../modules/profile/index.js";
 import { TargetLaneKeySchema, type LaneIntentPreferences, type LanePreferenceTaxonomy } from "../policy/laneIntentContracts.js";
 import { sourceContentEvidencePredicate } from "./descriptionQuality.js";
 import { routableWorkabilityVerificationSql } from "./verificationRouting.js";
@@ -2216,7 +2216,7 @@ export async function runLaneRouter(
   const ownsClient = isPool(pool);
   const client = ownsClient ? await pool.connect() : pool;
   try {
-    const preferenceContext = await resolveWorkspacePreferenceContext(client as pg.PoolClient, ctx, ['lane_intent']);
+    const preferenceContext = await resolveWorkspacePreferenceContext(client as pg.PoolClient, ctx, STAGE_PREFERENCE_DOMAINS.router);
 
     // Route only with the currently configured primary/fallback provider-model
     // pairs. Older spaces remain immutable audit history, but must not silently
