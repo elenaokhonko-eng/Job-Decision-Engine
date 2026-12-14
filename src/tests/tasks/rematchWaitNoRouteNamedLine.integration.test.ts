@@ -24,12 +24,20 @@ const s = (): PipelineStack => { if (!stack) throw new Error("not initialised");
 const q = async <T extends Record<string, unknown> = Record<string, any>>(sql: string, params: unknown[] = []) =>
   (await s().db.query(sql, params)).rows as T[];
 
-const KEYS = ["a", "b", "c", "d", "withFetch", "young", "aNullQuality", "aOtherBlock"] as const;
+const KEYS = [
+  "a", "b", "c", "d", "withFetch", "young", "aNullQuality", "aOtherBlock",
+  "aProcessingError", "aManualReview", "bNullVersion", "bOlderVersionTask",
+] as const;
 type Key = (typeof KEYS)[number];
 const jobs = {} as Record<Key, StackJob>;
 const id = (key: Key): string => jobs[key].canonicalJobId;
 
-interface Setup { state: string; quality: string | null; matchTask: "none" | "blocked_content" | "blocked_other"; waitedDays: number }
+interface Setup {
+  state: string; quality: string | null; waitedDays: number;
+  /** blocked_content: blocked_on is "JOB_CONTENT:<version id>"; blocked_content_plain is the plain "JOB_CONTENT" production writes. */
+  matchTask: "none" | "blocked_content" | "blocked_content_plain" | "blocked_other" | "blocked_content_older_version";
+  nullVersion?: boolean;
+}
 const setups: Record<Key, Setup> = {
   a: { state: "MATCHED", quality: "INCOMPLETE", matchTask: "blocked_content", waitedDays: 8 },
   b: { state: "PREQUALIFIED", quality: "INCOMPLETE", matchTask: "none", waitedDays: 8 },
@@ -37,9 +45,18 @@ const setups: Record<Key, Setup> = {
   d: { state: "PROCESSING_ERROR", quality: "INCOMPLETE", matchTask: "none", waitedDays: 8 },
   withFetch: { state: "MATCHED", quality: "INCOMPLETE", matchTask: "blocked_content", waitedDays: 8 },
   young: { state: "MATCHED", quality: "INCOMPLETE", matchTask: "blocked_content", waitedDays: 3 },
-  aNullQuality: { state: "AI_EVALUATED", quality: null, matchTask: "blocked_content", waitedDays: 8 },
+  // Plain blocked_on, the form production writes (the suffixed form is kept for the others).
+  aNullQuality: { state: "AI_EVALUATED", quality: null, matchTask: "blocked_content_plain", waitedDays: 8 },
   aOtherBlock: { state: "MATCHED", quality: "INCOMPLETE", matchTask: "blocked_other", waitedDays: 8 },
+  // A failure or support state stays counted even when the match is blocked on content with no route to it.
+  aProcessingError: { state: "PROCESSING_ERROR", quality: "INCOMPLETE", matchTask: "blocked_content_plain", waitedDays: 8 },
+  aManualReview: { state: "NEEDS_MANUAL_REVIEW", quality: "INCOMPLETE", matchTask: "blocked_content", waitedDays: 8 },
+  // The view lists a job with no latest version (it LEFT JOINs the version); with nothing to judge it stays counted.
+  bNullVersion: { state: "PREQUALIFIED", quality: "INCOMPLETE", matchTask: "none", waitedDays: 8, nullVersion: true },
+  // A blocked match task of an OLDER version does not make the latest version group A; with PREQUALIFIED it is group B.
+  bOlderVersionTask: { state: "PREQUALIFIED", quality: "INCOMPLETE", matchTask: "blocked_content_older_version", waitedDays: 8 },
 };
+const COUNTED_KEYS: readonly Key[] = ["c", "d", "withFetch", "aOtherBlock", "aProcessingError", "aManualReview", "bNullVersion"];
 
 let n = 0;
 async function insertTask(taskType: string, status: string, blockedOn: string | null, payload: Record<string, string>): Promise<string> {
@@ -81,10 +98,19 @@ describe.skipIf(skipReal)("awaiting_rematch_over_limit: waits with no route to c
         `INSERT INTO job_rematch_waits (workspace_id, canonical_job_id, waiting_since) VALUES ($1, $2, NOW() - make_interval(days => $3))`,
         [s().ctx.workspaceId, id(key), setup.waitedDays],
       );
-      if (setup.matchTask !== "none") {
-        await insertTask("MATCH_PROFILE_EVIDENCE", "BLOCKED_DEPENDENCY",
-          setup.matchTask === "blocked_content" ? `JOB_CONTENT:${jobs[key].jobVersionId}` : "PROFILE_VERSION_ACTIVE",
-          { canonical_job_id: id(key), job_version_id: jobs[key].jobVersionId });
+      if (setup.matchTask === "blocked_content_older_version") {
+        const [older] = await q<{ id: string }>(
+          `INSERT INTO job_versions (workspace_id, canonical_job_id, version_number, content_hash, description_text)
+           VALUES ($1, $2, 0, $3, 'Synthetic earlier posting.') RETURNING id::text AS id`,
+          [s().ctx.workspaceId, id(key), `synthetic-older-rematch-wait-${key}`],
+        );
+        await insertTask("MATCH_PROFILE_EVIDENCE", "BLOCKED_DEPENDENCY", "JOB_CONTENT", { canonical_job_id: id(key), job_version_id: older!.id });
+      } else if (setup.matchTask !== "none") {
+        const blockedOn = { blocked_content: `JOB_CONTENT:${jobs[key].jobVersionId}`, blocked_content_plain: "JOB_CONTENT", blocked_other: "PROFILE_VERSION_ACTIVE" }[setup.matchTask];
+        await insertTask("MATCH_PROFILE_EVIDENCE", "BLOCKED_DEPENDENCY", blockedOn, { canonical_job_id: id(key), job_version_id: jobs[key].jobVersionId });
+      }
+      if (setup.nullVersion) {
+        await s().db.query(`UPDATE canonical_jobs SET latest_job_version_id = NULL WHERE workspace_id = $1 AND id = $2`, [s().ctx.workspaceId, id(key)]);
       }
     }
     // Kept for the whole suite (clearFetch removes only the fetch tasks the tests add).
@@ -98,11 +124,11 @@ describe.skipIf(skipReal)("awaiting_rematch_over_limit: waits with no route to c
   it("excludes exactly A and B from the count, in two separate counts; C, D, a job with a fetch task and the rest stay counted", async () => {
     const result = await check();
     // young waited three days: in neither the count nor the lines. aNullQuality is group A (null is not COMPLETE).
-    expect(sorted(result.sample)).toEqual(sorted([id("c"), id("d"), id("withFetch"), id("aOtherBlock")]));
-    expect(result.total).toBe(4);
-    expect(result.reportedNotCounted).toEqual({ [A]: 2, [B]: 1 });
+    expect(sorted(result.sample)).toEqual(sorted(COUNTED_KEYS.map(id)));
+    expect(result.total).toBe(COUNTED_KEYS.length);
+    expect(result.reportedNotCounted).toEqual({ [A]: 2, [B]: 2 });
     expect(sorted(result.reportedNotCountedSample![A]!)).toEqual(sorted([id("a"), id("aNullQuality")]));
-    expect(result.reportedNotCountedSample![B]).toEqual([id("b")]);
+    expect(sorted(result.reportedNotCountedSample![B]!)).toEqual(sorted([id("b"), id("bOlderVersionTask")]));
     // A job is on at most one line, and no job is dropped: counted + A + B is every job over the limit.
     const named = [...result.reportedNotCountedSample![A]!, ...result.reportedNotCountedSample![B]!];
     expect(named.filter((job) => result.sample.includes(job))).toEqual([]);
@@ -113,52 +139,59 @@ describe.skipIf(skipReal)("awaiting_rematch_over_limit: waits with no route to c
     const result = await check();
     const line = reportedNotCountedLine(result);
     expect(line).toContain(`${A}=2 (first ids: `);
-    expect(line).toContain(`${B}=1 (first ids: ${id("b").slice(0, 8)})`);
+    expect(line).toContain(`${B}=2 (first ids: `);
+    expect(line).toContain(id("b").slice(0, 8));
     expect(line).not.toContain(id("b"));
     const described = describeZeroCheck(result);
     expect(described.status).toBe("FAILED");
     expect(described.line).toContain(line);
   });
 
-  it("with only A and B over the limit the check is zero, the whole post phase adds no failure", async () => {
-    await s().db.query(`DELETE FROM job_rematch_waits WHERE canonical_job_id = ANY($1::uuid[])`, [[id("c"), id("d"), id("withFetch"), id("aOtherBlock")]]);
-    const result = await check();
-    expect(result.total).toBe(0);
-    expect(result.reportedNotCounted).toEqual({ [A]: 2, [B]: 1 });
-    const described = describeZeroCheck(result);
-    expect(described.status).toBe("OK");
-    expect(described.line).toContain(`${A}=2`);
-    expect((await runZeroChecks(s().db, s().ctx.workspaceId)).find((c) => c.name === "awaiting_rematch_over_limit")?.total).toBe(0);
-    for (const key of ["c", "d", "withFetch", "aOtherBlock"] as const) {
-      await s().db.query(
-        `INSERT INTO job_rematch_waits (workspace_id, canonical_job_id, waiting_since) VALUES ($1, $2, NOW() - make_interval(days => $3))`,
-        [s().ctx.workspaceId, id(key), setups[key].waitedDays],
-      );
+  it("with only A and B over the limit the check is zero and the whole post phase reports no failure for it", async () => {
+    const counted = COUNTED_KEYS.map(id);
+    await s().db.query(`DELETE FROM job_rematch_waits WHERE canonical_job_id = ANY($1::uuid[])`, [counted]);
+    try {
+      const result = await check();
+      expect(result.total).toBe(0);
+      expect(result.reportedNotCounted).toEqual({ [A]: 2, [B]: 2 });
+      const described = describeZeroCheck(result);
+      expect(described.status).toBe("OK");
+      expect(described.line).toContain(`${A}=2`);
+      const all = await runZeroChecks(s().db, s().ctx.workspaceId);
+      expect(all.find((c) => c.name === "awaiting_rematch_over_limit")).toMatchObject({ total: 0, reportedNotCounted: { [A]: 2, [B]: 2 } });
+    } finally {
+      for (const key of COUNTED_KEYS) {
+        await s().db.query(
+          `INSERT INTO job_rematch_waits (workspace_id, canonical_job_id, waiting_since) VALUES ($1, $2, NOW() - make_interval(days => $3))
+           ON CONFLICT (workspace_id, canonical_job_id) DO NOTHING`,
+          [s().ctx.workspaceId, id(key), setups[key].waitedDays],
+        );
+      }
     }
   });
 
   it("a fetch task of any status, found by any key, or a later enqueued fetch, moves A and B back to counted", async () => {
-    for (const status of ["PENDING", "COMPLETED", "DEAD_LETTER"]) {
+    for (const status of ["PENDING", "RUNNING", "RETRY_WAIT", "BLOCKED_DEPENDENCY", "COMPLETED", "DEAD_LETTER"]) {
       for (const by of ["canonical_job_id", "job_version_id", "observation_id"] as const) {
         await fetchTask("a", status, by);
         await fetchTask("b", status, by);
         const result = await check();
         expect([status, by, result.sample.includes(id("a")), result.sample.includes(id("b"))]).toEqual([status, by, true, true]);
-        expect(result.reportedNotCounted).toEqual({ [A]: 1, [B]: 0 });
+        expect(result.reportedNotCounted).toEqual({ [A]: 1, [B]: 1 });
         await clearFetch();
       }
     }
     // Before any fetch: both on their lines. After one is enqueued: counted. After it is removed: on the line again.
-    expect((await check()).reportedNotCounted).toEqual({ [A]: 2, [B]: 1 });
+    expect((await check()).reportedNotCounted).toEqual({ [A]: 2, [B]: 2 });
     await fetchTask("b", "PENDING", "canonical_job_id");
     const after = await check();
     expect(after.sample).toContain(id("b"));
-    expect(after.reportedNotCounted).toEqual({ [A]: 2, [B]: 0 });
+    expect(after.reportedNotCounted).toEqual({ [A]: 2, [B]: 1 });
     await clearFetch();
-    expect((await check()).reportedNotCounted).toEqual({ [A]: 2, [B]: 1 });
+    expect((await check()).reportedNotCounted).toEqual({ [A]: 2, [B]: 2 });
     // A fetch task of another job does not matter.
     await fetchTask("young", "PENDING", "canonical_job_id");
-    expect((await check()).reportedNotCounted).toEqual({ [A]: 2, [B]: 1 });
+    expect((await check()).reportedNotCounted).toEqual({ [A]: 2, [B]: 2 });
     await clearFetch();
   });
 
@@ -167,17 +200,17 @@ describe.skipIf(skipReal)("awaiting_rematch_over_limit: waits with no route to c
     await s().db.query(`UPDATE canonical_jobs SET description_quality_status = 'COMPLETE' WHERE id = ANY($1::uuid[])`, [[id("a"), id("b")]]);
     let result = await check();
     expect(result.sample).toEqual(expect.arrayContaining([id("a"), id("b")]));
-    expect(result.reportedNotCounted).toEqual({ [A]: 1, [B]: 0 });
+    expect(result.reportedNotCounted).toEqual({ [A]: 1, [B]: 1 });
     await s().db.query(`UPDATE canonical_jobs SET description_quality_status = $2 WHERE id = ANY($1::uuid[])`, [[id("a"), id("b")], original]);
     await s().db.query(`UPDATE canonical_jobs SET processing_state = 'MATCHED', processing_status = 'MATCHED' WHERE id = $1`, [id("b")]);
     result = await check();
     expect(result.sample).toContain(id("b"));
-    expect(result.reportedNotCounted).toEqual({ [A]: 2, [B]: 0 });
+    expect(result.reportedNotCounted).toEqual({ [A]: 2, [B]: 1 });
     await s().db.query(`UPDATE canonical_jobs SET processing_state = 'PREQUALIFIED', processing_status = 'PREQUALIFIED' WHERE id = $1`, [id("b")]);
     // Only the LATEST match task counts: a newer one that is not blocked on content takes the job off line A.
     await insertTask("MATCH_PROFILE_EVIDENCE", "COMPLETED", null, { canonical_job_id: id("a"), job_version_id: jobs.a.jobVersionId });
     result = await check();
     expect(result.sample).toContain(id("a"));
-    expect(result.reportedNotCounted).toEqual({ [A]: 1, [B]: 1 });
+    expect(result.reportedNotCounted).toEqual({ [A]: 1, [B]: 2 });
   });
 });
