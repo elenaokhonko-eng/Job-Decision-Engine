@@ -13,6 +13,7 @@ import pg from "pg";
 import {
   createManualApplicationRouter,
   loadManualProfileEvidence,
+  manualRequirementsFingerprint,
   manualQuotedRequirementMode,
 } from "../../api/v2/manualApplicationRouter.js";
 import { COVER_LETTER_CLOSING, type CoverLetterWriter, type CoverLetterWriterInput, type SummaryWriter } from "../../documents/manualCoverLetter.js";
@@ -871,6 +872,113 @@ describe.skipIf(skipReal)("manual application router (PostgreSQL)", () => {
         else process.env[key] = savedEnv[key];
       }
     }
+  });
+
+  it("keys the stored pairing on requirement content and never stores an empty pairing as completed", async () => {
+    if (!pool || !context || !profile) throw new Error("The manual router test pool is not initialized.");
+    const db = pool;
+    const ctx = context;
+    const candidateProfileId = profile.candidateProfileId;
+    const savedEnv = Object.fromEntries(MODEL_KEY_ENV.map((key) => [key, process.env[key]]));
+    for (const key of MODEL_KEY_ENV) delete process.env[key];
+    process.env.OPENAI_API_KEY = "configured-for-mode-check";
+    process.env.REQUIREMENTS_ENABLE_QUOTED = "false";
+    try {
+      // A posting whose description yields no requirement lines, so its set starts empty.
+      const job = await ingestPipelineJob(db, ctx, "pairing-fingerprint-1", "https://careers.example.test/pairing-fingerprint",
+        "Pairing Keying Analyst", [
+          "About the role: Example Bank is hiring an analyst in Singapore to join a friendly, growing team.",
+          "The team sits in the head office and works with colleagues across several departments each day.",
+          "We offer a collaborative culture, regular learning sessions and a central city location.",
+        ]);
+      // The fixture states the description as complete so that extraction runs and yields an empty set.
+      await db.query(`UPDATE canonical_jobs SET description_quality_status = 'COMPLETE' WHERE workspace_id = $1 AND id = $2`, [ctx.workspaceId, job.canonicalJobId]);
+      await runRequirementsExtraction(db, { context: ctx, jobVersionIds: [job.jobVersionId], quotedMode: "deterministic_only" });
+      const setId = (await db.query<{ id: string }>(
+        `SELECT active_requirement_set_id AS id FROM job_versions WHERE workspace_id = $1 AND id = $2`, [ctx.workspaceId, job.jobVersionId])).rows[0].id;
+      const setRequirements = async () => (await db.query<{ n: string }>(
+        `SELECT count(*) AS n FROM job_requirements WHERE workspace_id = $1 AND requirement_set_id = $2 AND status <> 'REJECTED'`, [ctx.workspaceId, setId])).rows[0].n;
+      expect(await setRequirements()).toBe("0");
+      const storedRows = () => db.query(
+        `SELECT * FROM manual_evidence_pairings WHERE workspace_id = $1 AND job_version_id = $2 ORDER BY created_at, id`, [ctx.workspaceId, job.jobVersionId]);
+      const pairEveryRequirement = async (input: EvidencePairingInput) => {
+        const evidence = input.evidence[0];
+        return { provider: "test", model: "fixture-pairer", pairs: input.requirements.map((requirement) => ({
+          requirement_key: requirement.requirement_key, evidence_id: evidence.id, confidence: 0.9, justification: "Fixture pairing.",
+        })) };
+      };
+      const compareExisting = () => prepareComparisonForExistingJobVersion(db, ctx, { ...job, candidateProfileId }, {
+        evidencePairer: async (input) => { pairerCalls.push(input); return pairEveryRequirement(input); },
+      });
+      pairerImpl = pairEveryRequirement;
+      pairerCalls.length = 0;
+
+      // (a) The set has no requirements: the comparison runs, nothing is stored, the pairer is not called.
+      const empty = await compareExisting();
+      expect(empty.comparison.requirements).toEqual([]);
+      expect(pairerCalls).toHaveLength(0);
+      expect((await storedRows()).rows).toEqual([]);
+      const emptyWarnings = empty.comparison.suitability_warnings.join(" ");
+      expect(emptyWarnings).toContain("no requirements to match");
+      expect(emptyWarnings).not.toContain("AI evidence pairing has not run");
+
+      // Requirements are added to the SAME set: the pairer now runs and its pairs are stored.
+      for (const [index, text] of ["Experience leading derivatives operating model programmes.", "A bachelor's degree in finance or economics."].entries()) {
+        await db.query(
+          `INSERT INTO job_requirements (workspace_id, canonical_job_id, job_version_id, requirement_set_id, requirement_key, requirement_type,
+             importance, requirement_text, quote_text, quote_start_offset, quote_end_offset, extractor_type, extractor_version, confidence, status)
+           VALUES ($1,$2,$3,$4,$5,'DOMAIN','MUST',$6,$6,0,$7,'LLM_QUOTED','fixture',0.9,'VALIDATED')`,
+          [ctx.workspaceId, job.canonicalJobId, job.jobVersionId, setId, `FIXTURE_REQ_${index + 1}`, text, text.length]);
+      }
+      const filled = await compareExisting();
+      expect(filled.comparison.requirements.length).toBeGreaterThan(0);
+      expect(pairerCalls).toHaveLength(1);
+      const afterFill = (await storedRows()).rows;
+      expect(afterFill).toHaveLength(1);
+      expect(afterFill[0]).toMatchObject({ status: "COMPLETED", model: "fixture-pairer", requirement_set_id: setId });
+      expect(afterFill[0].requirements_fingerprint).toMatch(/^[0-9a-f]{64}$/);
+      expect((afterFill[0].pairs as unknown[]).length).toBeGreaterThan(0);
+
+      // (c) The same requirements again reuse the stored pairing.
+      const reused = await compareExisting();
+      expect(reused.comparisonFingerprint).toBe(filled.comparisonFingerprint);
+      expect(pairerCalls).toHaveLength(1);
+      expect((await storedRows()).rows).toHaveLength(1);
+
+      // (b) A COMPLETED row from before the fingerprint existed is left untouched and no longer matches.
+      await db.query(`DELETE FROM manual_evidence_pairings WHERE workspace_id = $1 AND job_version_id = $2`, [ctx.workspaceId, job.jobVersionId]);
+      const legacy = (await db.query(
+        `INSERT INTO manual_evidence_pairings
+           (workspace_id, job_version_id, requirement_set_id, profile_version_id, method, status, pairs)
+         SELECT $1, $2, $3, profile_version_id, method, 'COMPLETED', '[]'::jsonb
+         FROM (SELECT $4::uuid AS profile_version_id, $5::text AS method) fixed
+         RETURNING *`,
+        [ctx.workspaceId, job.jobVersionId, setId, filled.comparison.profile_version_id, (afterFill[0] as { method: string }).method])).rows[0];
+      expect(legacy.requirements_fingerprint).toBeNull();
+      pairerCalls.length = 0;
+      await compareExisting();
+      expect(pairerCalls).toHaveLength(1);
+      const both = (await storedRows()).rows;
+      expect(both).toHaveLength(2);
+      const legacyAfter = both.find((row) => row.id === legacy.id);
+      expect(legacyAfter).toEqual(legacy);
+      expect(both.find((row) => row.id !== legacy.id)!.requirements_fingerprint).toMatch(/^[0-9a-f]{64}$/);
+      expect(manualRequirementsFingerprint([])).toMatch(/^[0-9a-f]{64}$/);
+    } finally {
+      pairerImpl = undefined;
+      for (const key of MODEL_KEY_ENV) {
+        if (savedEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = savedEnv[key];
+      }
+    }
+  });
+
+  it("computes the same requirements fingerprint whatever the order, and a different one when the text changes", () => {
+    const first = { requirement_key: "R1", requirement_type: "SKILL", importance: "MUST", requirement_text: "Experience with SQL." };
+    const second = { requirement_key: "R2", requirement_type: "SKILL", importance: "NICE", requirement_text: "Experience with Python." };
+    expect(manualRequirementsFingerprint([first, second])).toBe(manualRequirementsFingerprint([second, first]));
+    expect(manualRequirementsFingerprint([first, second])).not.toBe(manualRequirementsFingerprint([first, { ...second, requirement_text: "Experience with R." }]));
+    expect(manualRequirementsFingerprint([first])).not.toBe(manualRequirementsFingerprint([first, second]));
   });
 
   it("checks download membership without a read-only transaction error", async () => {

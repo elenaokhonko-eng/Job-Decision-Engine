@@ -166,6 +166,17 @@ function normalizePostingUrl(value: string): string {
   return url.toString().replace(/\/$/, "");
 }
 
+/**
+ * Fingerprint of the requirements a pairing was made for: requirement key and text, sorted by key so the
+ * order of the list does not matter. The profile version already covers the evidence, so it is not part of this.
+ */
+export function manualRequirementsFingerprint(requirements: ManualRequirement[]): string {
+  const stable = requirements
+    .map((item) => ({ key: item.requirement_key, text: item.requirement_text }))
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : a.text < b.text ? -1 : a.text > b.text ? 1 : 0));
+  return sha256(stableStringify(stable));
+}
+
 function stableStringify(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
   if (value && typeof value === "object") {
@@ -571,12 +582,20 @@ async function loadCurrentInputs(
   if (job.processing_state) warnings.push(`Current pipeline state: ${job.processing_state}.`);
   const pairingResult = await client.query<{ status: "COMPLETED" | "FAILED"; pairs: EvidencePair[]; error_message: string | null }>(
     `SELECT status, pairs, error_message FROM manual_evidence_pairings
-     WHERE workspace_id = $1 AND job_version_id = $2 AND requirement_set_id = $3 AND profile_version_id = $4 AND method = $5`,
-    [ctx.workspaceId, job.job_version_id, requirementSetId, profile.profile_version_id, MANUAL_PAIRING_METHOD]);
+     WHERE workspace_id = $1 AND job_version_id = $2 AND requirement_set_id = $3 AND profile_version_id = $4 AND method = $5
+       AND requirements_fingerprint = $6`,
+    [ctx.workspaceId, job.job_version_id, requirementSetId, profile.profile_version_id, MANUAL_PAIRING_METHOD,
+      manualRequirementsFingerprint(requirements)]);
   const storedPairing = pairingResult.rows[0];
   const pairing = storedPairing?.status === "COMPLETED" ? { pairs: strongestPairs(storedPairing.pairs) } : null;
   if (!storedPairing) {
-    warnings.push("AI evidence pairing has not run for this comparison (no model API key was configured, or MANUAL_EVIDENCE_PAIRING_AI=false); requirement pairs come from strict word matching and may be sparse.");
+    if (requirements.length === 0) {
+      // The no-requirements warning above already says why; nothing was paired.
+    } else if (matchableEvidence(evidence).length === 0) {
+      warnings.push("AI evidence pairing did not run: the profile has no evidence that can be matched to requirements.");
+    } else {
+      warnings.push("AI evidence pairing has not run for this comparison (no model API key was configured, or MANUAL_EVIDENCE_PAIRING_AI=false); requirement pairs come from strict word matching and may be sparse.");
+    }
   } else if (storedPairing.status === "FAILED") {
     warnings.push(`AI evidence pairing failed (${(storedPairing.error_message ?? "no detail").slice(0, 200)}); requirement pairs come from strict word matching and may be sparse.`);
   }
@@ -618,10 +637,11 @@ async function loadCurrentInputs(
 }
 
 /**
- * Runs the model pairing once per job version, requirement set and profile version and stores it, so
+ * Runs the model pairing once per job version, requirement set, requirements content and profile version and stores it, so
  * approve and generate rebuild exactly the comparison the candidate reviewed. A completed pairing is
  * reused; a failed one is retried on the next compare. Without a model key nothing is stored and the
- * comparison uses strict word matching.
+ * comparison uses strict word matching. With no requirements or no matchable evidence nothing is stored, so
+ * adding either later runs the pairing.
  */
 export async function ensureManualEvidencePairing(
   pool: pg.Pool,
@@ -634,19 +654,18 @@ export async function ensureManualEvidencePairing(
   const roleLabels = Object.fromEntries(input.evidence
     .filter((item) => item.evidence_type === "ENGAGEMENT")
     .map((item) => [item.id, item.label]));
-  const scope = [ctx.workspaceId, input.job_version_id, input.requirement_set_id, input.profile_version_id, MANUAL_PAIRING_METHOD];
+  // Nothing to pair: store nothing, so a later compare with requirements or evidence runs the pairing.
+  if (input.requirements.length === 0 || candidates.length === 0) return;
+  const scope = [ctx.workspaceId, input.job_version_id, input.requirement_set_id, input.profile_version_id, MANUAL_PAIRING_METHOD,
+    manualRequirementsFingerprint(input.requirements)];
   const upsert = `INSERT INTO manual_evidence_pairings
-       (workspace_id, job_version_id, requirement_set_id, profile_version_id, method, status, provider, model, pairs, error_message)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)
-     ON CONFLICT (workspace_id, job_version_id, requirement_set_id, profile_version_id, method) DO UPDATE
+       (workspace_id, job_version_id, requirement_set_id, profile_version_id, method, requirements_fingerprint, status, provider, model, pairs, error_message)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11)
+     ON CONFLICT (workspace_id, job_version_id, requirement_set_id, profile_version_id, method, requirements_fingerprint) DO UPDATE
        SET status = EXCLUDED.status, provider = EXCLUDED.provider, model = EXCLUDED.model, pairs = EXCLUDED.pairs,
            error_message = EXCLUDED.error_message, created_at = NOW()
        WHERE manual_evidence_pairings.status <> 'COMPLETED'`;
   try {
-    if (input.requirements.length === 0 || candidates.length === 0) {
-      await pool.query(upsert, [...scope, "COMPLETED", null, null, "[]", null]);
-      return;
-    }
     const result = await pairer({
       title: input.title, company: input.company, requirements: input.requirements, evidence: candidates, roleLabels,
       clientOrPool: pool, context: ctx,
