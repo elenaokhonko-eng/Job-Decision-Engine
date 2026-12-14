@@ -7,15 +7,24 @@
  */
 import { z } from "zod";
 
-import { PhraseMatch, RegexMatch, RequiresList, TitleScope, type RejectRuleCatalogue, type RequiresEvidenceItem } from "./catalogues.js";
+import { NeverListMatch, PhraseMatch, RegexMatch, RequiresList, TitleScope, type RejectRuleCatalogue, type RequiresEvidenceItem } from "./catalogues.js";
 
 export const MAX_REGEX_LENGTH = 200;
 export const MAX_PHRASES_PER_MATCH = 100;
 export const MAX_PHRASE_LENGTH = 80;
 export const MAX_TITLE_RULES = 200;
 
-const Match = z.discriminatedUnion("kind", [PhraseMatch, RegexMatch]);
+const QualifierMatch = z.discriminatedUnion("kind", [PhraseMatch, RegexMatch]);
+const Match = z.discriminatedUnion("kind", [PhraseMatch, RegexMatch, NeverListMatch]);
 export type TitleMatch = z.infer<typeof Match>;
+
+/**
+ * True when a never-list phrase is one word: one token after trim, split on whitespace. A hyphenated token ("co-op")
+ * is one word. Decided on the phrase as written, never on its normalised form.
+ */
+export function isSingleWordPhrase(phrase: string): boolean {
+  return phrase.trim().split(/\s+/).length === 1;
+}
 
 const Id = z.string().regex(/^[a-z][a-z0-9_]{1,63}$/);
 const Example = z.string().trim().min(1).max(200);
@@ -170,7 +179,12 @@ export function compilePattern(pattern: string): RegExp | null {
   }
 }
 
-function matches(match: TitleMatch, text: string): boolean {
+function matches(match: TitleMatch, text: string, neverPhrases: readonly string[], hasUnless: boolean): boolean {
+  if (match.kind === "NEVER_LIST") {
+    // A single word rejects only with an `unless` qualifier on the rule; without one it stays list-only.
+    const usable = neverPhrases.filter((phrase) => hasUnless || !isSingleWordPhrase(phrase));
+    return matches({ kind: "PHRASES", any: usable }, text, [], false);
+  }
   if (match.kind === "REGEX") return compilePattern(match.pattern)?.test(text.slice(0, MAX_MATCHED_CHARS)) ?? false;
   const padded = ` ${normalizeWords(text)} `;
   return match.any.some((phrase) => {
@@ -183,7 +197,7 @@ export interface TitleRuleShape {
   scope: z.infer<typeof TitleScope>;
   match: TitleMatch;
   /** A qualifier that keeps the job: when it holds on the same text as the match, the rule does not reject. */
-  unless?: TitleMatch | undefined;
+  unless?: z.infer<typeof QualifierMatch> | undefined;
   /** Evidence needed beyond the title, any one of which is enough. Without it the rule never rejects. */
   requires?: z.infer<typeof RequiresList> | undefined;
 }
@@ -195,11 +209,17 @@ export interface TitleRuleShape {
  * kind the rule does not list counts for nothing. Default: no evidence, no rejection. The caller that reads a job
  * finds the evidence (employer list, posting sentence); this function never does. Assumes valid patterns.
  */
-export function titleRuleRejects(rule: TitleRuleShape, title: string, evidence: boolean | readonly RequiresEvidenceItem[] = false): boolean {
+export function titleRuleRejects(
+  rule: TitleRuleShape,
+  title: string,
+  evidence: boolean | readonly RequiresEvidenceItem[] = false,
+  /** `roles.never_title_phrases`: read only by a NEVER_LIST match. Without it such a rule rejects nothing. */
+  neverPhrases: readonly string[] = [],
+): boolean {
   if (rule.requires !== undefined && !requiresMet(rule.requires, evidence)) return false;
   const text = rule.scope === "TITLE_MAIN_ROLE" ? mainRoleOf(title) : title;
-  if (!matches(rule.match, text)) return false;
-  return !(rule.unless && matches(rule.unless, text));
+  if (!matches(rule.match, text, neverPhrases, rule.unless !== undefined)) return false;
+  return !(rule.unless && matches(rule.unless, text, [], false));
 }
 
 const sameEvidence = (a: RequiresEvidenceItem, b: RequiresEvidenceItem): boolean =>
@@ -212,6 +232,7 @@ function requiresMet(requires: readonly RequiresEvidenceItem[], evidence: boolea
 
 function matchProblems(match: TitleMatch, path: (string | number)[], context: z.RefinementCtx): boolean {
   let valid = true;
+  if (match.kind === "NEVER_LIST") return true;
   if (match.kind === "REGEX") {
     const problem = regexProblem(match.pattern) ?? (compilePattern(match.pattern) === null ? "A pattern could not be compiled." : null);
     if (problem) {
@@ -243,7 +264,7 @@ export function buildTitleRulesSchema(catalogue: RejectRuleCatalogue) {
     scope: TitleScope,
     match: Match,
     /** A qualifier (phrases or a pattern) that keeps the job: an AI or ML role word, say. Judged on the same text as `match`. */
-    unless: Match.optional(),
+    unless: QualifierMatch.optional(),
     /**
      * Evidence the rule needs beyond the title, as a closed list (any one is enough): the employer is in a named
      * employer list of `sectors`, or the posting states a named concept in a quotable sentence. Without it the rule
@@ -264,6 +285,8 @@ export function buildTitleRulesSchema(catalogue: RejectRuleCatalogue) {
     const matchOk = matchProblems(rule.match, ["match"], context);
     const unlessOk = rule.unless ? matchProblems(rule.unless, ["unless"], context) : true;
     if (!matchOk || !unlessOk) return;
+    // A NEVER_LIST rule has no phrases of its own: its examples are judged against roles.never_title_phrases in `neverListRuleProblems`.
+    if (rule.match.kind === "NEVER_LIST") return;
     // A reject example is judged as if the evidence were found (an example is a title, it carries no employer); a keep
     // example must be kept even then, so an `unless` word in a title always keeps it.
     for (const [index, title] of rule.examples.reject.entries()) {
@@ -287,3 +310,39 @@ export function buildTitleRulesSchema(catalogue: RejectRuleCatalogue) {
 }
 export type TitleRules = z.infer<ReturnType<typeof buildTitleRulesSchema>>;
 export type TitleRule = TitleRules[number];
+
+/**
+ * Problems of the NEVER_LIST rules, which need `roles.never_title_phrases` and so cannot be seen by the section schema.
+ * Paths are `[ruleIndex, ...]` relative to the title-rules section. Messages name an index, never a phrase or title.
+ * - the list is empty (the rule could never reject);
+ * - a single-word phrase and no `unless`: the rule would reject on a broad word (it stays list-only, so it is refused);
+ * - each reject example must be rejected and each keep example kept, judged as if any required evidence were found.
+ */
+export function neverListRuleProblems(rules: readonly TitleRule[], neverPhrases: readonly string[]): { path: (string | number)[]; message: string }[] {
+  const problems: { path: (string | number)[]; message: string }[] = [];
+  for (const [index, rule] of rules.entries()) {
+    if (rule.match.kind !== "NEVER_LIST") continue;
+    if (neverPhrases.length === 0) {
+      problems.push({ path: [index, "match"], message: "The rule takes its phrases from roles.never_title_phrases, which is empty, so it can never reject." });
+      continue;
+    }
+    if (rule.unless === undefined) {
+      const broad = neverPhrases.flatMap((text, phrase) => (isSingleWordPhrase(text) ? [phrase] : []));
+      for (const phrase of broad) {
+        problems.push({ path: [index, "match"], message: `Never-list phrase #${phrase + 1} is a single word, and a single word rejects only when the rule has an unless qualifier.` });
+      }
+      if (broad.length > 0) continue;
+    }
+    for (const [exampleIndex, title] of rule.examples.reject.entries()) {
+      if (!titleRuleRejects(rule, title, true, neverPhrases)) {
+        problems.push({ path: [index, "examples", "reject", exampleIndex], message: "This example should be rejected by the rule and is not." });
+      }
+    }
+    for (const [exampleIndex, title] of rule.examples.keep.entries()) {
+      if (titleRuleRejects(rule, title, true, neverPhrases)) {
+        problems.push({ path: [index, "examples", "keep", exampleIndex], message: "This example should be kept and the rule rejects it." });
+      }
+    }
+  }
+  return problems;
+}

@@ -28,6 +28,8 @@ export {
   MAX_TITLE_RULES,
   buildTitleRulesSchema,
   compilePattern,
+  isSingleWordPhrase,
+  neverListRuleProblems,
   mainRoleOf,
   normalizeWords,
   regexProblem,

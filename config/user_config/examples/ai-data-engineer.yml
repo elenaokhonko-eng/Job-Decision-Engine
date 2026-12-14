@@ -74,6 +74,20 @@ title_rules:
     examples:
       reject: [Senior Firmware Engineer]
       keep: ["Software Engineer, Hardware Accelerators"]
+  - id: never_list_roles
+    template: never_list_roles
+    effect: HARD_REJECT
+    reason_code: NON_TARGET_ROLE_FAMILY
+    scope: TITLE_MAIN_ROLE
+    # No phrases here: they are roles.never_title_phrases.
+    match:
+      kind: NEVER_LIST
+    unless:
+      kind: PHRASES
+      any: [ai, ml, machine learning]
+    examples:
+      reject: [ERP Consultant, "Conference Interpreter, Mandarin", Music Therapist]
+      keep: ["Therapist Matching ML Engineer", Software Engineer]
 # One section in the file. Publishing stores it as two domains: `stage3` (what the gate and the decider read: compensation,
 # watchlist) and `stage3_ranking` (what only ranking reads: the rest), so a ranking-only edit re-gates nothing. You do not
 # choose the side; each field has one. mobility is under work_mode and freshness is under lists.
@@ -120,7 +134,9 @@ lane_intent:
     TECHNICAL_PRODUCT_TRANSFORMATION: 5
 roles:
   unknown_role_status: NEUTRAL
-  never_title_phrases: [receptionist]
+  # One list, read by the role types and by the never_list_roles rule above. Multi-word phrases reject with the quoted
+  # title; a single word (therapist) rejects only because the rule has an unless qualifier.
+  never_title_phrases: [erp consultant, conference interpreter, therapist]
   management_without_hands_on: NEVER
   stakeholder_heavy_min_mentions: 4
   role_types:

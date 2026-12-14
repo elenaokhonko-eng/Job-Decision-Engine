@@ -4,7 +4,11 @@
 # same validator as a user rule (a test runs it), so its examples must behave as written.
 # A rule may carry `unless` (a qualifier that keeps the job) and `requires` (evidence needed beyond the title, any one of
 # a closed list: EMPLOYER_IN_LIST consulting, or POSTING_SENTENCE CLIENT_FACING_WORK; without it the rule never rejects).
-# Not here yet, pending ADR 0002 question 14: a never-list template that takes its phrases from roles.never_title_phrases.
+# A rule with `match: {kind: NEVER_LIST}` has no phrases of its own: it reads roles.never_title_phrases, so there is one
+# list. A multi-word phrase rejects. A single word (one token after trim, split on whitespace; a hyphenated token is one
+# word) rejects only when the rule has an `unless` qualifier; without one it stays list-only (the role type NEVER effect,
+# no rejection), and `npm run config:check` refuses a never-list rule over a list that holds one. A template of this kind
+# carries `example_phrases`, a sample list its examples are judged against.
 _meta:
   catalogue: reject_rules
   version: "1"
@@ -24,6 +28,9 @@ match_kinds:
   - id: REGEX
     label: Regular expression
     description: A short case-insensitive pattern; no back-references, no repeated groups.
+  - id: NEVER_LIST
+    label: The never-list
+    description: The phrases of roles.never_title_phrases. A multi-word phrase rejects; a single word rejects only with an unless qualifier.
 scopes:
   - id: TITLE
     label: Whole title
@@ -94,3 +101,17 @@ templates:
     examples:
       reject: [Client Facing Architect, Consulting Architect Cloud]
       keep: ["Client Facing Architect, Applied AI", "Platform Architect"]
+  - id: never_list_roles
+    label: Roles on the never-list
+    description: Rejects a title whose main role holds a phrase of roles.never_title_phrases. A multi-word phrase rejects with the quoted title. A broad single word rejects only because of the unless qualifier (an AI or ML role word keeps the job); a rule without unless over a list that holds a single word is refused.
+    reason_code: NON_TARGET_ROLE_FAMILY
+    scope: TITLE_MAIN_ROLE
+    match:
+      kind: NEVER_LIST
+    unless:
+      kind: PHRASES
+      any: [ai, ml, machine learning]
+    example_phrases: [erp consultant, conference interpreter, therapist]
+    examples:
+      reject: [ERP Consultant, "Conference Interpreter, Mandarin", Music Therapist]
+      keep: ["Therapist Matching ML Engineer", "AI Interpreter Tooling Engineer", Software Engineer]

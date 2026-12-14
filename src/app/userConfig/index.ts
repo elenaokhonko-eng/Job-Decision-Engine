@@ -29,3 +29,4 @@ export {
   type Stage3GatePayload,
   type Stage3RankingPayload,
 } from "./stage3Split.js";
+export { resolveLaneWeights, type LaneWeights, type ResolvedLaneWeights } from "./laneWeights.js";

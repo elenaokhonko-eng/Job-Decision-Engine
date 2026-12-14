@@ -21,6 +21,7 @@ import {
   buildLocationReference,
   buildTitleRulesSchema,
   buildWorkModeSchema,
+  neverListRuleProblems,
   type IsoCountryCatalogue,
   type M49Catalogue,
   type RejectRuleCatalogue,
@@ -163,9 +164,16 @@ const Stage3Field = z.unknown().transform((raw, context): Stage3Section => {
   return section;
 });
 
-/** `LaneIntentPreferencesSchema` unchanged, plus an error for a key it would drop silently (an unknown lane in lane_weights). */
-const LaneIntentField = z.unknown().transform((raw, context): z.infer<typeof LaneIntentPreferencesSchema> => {
-  const result = LaneIntentPreferencesSchema.safeParse(raw);
+/**
+ * `LaneIntentPreferencesSchema` with one difference: `lane_weights` may be left out (ADR 0002 decision 4). Given, it is
+ * the same schema (known lanes only, total 100). Left out, `resolveLaneWeights` (./laneWeights.ts) gives each enabled
+ * lane an equal share once the enabled set is derived. The stored schema is not touched.
+ */
+const LaneIntentAuthoring = LaneIntentPreferencesSchema.extend({ lane_weights: LaneIntentPreferencesSchema.shape.lane_weights.optional() });
+
+/** `LaneIntentAuthoring`, plus an error for a key it would drop silently (an unknown lane in lane_weights). */
+const LaneIntentField = z.unknown().transform((raw, context): z.infer<typeof LaneIntentAuthoring> => {
+  const result = LaneIntentAuthoring.safeParse(raw);
   if (!result.success) {
     for (const issue of result.error.issues) context.addIssue({ ...issue, path: issue.path });
     return z.NEVER;
@@ -186,7 +194,7 @@ const ALLOWED_KEY_PATHS = [/^profile_ref\.profile_key$/, /^roles\.role_types\.\d
  */
 export const OPAQUE_SECTION_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   stage3: Stage3Authoring,
-  lane_intent: LaneIntentPreferencesSchema,
+  lane_intent: LaneIntentAuthoring,
 };
 
 /**
@@ -212,7 +220,7 @@ export function buildUserConfigSchema(catalogues: UserConfigCatalogues) {
     profile_ref: ProfileRefSchema,
     work_mode: buildWorkModeSchema(places),
     work_rules: WorkRulesSchema.optional(),
-    /** TODO(ADR 0002 question 14): a never-list rule that takes its phrases from roles.never_title_phrases is not built yet. */
+    /** A rule with match kind NEVER_LIST takes its phrases from roles.never_title_phrases (see crossSectionProblems). */
     title_rules: buildTitleRulesSchema(catalogues.rejectRules).optional(),
     stage3: Stage3Field.optional(),
     lane_intent: LaneIntentField,
@@ -241,6 +249,10 @@ export function crossSectionProblems(config: UserConfig): { path: (string | numb
     if (needsList && !hasSentence && !hasConsultingList) {
       problems.push({ path: ["title_rules", index, "requires"], message: "The rule needs the consulting employer list, and sectors.consulting holds no employer and no employer-name word, so it can never reject." });
     }
+  }
+  const neverPhrases = config.roles.never_title_phrases;
+  for (const problem of neverListRuleProblems(config.title_rules ?? [], neverPhrases)) {
+    problems.push({ ...problem, path: ["title_rules", ...problem.path] });
   }
   return problems;
 }
