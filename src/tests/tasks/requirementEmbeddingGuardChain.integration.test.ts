@@ -27,6 +27,7 @@ import { COMPLETE_TEST_POSTING_DESCRIPTION, insertCompletePostingEvidence } from
 import { enqueuePipelineTask } from "../../tasks/pipelineTasks.js";
 import { moveJobToManualReviewForEmbeddings, runPipelineStageTaskWorker, type PipelineStageWorkerDependencies } from "../../tasks/stageTaskWorker.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
+import { DETERMINISTIC_EXTRACTOR_VERSION } from "../../requirements/deterministicExtractors.js";
 
 dotenv.config();
 dotenv.config({ path: ".env.local" });
@@ -103,7 +104,7 @@ async function seedJobAndRequirements(requirementCount: number): Promise<{ canon
        workspace_id, canonical_job_id, identity_hash, job_content_hash,
        deterministic_extractor_version, quoted_extractor_version,
        quoted_prompt_hash, normalizer_hash, quoted_enabled
-     ) VALUES ($1, $2, $3, $4, 'deterministic-v1', 'quoted-v1',
+     ) VALUES ($1, $2, $3, $4, '${DETERMINISTIC_EXTRACTOR_VERSION}', 'quoted-v1',
        'quoted-prompt-v1', 'normalizer-v1', FALSE)
      RETURNING id::text AS id`,
     [workspaceId, canonicalJobId, `profile-repair-identity-${crypto.randomUUID()}`, `profile-repair-content-${crypto.randomUUID()}`],

@@ -15,6 +15,7 @@ import { createTaskIntentV2 } from "../../tasks/taskIntent.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
 import { batchEmbeddingFromPerInput } from "../fixtures/embeddingBatchMock.js";
 import { insertCompletePostingEvidence } from "../fixtures/completePostingEvidence.js";
+import { DETERMINISTIC_EXTRACTOR_VERSION } from "../../requirements/deterministicExtractors.js";
 
 // Real PostgreSQL: profile versions, the lane router, the deterministic matcher, the
 // recommendation decider, the explanation enqueuer, the seeder and the task worker all run against
@@ -135,7 +136,7 @@ async function seedRoutableJob(
        workspace_id, canonical_job_id, identity_hash, job_content_hash,
        deterministic_extractor_version, quoted_extractor_version,
        quoted_prompt_hash, normalizer_hash, quoted_enabled
-     ) VALUES ($1, $2, $3, $4, 'deterministic-fixture-v1', 'quoted-fixture-v1',
+     ) VALUES ($1, $2, $3, $4, '${DETERMINISTIC_EXTRACTOR_VERSION}', 'quoted-fixture-v1',
                'quoted-prompt-fixture-v1', 'normalizer-fixture-v1', FALSE)
      RETURNING id`,
     [workspaceId, canonicalJobId, `zebra-rematch-identity-${key}`, contentHash],

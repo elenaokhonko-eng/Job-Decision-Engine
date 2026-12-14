@@ -25,6 +25,7 @@ if (process.env.REQUIRE_POSTGRES_INTEGRATION === "true" && skipReal) {
 let stack: PipelineStack | undefined;
 const s = (): PipelineStack => { if (!stack) throw new Error("not initialised"); return stack; };
 
+const OLD_VERSION = { extractorVersion: "deterministic-fixture-v1" };
 type Deps = typeof defaultPipelineStageWorkerDependencies;
 const silentDecider = {
   ...defaultPipelineStageWorkerDependencies,
@@ -198,7 +199,7 @@ describe.skipIf(skipReal)("stage no-op guards and the decide reopen rule (Postgr
   });
 
   it("an extraction task completes only when the CURRENT extractor version made the active requirement set", async () => {
-    const job = await s().seedRoutableJob("stale-extractor");
+    const job = await s().seedRoutableJob("stale-extractor", undefined, OLD_VERSION);
     const payload = { canonical_job_id: job.canonicalJobId, job_version_id: job.jobVersionId };
     await enqueuePipelineTask({
       taskType: "EXTRACT_DETERMINISTIC_REQUIREMENTS", taskKey: `EXTRACT_DETERMINISTIC_REQUIREMENTS:${job.jobVersionId}:guard`, payload, maxAttempts: 2,
@@ -276,7 +277,7 @@ describe.skipIf(skipReal)("stage no-op guards and the decide reopen rule (Postgr
   });
 
   it("a plain extraction task asks the extractor to reprocess a version-stale active set", async () => {
-    const job = await s().seedRoutableJob("stale-reprocess-flag");
+    const job = await s().seedRoutableJob("stale-reprocess-flag", undefined, OLD_VERSION);
     await s().db.query(`UPDATE canonical_jobs SET processing_state = 'NEEDS_VERIFICATION', processing_status = 'NEEDS_VERIFICATION' WHERE workspace_id = $1 AND id = $2`, [s().ctx.workspaceId, job.canonicalJobId]);
     await enqueuePipelineTask({
       taskType: "EXTRACT_DETERMINISTIC_REQUIREMENTS", taskKey: `EXTRACT_DETERMINISTIC_REQUIREMENTS:${job.jobVersionId}:flag`,
@@ -293,7 +294,7 @@ describe.skipIf(skipReal)("stage no-op guards and the decide reopen rule (Postgr
   });
 
   it("a plain extraction task on a version-stale requirement set re-extracts for a NEEDS_VERIFICATION job and completes at the current version", async () => {
-    const job = await s().seedRoutableJob("stale-plain");
+    const job = await s().seedRoutableJob("stale-plain", undefined, OLD_VERSION);
     await s().db.query(`UPDATE canonical_jobs SET processing_state = 'NEEDS_VERIFICATION', processing_status = 'NEEDS_VERIFICATION' WHERE workspace_id = $1 AND id = $2`, [s().ctx.workspaceId, job.canonicalJobId]);
     await enqueuePipelineTask({
       taskType: "EXTRACT_DETERMINISTIC_REQUIREMENTS", taskKey: `EXTRACT_DETERMINISTIC_REQUIREMENTS:${job.jobVersionId}:plain`,
