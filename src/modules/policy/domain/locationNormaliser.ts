@@ -112,6 +112,7 @@ export interface RemoteInfo {
 }
 
 export interface LocationResult {
+  /** The full derived version key (code version, alias table version, digest of every reference table): record it with each gate decision. */
   normaliserVersion: string;
   aliasVersion: string;
   /** EMPTY: nothing to read. RESOLVED: no unresolved name. PARTIAL: some resolved, some not. UNRESOLVED: nothing resolved. */
@@ -497,7 +498,7 @@ export function buildLocationNormaliser(iso: IsoCountryCatalogue, m49: M49Catalo
     const result = (): LocationResult => {
       const anyResolved = countries.length > 0 || regions.length > 0 || remote !== null;
       const status = unresolved.length > 0 ? (anyResolved ? "PARTIAL" : "UNRESOLVED") : anyResolved ? "RESOLVED" : "EMPTY";
-      return { normaliserVersion: LOCATION_NORMALISER_VERSION, aliasVersion: tables.aliasVersion, status, countries, regions, remote, unresolved };
+      return { normaliserVersion: tables.versionKey, aliasVersion: tables.aliasVersion, status, countries, regions, remote, unresolved };
     };
 
     // The length is checked first, on the raw value, before anything folds, splits or trims it.

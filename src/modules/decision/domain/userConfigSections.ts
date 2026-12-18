@@ -32,8 +32,14 @@ export function buildRolesSchema(catalogue: RoleKindCatalogue) {
     /** An unknown role never leaves the pool, so it cannot be NEVER. */
     unknown_role_status: z.enum(["TARGET", "NEUTRAL", "TRANSITION"]),
     role_types: z.array(RoleTypeSchema.extend({ kinds: z.array(z.string()).min(1) })).min(1),
-    /** Title words or phrases that put a role out of every list. Whether they also reject in the gate is pending ADR 0002 (owner question 14). */
-    never_title_phrases: z.array(Name),
+    /** Title words or phrases that put a role out of every list. A title_rules rule with match kind NEVER_LIST reads this same list (ADR 0002 decision 11). */
+    never_title_phrases: z.array(Name.max(80)).max(100).superRefine((phrases, context) => {
+      for (const [index, phrase] of phrases.entries()) {
+        if (!/[\p{L}\p{N}]/u.test(phrase)) {
+          context.addIssue({ code: "custom", path: [index], message: `Never-list phrase #${index + 1} has no letter or digit.` });
+        }
+      }
+    }),
     management_without_hands_on: z.enum(["NEVER", "KEEP"]),
     stakeholder_heavy_min_mentions: z.number().int().positive(),
   }).strict().superRefine((roles, context) => {

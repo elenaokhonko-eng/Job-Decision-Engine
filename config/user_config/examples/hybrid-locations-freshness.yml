@@ -39,6 +39,7 @@ work_mode:
     research_institutions:
       enabled: true
     employer_exceptions: [Example Research Institute]
+# Ranking-side fields only: a change here never re-gates a job. See ai-data-engineer.yml for the gate-side fields.
 stage3:
   application_priority_weights:
     base_rank_pct: 60

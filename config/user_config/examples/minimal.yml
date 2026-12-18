@@ -16,13 +16,7 @@ work_mode:
     scope: HOME_COUNTRY
 lane_intent:
   schema_version: "1.0.0"
-  lane_weights:
-    CORE_AI_DATA: 40
-    LEGAL_REGTECH: 10
-    UNIVERSITY_AI_RESEARCH: 10
-    HEALTH_BIO_PHARMA: 10
-    INVESTMENT_MARKETS_FINTECH: 10
-    SOCIAL_IMPACT_MULTILATERAL: 20
+  # lane_weights left out: the engine splits 100 equally across the enabled lanes (remainder to the first lanes in registry order).
 roles:
   unknown_role_status: NEUTRAL
   never_title_phrases: []

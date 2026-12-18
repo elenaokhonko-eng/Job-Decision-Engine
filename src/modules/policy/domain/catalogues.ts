@@ -105,7 +105,7 @@ export function unknownMembers(iso: IsoCountryCatalogue, m49: M49Catalogue): str
   return Object.keys(m49.countries).filter((code) => !known.has(code)).sort();
 }
 
-const MatchKind = z.enum(["PHRASES", "REGEX"]);
+const MatchKind = z.enum(["PHRASES", "REGEX", "NEVER_LIST"]);
 export const TitleScope = z.enum(["TITLE", "TITLE_MAIN_ROLE"]);
 
 /** One rule kind the engine supports, with the words the owner sees. */
@@ -113,6 +113,12 @@ const Described = z.object({ id: z.string().regex(/^[A-Z][A-Z0-9_]*$/), label: T
 
 export const PhraseMatch = z.object({ kind: z.literal("PHRASES"), any: z.array(Text).min(1) }).strict();
 export const RegexMatch = z.object({ kind: z.literal("REGEX"), pattern: Text }).strict();
+/**
+ * The phrases are not in the rule: they are `roles.never_title_phrases`, so there is one list (ADR 0002 decision 11).
+ * A multi-word phrase rejects. A single word (one token after trim, split on whitespace; a hyphenated token is one
+ * word) rejects only when the rule has an `unless` qualifier; otherwise it stays list-only.
+ */
+export const NeverListMatch = z.object({ kind: z.literal("NEVER_LIST") }).strict();
 
 /** The employer lists (fields of the `sectors` section) a rule may name as evidence. Closed: a new list is a code change. */
 export const REQUIRES_EMPLOYER_LISTS = ["consulting"] as const;
@@ -157,14 +163,19 @@ export const RejectRuleCatalogueSchema = z.object({
     description: Text,
     reason_code: z.string().regex(/^[A-Z][A-Z0-9_]*$/),
     scope: TitleScope,
-    match: z.discriminatedUnion("kind", [PhraseMatch, RegexMatch]),
+    match: z.discriminatedUnion("kind", [PhraseMatch, RegexMatch, NeverListMatch]),
     unless: z.discriminatedUnion("kind", [PhraseMatch, RegexMatch]).optional(),
     requires: RequiresList.optional(),
+    /** For a NEVER_LIST template only: a sample never-list the examples are judged against. Not part of a user's rule. */
+    example_phrases: z.array(Text).min(1).optional(),
     examples: z.object({ reject: z.array(Text).min(1), keep: z.array(Text).min(1) }).strict(),
   }).strict()).min(1),
 }).strict().superRefine((catalogue, context) => {
   const ids = new Set<string>();
   for (const [index, template] of catalogue.templates.entries()) {
+    if ((template.match.kind === "NEVER_LIST") !== (template.example_phrases !== undefined)) {
+      context.addIssue({ code: "custom", path: ["templates", index, "example_phrases"], message: "example_phrases belong to a NEVER_LIST template, and only to one." });
+    }
     if (ids.has(template.id)) context.addIssue({ code: "custom", path: ["templates", index, "id"], message: "A template id is listed twice." });
     ids.add(template.id);
     if (!catalogue.reason_codes.some((reason) => reason.code === template.reason_code)) {

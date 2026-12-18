@@ -2,14 +2,18 @@
  * The authoring file of a user config (`user_config_v1`): one document that holds every section. Each section is
  * validated by the schema of the module that will read it; the sections that no module owns yet (profile reference,
  * AI budget and models, sources, schedule) are defined here. Nothing reads this document yet: it is checked, never
- * published (ADR 0002, proposed, pending owner approval).
+ * published (ADR 0002, approved by the owner on 2026-12-14 with amendments; publishing is a later change).
+ *
+ * Two sections are one section in the file and two preference domains in storage (ADR 0002 decision 1): `work_mode`
+ * (`splitWorkMode`) and `stage3` (`splitStage3`, ./stage3Split.ts). Each field sits on one side: the gate side holds
+ * what the gate or the decider reads, the ranking side what only ranking reads.
  *
  * Pure apart from the catalogues, which the caller loads and passes in. No secret, key, token, password or address may
  * appear anywhere in the document: `findForbiddenKeys` refuses any key that is named like one.
  */
 import { z } from "zod";
 
-import { LaneIntentPreferencesSchema } from "../../policy/laneIntentContracts.js";
+import { LaneIntentPreferencesSchema, TARGET_LANE_KEYS } from "../../policy/laneIntentContracts.js";
 import { Stage3WorkPreferencesSchema } from "../../policy/stage3Contracts.js";
 import { ListsSchema, SectorsSchema, buildRolesSchema, type RoleKindCatalogue } from "../../modules/decision/index.js";
 import {
@@ -17,6 +21,7 @@ import {
   buildLocationReference,
   buildTitleRulesSchema,
   buildWorkModeSchema,
+  neverListRuleProblems,
   type IsoCountryCatalogue,
   type M49Catalogue,
   type RejectRuleCatalogue,
@@ -140,7 +145,13 @@ export function findStrippedKeys(input: unknown, parsed: unknown, path: (string 
   return [];
 }
 
-const Stage3Field = z.unknown().transform((raw, context): z.infer<typeof Stage3Authoring> => {
+/**
+ * A validated `stage3` section as the file holds it. `mobility` and `freshness` are removed from the parsed value: both
+ * are refused in the file (the first moved to `work_mode`, the second is retired), so they can only be empty.
+ */
+export type Stage3Section = Omit<z.infer<typeof Stage3Authoring>, "mobility" | "freshness">;
+
+const Stage3Field = z.unknown().transform((raw, context): Stage3Section => {
   const result = Stage3Authoring.safeParse(raw);
   if (!result.success) {
     for (const issue of result.error.issues) context.addIssue({ ...issue, path: issue.path });
@@ -149,12 +160,33 @@ const Stage3Field = z.unknown().transform((raw, context): z.infer<typeof Stage3A
   for (const path of findStrippedKeys(raw, result.data)) {
     context.addIssue({ code: "custom", path, message: "Unknown key: it is not part of the stage3 schema." });
   }
-  return result.data;
+  const { mobility: _mobility, freshness: _freshness, ...section } = result.data;
+  return section;
 });
 
-/** `LaneIntentPreferencesSchema` unchanged, plus an error for a key it would drop silently (an unknown lane in lane_weights). */
-const LaneIntentField = z.unknown().transform((raw, context): z.infer<typeof LaneIntentPreferencesSchema> => {
-  const result = LaneIntentPreferencesSchema.safeParse(raw);
+/**
+ * The weights of the lanes the user has turned on, as the file holds them: any subset of the target lanes, total 100,
+ * or none. The stored schema (`LaneIntentPreferencesSchema`) needs the six original lanes, so publishing stores the
+ * full set with 0 for every lane that is not enabled (`toStoredLaneWeights`, ./laneWeights.ts). Whether the keys equal
+ * the derived enabled set is checked by `resolveLaneWeights` once the derivation exists. An unknown lane is an error.
+ */
+const FileLaneWeights = z.object(
+  Object.fromEntries(TARGET_LANE_KEYS.map((lane) => [lane, z.number().min(0).max(100).optional()])) as Record<(typeof TARGET_LANE_KEYS)[number], z.ZodOptional<z.ZodNumber>>,
+).superRefine((weights, context) => {
+  const total = Object.values(weights).reduce<number>((sum, weight) => sum + (weight ?? 0), 0);
+  if (total !== 100) context.addIssue({ code: "custom", message: `Lane preference weights must total 100; received ${total}.` });
+});
+
+/**
+ * `LaneIntentPreferencesSchema` with one difference: `lane_weights` may be left out, or hold only the enabled lanes
+ * (ADR 0002 decision 4). Left out, `resolveLaneWeights` (./laneWeights.ts) gives each enabled lane an equal share once
+ * the enabled set is derived. The stored schema is not touched.
+ */
+const LaneIntentAuthoring = LaneIntentPreferencesSchema.extend({ lane_weights: FileLaneWeights.optional() });
+
+/** `LaneIntentAuthoring`, plus an error for a key it would drop silently (an unknown lane in lane_weights). */
+const LaneIntentField = z.unknown().transform((raw, context): z.infer<typeof LaneIntentAuthoring> => {
+  const result = LaneIntentAuthoring.safeParse(raw);
   if (!result.success) {
     for (const issue of result.error.issues) context.addIssue({ ...issue, path: issue.path });
     return z.NEVER;
@@ -175,7 +207,7 @@ const ALLOWED_KEY_PATHS = [/^profile_ref\.profile_key$/, /^roles\.role_types\.\d
  */
 export const OPAQUE_SECTION_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   stage3: Stage3Authoring,
-  lane_intent: LaneIntentPreferencesSchema,
+  lane_intent: LaneIntentAuthoring,
 };
 
 /**
@@ -201,7 +233,7 @@ export function buildUserConfigSchema(catalogues: UserConfigCatalogues) {
     profile_ref: ProfileRefSchema,
     work_mode: buildWorkModeSchema(places),
     work_rules: WorkRulesSchema.optional(),
-    /** TODO(ADR 0002 question 14): a never-list rule that takes its phrases from roles.never_title_phrases is not built yet. */
+    /** A rule with match kind NEVER_LIST takes its phrases from roles.never_title_phrases (see crossSectionProblems). */
     title_rules: buildTitleRulesSchema(catalogues.rejectRules).optional(),
     stage3: Stage3Field.optional(),
     lane_intent: LaneIntentField,
@@ -230,6 +262,10 @@ export function crossSectionProblems(config: UserConfig): { path: (string | numb
     if (needsList && !hasSentence && !hasConsultingList) {
       problems.push({ path: ["title_rules", index, "requires"], message: "The rule needs the consulting employer list, and sectors.consulting holds no employer and no employer-name word, so it can never reject." });
     }
+  }
+  const neverPhrases = config.roles.never_title_phrases;
+  for (const problem of neverListRuleProblems(config.title_rules ?? [], neverPhrases)) {
+    problems.push({ ...problem, path: ["title_rules", ...problem.path] });
   }
   return problems;
 }

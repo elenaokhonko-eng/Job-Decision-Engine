@@ -17,6 +17,16 @@ export {
   OPAQUE_SECTION_SCHEMAS,
   findForbiddenKeyPaths,
   findStrippedKeys,
+  type Stage3Section,
   type UserConfig,
   type UserConfigCatalogues,
 } from "./schema.js";
+export {
+  STAGE3_FIELD_EFFECT,
+  STAGE3_LEAF_EFFECT,
+  joinStage3,
+  splitStage3,
+  type Stage3GatePayload,
+  type Stage3RankingPayload,
+} from "./stage3Split.js";
+export { resolveLaneWeights, toStoredLaneWeights, type LaneWeights, type ResolvedLaneWeights } from "./laneWeights.js";

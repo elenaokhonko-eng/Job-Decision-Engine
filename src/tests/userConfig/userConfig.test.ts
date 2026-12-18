@@ -13,6 +13,12 @@ import {
   OPAQUE_SECTION_SCHEMAS,
   loadCatalogues,
   runUserConfigCheck,
+  STAGE3_FIELD_EFFECT,
+  STAGE3_LEAF_EFFECT,
+  joinStage3,
+  splitStage3,
+  resolveLaneWeights,
+  toStoredLaneWeights,
   type UserConfigCatalogues,
 } from "../../app/userConfig/index.js";
 import { ListsSchema, ROLE_KINDS } from "../../modules/decision/index.js";
@@ -25,12 +31,24 @@ import {
   joinWorkMode,
   splitWorkMode,
   buildTitleRulesSchema,
+  isSingleWordPhrase,
+  neverListRuleProblems,
   mainRoleOf,
   regexProblem,
   compilePattern,
   titleRuleRejects,
 } from "../../modules/policy/index.js";
-import { Stage3WorkPreferencesSchema, TimezoneRegionSchema, ToleranceOptionSchema } from "../../policy/stage3Contracts.js";
+import {
+  CompanyStagePreferencesSchema,
+  CompensationPolicySchema,
+  EmployerWatchlistPreferencesSchema,
+  EmploymentStructurePreferencesSchema,
+  MarketOpportunityPreferencesSchema,
+  ResearchGeographyPreferencesSchema,
+  Stage3ApplicationPriorityWeightsSchema,
+  Stage3WorkPreferencesSchema,
+  TimezoneRegionSchema, ToleranceOptionSchema } from "../../policy/stage3Contracts.js";
+import { LaneIntentPreferencesSchema, TARGET_LANE_KEYS } from "../../policy/laneIntentContracts.js";
 
 const ROOT = path.resolve(__dirname, "../../..");
 const EXAMPLES = path.join(ROOT, "config/user_config/examples");
@@ -317,6 +335,7 @@ describe("title rules", () => {
 
   it("every catalogue template passes the same validator as a user rule", () => {
     for (const template of catalogues.rejectRules.templates) {
+      if (template.match.kind === "NEVER_LIST") continue; // judged against its example_phrases in the never-list tests
       expect(problems([{ ...template, id: template.id, effect: "HARD_REJECT", template: template.id, label: undefined, description: undefined }].map(({ label, description, ...rest }) => rest)), template.id).toEqual([]);
     }
   });
@@ -455,10 +474,10 @@ describe("other sections", () => {
     expect(mentions(document, "schedule.<key #1>.min_interval_minutes")).toBe(true);
   });
   it("keeps the lane weights rule and the lane keys of lane_intent", () => {
-    const document = minimal();
+    const document = locations();
     document.lane_intent.lane_weights.CORE_AI_DATA = 50;
     expect(mentions(document, "lane_intent.lane_weights")).toBe(true);
-    const unknown = minimal();
+    const unknown = locations();
     unknown.lane_intent.lane_weights.MADE_UP_LANE = 0;
     expect(mentions(unknown, "lane_intent.lane_weights")).toBe(true);
   });
@@ -642,7 +661,7 @@ describe("the checker command", () => {
     document.work_mode.accepted_modes = [SECRET];
     document.work_mode.home_base.country = SECRET;
     document.work_mode.remote_accepted_from = { scope: SECRET };
-    document.lane_intent.lane_weights.CORE_AI_DATA = SECRET;
+    document.lane_intent.lane_weights = { CORE_AI_DATA: SECRET };
     document.roles.role_types[0].kinds = [SECRET];
     document.roles.role_types[0].status = SECRET;
     document.sectors = { industries: SECRET };
@@ -982,5 +1001,407 @@ describe("work_mode storage split", () => {
       const split = splitWorkMode(section);
       expect(joinWorkMode(split.work_mode, split.work_mode_ranking), name).toEqual(section);
     }
+  });
+});
+
+describe("stage3 storage split", () => {
+  const SECTIONS = {
+    employment_structure: EmploymentStructurePreferencesSchema,
+    compensation: CompensationPolicySchema,
+    application_priority_weights: Stage3ApplicationPriorityWeightsSchema,
+    company_stage_preferences: CompanyStagePreferencesSchema,
+    market_opportunities: MarketOpportunityPreferencesSchema,
+    research_geographies: ResearchGeographyPreferencesSchema,
+    watchlist: EmployerWatchlistPreferencesSchema,
+  } as const;
+  /** The section as the checker parses it: the full example, so every field the example holds is present. */
+  const parsed = (document: Record<string, any>) => {
+    expect(errorsOf(document)).toEqual([]);
+    return buildUserConfigSchema(catalogues).parse(document).stage3!;
+  };
+  const full = () => parsed(example("ai-data-engineer.yml"));
+  const keysWith = (effect: string) => Object.entries(STAGE3_FIELD_EFFECT).filter(([, value]) => value === effect).map(([key]) => key);
+
+  it("classifies every field of the stored stage3 schema, and nothing else", () => {
+    expect(Object.keys(STAGE3_FIELD_EFFECT).sort()).toEqual(Object.keys(Stage3WorkPreferencesSchema.shape).sort());
+    expect(keysWith("MOVED")).toEqual(["mobility"]);
+    expect(keysWith("RETIRED")).toEqual(["freshness"]);
+  });
+  it("classifies every field of every section, the same side as its section", () => {
+    const expected: string[] = [];
+    for (const [section, schema] of Object.entries(SECTIONS)) {
+      const object = (schema instanceof z.ZodEffects ? schema._def.schema : schema) as z.AnyZodObject;
+      for (const key of Object.keys(object.shape)) expected.push(`${section}.${key}`);
+    }
+    expect(Object.keys(STAGE3_LEAF_EFFECT).sort()).toEqual(expected.sort());
+    for (const [leaf, effect] of Object.entries(STAGE3_LEAF_EFFECT)) {
+      expect(effect, leaf).toBe(STAGE3_FIELD_EFFECT[leaf.split(".")[0] as keyof typeof STAGE3_FIELD_EFFECT]);
+    }
+  });
+  it("keeps what the gate and the decider read on the gate side", () => {
+    for (const key of ["compensation", "watchlist"]) expect(STAGE3_FIELD_EFFECT[key as keyof typeof STAGE3_FIELD_EFFECT], key).toBe("GATE");
+    expect(STAGE3_LEAF_EFFECT["watchlist.excluded_operating_models"]).toBe("GATE");
+    expect(STAGE3_LEAF_EFFECT["watchlist.excluded_employers"]).toBe("GATE");
+    expect(STAGE3_LEAF_EFFECT["compensation.disposition_below_floor"]).toBe("GATE");
+  });
+  it("puts the ranking-only fields on the ranking side", () => {
+    expect(keysWith("RANK").sort()).toEqual([
+      "application_priority_weights", "company_stage_preferences", "culture_priorities", "employment_structure",
+      "market_opportunities", "research_geographies",
+    ]);
+  });
+  it("holds a fully populated example, so the tests below touch every ranking field", () => {
+    const section = full();
+    // profile_key is classified but cannot be written in the file: its name trips the secret-key rule (profile_ref holds it).
+    for (const key of [...keysWith("GATE"), ...keysWith("RANK")].filter((name) => name !== "profile_key")) expect(key in section, key).toBe(true);
+    expect(errorsOf({ ...example("ai-data-engineer.yml"), stage3: { profile_key: "example_ai_data" } }).length).toBeGreaterThan(0);
+    expect("mobility" in section).toBe(false);
+    expect("freshness" in section).toBe(false);
+  });
+  it("puts every field in exactly one payload, as the classification says", () => {
+    const section = full();
+    const { stage3, stage3_ranking } = splitStage3(section);
+    expect(Object.keys(stage3).sort()).toEqual(keysWith("GATE").filter((name) => name !== "profile_key").sort());
+    expect(Object.keys(stage3_ranking).sort()).toEqual(keysWith("RANK").sort());
+    expect(Object.keys(stage3).filter((key) => key in stage3_ranking)).toEqual([]);
+    expect(Object.keys(section).sort()).toEqual([...Object.keys(stage3), ...Object.keys(stage3_ranking)].sort());
+  });
+  it("round trip is exact, and the split does not change the input", () => {
+    const section = full();
+    const before = structuredClone(section);
+    const { stage3, stage3_ranking } = splitStage3(section);
+    expect(section).toEqual(before);
+    expect(joinStage3(stage3, stage3_ranking)).toEqual(before);
+    expect(JSON.stringify(Object.keys(joinStage3(stage3, stage3_ranking)).sort())).toBe(JSON.stringify(Object.keys(before).sort()));
+  });
+  it("each split payload, re-joined, parses with the stored Stage3WorkPreferencesSchema; the payloads alone parse too", () => {
+    for (const name of fs.readdirSync(EXAMPLES).filter((file) => file.endsWith(".yml"))) {
+      const document = example(name);
+      if (document.stage3 === undefined) continue;
+      const split = splitStage3(parsed(document));
+      const joined = Stage3WorkPreferencesSchema.safeParse(joinStage3(split.stage3, split.stage3_ranking));
+      expect(joined.success, name).toBe(true);
+      expect(Stage3WorkPreferencesSchema.safeParse(split.stage3).success, `${name} gate`).toBe(true);
+      expect(Stage3WorkPreferencesSchema.safeParse(split.stage3_ranking).success, `${name} ranking`).toBe(true);
+    }
+    const split = splitStage3(full());
+    expect(Stage3WorkPreferencesSchema.parse(joinStage3(split.stage3, split.stage3_ranking)).compensation).toEqual(full().compensation);
+  });
+  it("round trip is exact for the starter files and for a smallest section", () => {
+    for (const name of fs.readdirSync(EXAMPLES).filter((file) => file.endsWith(".yml"))) {
+      const document = example(name);
+      if (document.stage3 === undefined) continue;
+      const section = parsed(document);
+      const split = splitStage3(section);
+      expect(joinStage3(split.stage3, split.stage3_ranking), name).toEqual(section);
+    }
+    const small = Stage3WorkPreferencesSchema.parse({}) as any;
+    delete small.mobility;
+    delete small.freshness;
+    const split = splitStage3(small);
+    expect(joinStage3(split.stage3, split.stage3_ranking)).toEqual(small);
+  });
+  it("a ranking-only edit changes only the stage3_ranking payload", () => {
+    const edits: ((section: any) => void)[] = [
+      (section) => { section.application_priority_weights = { base_rank_pct: 50, freshness_pct: 25, remote_freedom_pct: 25 }; },
+      (section) => { section.culture_priorities = [{ priority_order: 1, name: "Quiet offices", configured_weight: 10 }]; },
+      (section) => { section.employment_structure.structure_ranking = ["EOR_EMPLOYEE", "SG_EMPLOYEE"]; },
+      (section) => { section.company_stage_preferences.preferred = ["BIG_TECH"]; },
+      (section) => { section.market_opportunities.preferred = ["Another market"]; },
+      (section) => { section.research_geographies.preferred_regions = ["Europe"]; },
+    ];
+    const base = splitStage3(full());
+    for (const [index, edit] of edits.entries()) {
+      const section = structuredClone(full()) as any;
+      edit(section);
+      const edited = splitStage3(section);
+      expect(JSON.stringify(edited.stage3), `edit ${index}`).toBe(JSON.stringify(base.stage3));
+      expect(JSON.stringify(edited.stage3_ranking), `edit ${index}`).not.toBe(JSON.stringify(base.stage3_ranking));
+    }
+  });
+  it("a gate-side edit changes only the stage3 payload", () => {
+    const edits: ((section: any) => void)[] = [
+      (section) => { section.compensation.commercial_min_annual_sgd = 1; },
+      (section) => { section.watchlist.excluded_employers = ["Another Staffing House"]; },
+      (section) => { section.watchlist.excluded_operating_models = ["CLIENT_LEASING_BODYSHOPPING_OUTSOURCING"]; },
+    ];
+    const base = splitStage3(full());
+    for (const [index, edit] of edits.entries()) {
+      const section = structuredClone(full()) as any;
+      edit(section);
+      const edited = splitStage3(section);
+      expect(JSON.stringify(edited.stage3_ranking), `edit ${index}`).toBe(JSON.stringify(base.stage3_ranking));
+      expect(JSON.stringify(edited.stage3), `edit ${index}`).not.toBe(JSON.stringify(base.stage3));
+    }
+  });
+  it("a collision throws, from either side, and the join does not guess", () => {
+    const { stage3, stage3_ranking } = splitStage3(full());
+    expect(() => joinStage3({ ...stage3, culture_priorities: [] } as any, stage3_ranking)).toThrow(/collide on "culture_priorities"/);
+    expect(() => joinStage3(stage3, { ...stage3_ranking, compensation: {} } as any)).toThrow(/collide on "compensation"/);
+    expect(() => joinStage3(stage3, { ...stage3_ranking, schema_version: "3.0.0" } as any)).toThrow(/collide on "schema_version"/);
+    expect(joinStage3(stage3, stage3_ranking)).toEqual(full());
+  });
+  it("refuses to split a field that has no storage side", () => {
+    const section = { ...full(), mobility: { travel_max_pct: 10 } } as any;
+    expect(() => splitStage3(section)).toThrow(/stage3 field "mobility" has no storage side \(MOVED\)/);
+    expect(() => splitStage3({ ...full(), freshness: {} } as any)).toThrow(/"freshness" has no storage side \(RETIRED\)/);
+    expect(() => splitStage3({ ...full(), invented_field: 1 } as any)).toThrow(/not classified/);
+  });
+});
+
+describe("lane weights: optional, with an equal default (ADR 0002 decision 4)", () => {
+  const REGISTRY = (yaml.load(fs.readFileSync(path.join(ROOT, "config/lanes/registry.yml"), "utf8")) as { lanes: { lane_key: string }[] }).lanes.map((lane) => lane.lane_key);
+  const total = (weights: Record<string, number | undefined>) => Object.values(weights).reduce<number>((sum, weight) => sum + (weight ?? 0), 0);
+  const ok = (enabled: string[], given?: Record<string, number>) => {
+    const result = resolveLaneWeights(enabled, given, REGISTRY);
+    if (!result.ok) throw new Error(result.problems.join(" "));
+    return result;
+  };
+
+  it("reads the registry order from config/lanes/registry.yml: eight lanes", () => expect(REGISTRY.length).toBe(8));
+  it("gives one lane all 100", () => expect(ok(["LEGAL_REGTECH"]).weights).toEqual({ LEGAL_REGTECH: 100 }));
+  it("splits 3 lanes 34, 33, 33: the remainder goes to the first lane in registry order, whatever the order passed", () => {
+    const lanes = ["UNIVERSITY_AI_RESEARCH", "CORE_AI_DATA", "HEALTH_BIO_PHARMA"];
+    const result = ok(lanes);
+    expect(result.weights).toEqual({ CORE_AI_DATA: 34, HEALTH_BIO_PHARMA: 33, UNIVERSITY_AI_RESEARCH: 33 });
+    expect(Object.keys(result.weights)).toEqual(["CORE_AI_DATA", "HEALTH_BIO_PHARMA", "UNIVERSITY_AI_RESEARCH"]);
+    expect(result.source).toBe("DEFAULT");
+  });
+  it("splits 6 lanes 17, 17, 17, 17, 16, 16 (remainder 4, one point each to the first four)", () => {
+    const weights = ok(REGISTRY.slice(0, 6)).weights;
+    expect(Object.values(weights)).toEqual([17, 17, 17, 17, 16, 16]);
+    expect(Object.keys(weights)).toEqual(REGISTRY.slice(0, 6));
+  });
+  it("splits 7 lanes with remainder 2 and 8 lanes with remainder 4, and every split totals exactly 100", () => {
+    expect(Object.values(ok(REGISTRY.slice(0, 7)).weights)).toEqual([15, 15, 14, 14, 14, 14, 14]);
+    expect(Object.values(ok(REGISTRY).weights)).toEqual([13, 13, 13, 13, 12, 12, 12, 12]);
+    for (let count = 1; count <= REGISTRY.length; count += 1) {
+      const weights = ok(REGISTRY.slice(0, count)).weights;
+      expect(total(weights), `${count} lanes`).toBe(100);
+      expect(Object.values(weights).every((weight) => Number.isInteger(weight)), `${count} lanes`).toBe(true);
+    }
+  });
+  it("passes given weights through unchanged", () => {
+    const given = { CORE_AI_DATA: 60, LEGAL_REGTECH: 40 };
+    const result = ok(["LEGAL_REGTECH", "CORE_AI_DATA"], given);
+    expect(result.weights).toEqual(given);
+    expect(result.source).toBe("GIVEN");
+    expect(given).toEqual({ CORE_AI_DATA: 60, LEGAL_REGTECH: 40 });
+  });
+  it("refuses an unknown lane, a lane that is not enabled, a lane with no weight, and a total other than 100", () => {
+    const problems = (enabled: string[], given: Record<string, number>) => {
+      const result = resolveLaneWeights(enabled, given, REGISTRY);
+      return result.ok ? [] : result.problems.join(" ");
+    };
+    expect(problems(["CORE_AI_DATA"], { CORE_AI_DATA: 50, MADE_UP_LANE: 50 })).toContain("MADE_UP_LANE is not a target lane");
+    expect(problems(["CORE_AI_DATA"], { CORE_AI_DATA: 50, LEGAL_REGTECH: 50 })).toContain("LEGAL_REGTECH has a weight but is not enabled");
+    expect(problems(["CORE_AI_DATA", "LEGAL_REGTECH"], { CORE_AI_DATA: 100 })).toContain("LEGAL_REGTECH is enabled and has no weight");
+    expect(problems(["CORE_AI_DATA", "LEGAL_REGTECH"], { CORE_AI_DATA: 60, LEGAL_REGTECH: 30 })).toContain("total 100; they total 90");
+    expect(problems(["CORE_AI_DATA", "LEGAL_REGTECH"], { CORE_AI_DATA: 120, LEGAL_REGTECH: -20 })).toContain("not a number from 0 to 100");
+  });
+  it("refuses an unknown or duplicate enabled lane", () => {
+    expect(resolveLaneWeights(["MADE_UP_LANE"], undefined, REGISTRY).ok).toBe(false);
+    expect(resolveLaneWeights(["CORE_AI_DATA", "CORE_AI_DATA"], undefined, REGISTRY).ok).toBe(false);
+  });
+  it("gives an error, not an empty map, for an empty enabled set, with or without weights", () => {
+    for (const given of [undefined, {}]) {
+      const result = resolveLaneWeights([], given, REGISTRY);
+      expect(result.ok).toBe(false);
+      expect("weights" in result).toBe(false);
+    }
+  });
+  it("is optional in the file: a lane_intent without lane_weights is valid, and given weights are still checked", () => {
+    const document = minimal();
+    expect(document.lane_intent.lane_weights).toBeUndefined();
+    expect(errorsOf(document)).toEqual([]);
+    document.lane_intent.lane_weights = { CORE_AI_DATA: 50 };
+    expect(mentions(document, "lane_intent.lane_weights")).toBe(true);
+    document.lane_intent.lane_weights = { CORE_AI_DATA: 100, MADE_UP_LANE: 0 };
+    expect(mentions(document, "lane_intent.lane_weights")).toBe(true);
+  });
+  it("stores the full set: 0 for every lane that is not enabled, and it parses against the stored lane_intent schema (1, 3, 6, 8 lanes)", () => {
+    for (const count of [1, 3, 6, 8]) {
+      const enabled = REGISTRY.slice(0, count);
+      const stored = toStoredLaneWeights(ok(enabled));
+      expect(Object.keys(stored).sort(), `${count} lanes`).toEqual([...TARGET_LANE_KEYS].sort());
+      for (const lane of TARGET_LANE_KEYS) if (!enabled.includes(lane)) expect(stored[lane], `${count} lanes, ${lane}`).toBe(0);
+      expect(total(stored), `${count} lanes`).toBe(100);
+      const parsed = LaneIntentPreferencesSchema.safeParse({ lane_weights: stored });
+      expect(parsed.success, `${count} lanes`).toBe(true);
+    }
+    // enabled lanes outside the six original ones also store, with the six filled with 0
+    const odd = toStoredLaneWeights(ok(["TECHNICAL_PRODUCT_TRANSFORMATION"]));
+    expect(odd.CORE_AI_DATA).toBe(0);
+    expect(LaneIntentPreferencesSchema.safeParse({ lane_weights: odd }).success).toBe(true);
+    // given weights are stored the same way
+    const given = toStoredLaneWeights(ok(["CORE_AI_DATA", "LEGAL_REGTECH"], { CORE_AI_DATA: 70, LEGAL_REGTECH: 30 }));
+    expect(given.CORE_AI_DATA).toBe(70);
+    expect(given.HEALTH_BIO_PHARMA).toBe(0);
+    expect(() => toStoredLaneWeights(resolveLaneWeights([], undefined, REGISTRY))).toThrow();
+  });
+  it("accepts in the file the weights of the enabled subset only, for 1, 3 and 6 lanes", () => {
+    for (const weights of [{ CORE_AI_DATA: 100 }, { CORE_AI_DATA: 50, LEGAL_REGTECH: 30, TECHNICAL_PRODUCT_TRANSFORMATION: 20 }, { CORE_AI_DATA: 20, LEGAL_REGTECH: 20, HEALTH_BIO_PHARMA: 20, INVESTMENT_MARKETS_FINTECH: 20, SOCIAL_IMPACT_MULTILATERAL: 10, UNIVERSITY_AI_RESEARCH: 10 }]) {
+      const document = minimal();
+      document.lane_intent.lane_weights = weights;
+      expect(errorsOf(document), Object.keys(weights).join()).toEqual([]);
+    }
+  });
+  it("the order of TARGET_LANE_KEYS is not registry order, so the remainder lands on a different lane when the wrong order is passed", () => {
+    expect([...TARGET_LANE_KEYS]).not.toEqual(REGISTRY);
+    const enabled = ["HEALTH_BIO_PHARMA", "UNIVERSITY_AI_RESEARCH", "SOCIAL_IMPACT_MULTILATERAL"];
+    const right = ok(enabled).weights;
+    const wrong = (() => { const r = resolveLaneWeights(enabled, undefined, [...TARGET_LANE_KEYS]); if (!r.ok) throw new Error("x"); return r.weights; })();
+    expect(right.HEALTH_BIO_PHARMA).toBe(34);
+    expect(wrong.UNIVERSITY_AI_RESEARCH).toBe(34);
+    expect(right).not.toEqual(wrong);
+  });
+  it("refuses an enabled lane that is missing from the registry order", () => {
+    expect(resolveLaneWeights(["CORE_AI_DATA"], undefined, ["LEGAL_REGTECH"]).ok).toBe(false);
+  });
+  it("does not use the owner's approved weights", () => {
+    expect(fs.readFileSync(path.join(ROOT, "src/app/userConfig/laneWeights.ts"), "utf8")).not.toContain("APPROVED_STAGE2");
+  });
+});
+
+describe("never-list rule (ADR 0002 decision 11)", () => {
+  const schema = buildTitleRulesSchema(catalogues.rejectRules);
+  const template = catalogues.rejectRules.templates.find((entry) => entry.id === "never_list_roles")!;
+  const rule = (overrides: Record<string, unknown> = {}) => ({
+    id: "never_roles", effect: "HARD_REJECT", reason_code: "NON_TARGET_ROLE_FAMILY", scope: "TITLE_MAIN_ROLE",
+    match: { kind: "NEVER_LIST" },
+    unless: { kind: "PHRASES", any: ["ai", "ml"] },
+    examples: { reject: ["ERP Consultant"], keep: ["Software Engineer"] },
+    ...overrides,
+  });
+  const parse = (rules: unknown[]) => schema.parse(rules);
+  const crossProblems = (rules: unknown[], phrases: string[]) => neverListRuleProblems(parse(rules), phrases).map((problem) => `${problem.path.join(".")}: ${problem.message}`);
+  const rejects = (rules: unknown[], phrases: string[], title: string) => {
+    const parsed = parse(rules);
+    return parsed.some((entry) => titleRuleRejects(entry, title, true, phrases));
+  };
+
+  it("decides a single word as one token after trim, split on whitespace; a hyphenated token is one word", () => {
+    expect(isSingleWordPhrase("therapist")).toBe(true);
+    expect(isSingleWordPhrase("  therapist \t")).toBe(true);
+    expect(isSingleWordPhrase("co-op")).toBe(true);
+    expect(isSingleWordPhrase("erp consultant")).toBe(false);
+    expect(isSingleWordPhrase("erp  consultant")).toBe(false);
+  });
+  it("is a catalogue template whose examples hold against its sample list", () => {
+    expect(template.match.kind).toBe("NEVER_LIST");
+    const { label, description, example_phrases, reason_code, ...rest } = template as any;
+    void label; void description;
+    const asRule = { ...rest, reason_code, effect: "HARD_REJECT", template: "never_list_roles" };
+    expect(crossProblems([asRule], example_phrases)).toEqual([]);
+    expect(example_phrases.some((phrase: string) => !isSingleWordPhrase(phrase))).toBe(true);
+    expect(example_phrases.some((phrase: string) => isSingleWordPhrase(phrase))).toBe(true);
+  });
+  it("a multi-word phrase rejects without an unless; a single word does not and the check refuses the rule", () => {
+    const bare = rule({ unless: undefined });
+    expect(rejects([bare], ["erp consultant"], "ERP Consultant, Finance")).toBe(true);
+    expect(crossProblems([bare], ["erp consultant"])).toEqual([]);
+    // the single word is list-only at run time, even if the check were skipped
+    expect(rejects([bare], ["therapist"], "Music Therapist")).toBe(false);
+    const problems = crossProblems([bare], ["erp consultant", "therapist", "interpreter"]);
+    expect(problems).toEqual([
+      "0.match: Never-list phrase #2 is a single word, and a single word rejects only when the rule has an unless qualifier.",
+      "0.match: Never-list phrase #3 is a single word, and a single word rejects only when the rule has an unless qualifier.",
+    ]);
+    expect(problems.join("\n")).not.toMatch(/therapist|interpreter/);
+  });
+  it("punctuation cannot turn a broad word into two: a phrase is one word if the written OR the normalised form has one token", () => {
+    expect(isSingleWordPhrase("ml .")).toBe(true);
+    expect(isSingleWordPhrase("legal -")).toBe(true);
+    expect(isSingleWordPhrase("co-op")).toBe(true);
+    expect(isSingleWordPhrase("erp - consultant")).toBe(false);
+    const bare = rule({ unless: undefined });
+    for (const phrase of ["ml .", "legal -"]) {
+      expect(crossProblems([bare], [phrase]).join(), phrase).toContain("Never-list phrase #1 is a single word");
+      expect(rejects([bare], [phrase], "Legal Counsel"), phrase).toBe(false);
+    }
+    expect(rejects([rule()], ["legal -"], "Legal Counsel")).toBe(true);
+  });
+  it("a phrase with no letter or digit is refused by index, with or without a rule, and a rule check says so too", () => {
+    for (const phrase of ["...", "- -", "!"]) {
+      expect(crossProblems([rule()], ["erp consultant", phrase]), phrase).toEqual(["0.match: Never-list phrase #2 has no letter or digit."]);
+      const document = structuredClone(example("ai-data-engineer.yml"));
+      document.roles.never_title_phrases = ["erp consultant", phrase];
+      expect(errorsOf(document).join("\n"), phrase).toContain("roles.never_title_phrases.1: Never-list phrase #2 has no letter or digit.");
+      expect(errorsOf(document).join("\n")).not.toContain(phrase === "..." ? "..." : "\u0000");
+    }
+    const noRule = structuredClone(minimal());
+    noRule.roles.never_title_phrases = ["--"];
+    expect(mentions(noRule, "Never-list phrase #1 has no letter or digit")).toBe(true);
+  });
+  it("caps never_title_phrases at 100 entries of at most 80 characters", () => {
+    const document = structuredClone(example("ai-data-engineer.yml"));
+    document.roles.never_title_phrases = Array.from({ length: 100 }, (_, index) => `phrase number ${index}`);
+    expect(mentions(document, "roles.never_title_phrases")).toBe(false);
+    document.title_rules = document.title_rules.filter((entry: any) => entry.match.kind !== "NEVER_LIST");
+    expect(errorsOf(document)).toEqual([]);
+    document.roles.never_title_phrases.push("one more phrase");
+    expect(mentions(document, "roles.never_title_phrases")).toBe(true);
+    document.roles.never_title_phrases = ["x".repeat(81)];
+    expect(mentions(document, "roles.never_title_phrases.0")).toBe(true);
+    document.roles.never_title_phrases = ["x".repeat(80)];
+    expect(mentions(document, "roles.never_title_phrases")).toBe(false);
+  });
+  it("a single word rejects with an unless, and the unless keeps the job", () => {
+    expect(rejects([rule()], ["therapist"], "Music Therapist")).toBe(true);
+    expect(rejects([rule()], ["therapist"], "Therapist Matching ML Engineer")).toBe(false);
+    expect(crossProblems([rule()], ["therapist", "erp consultant"])).toEqual([]);
+  });
+  it("matches whole words only, and only the main role", () => {
+    expect(rejects([rule()], ["interpreter"], "Interpretability Researcher")).toBe(false);
+    expect(rejects([rule()], ["interpreter"], "Conference Interpreter")).toBe(true);
+    expect(rejects([rule()], ["interpreter"], "Language Engineer, Interpreter Tools")).toBe(false);
+  });
+  it("refuses an empty never-list, and examples that behave differently from what they say", () => {
+    expect(crossProblems([rule()], []).join()).toContain("which is empty");
+    expect(crossProblems([rule({ examples: { reject: ["Software Engineer"], keep: ["Software Engineer"] } })], ["erp consultant"]).join("\n")).toContain("examples.reject.0");
+    expect(crossProblems([rule({ examples: { reject: ["ERP Consultant"], keep: ["ERP Consultant"] } })], ["erp consultant"]).join("\n")).toContain("examples.keep.0");
+  });
+  it("is checked by config:check, by index and without echoing a phrase", () => {
+    const document = structuredClone(example("ai-data-engineer.yml"));
+    expect(errorsOf(document)).toEqual([]);
+    delete document.title_rules.find((entry: any) => entry.id === "never_list_roles").unless;
+    const errors = errorsOf(document).filter((error) => error.includes("never-list") || error.includes("Never-list") || error.includes("unless"));
+    expect(errors.length).toBeGreaterThan(0);
+    expect(errors.join("\n")).toContain("Never-list phrase #3 is a single word");
+    expect(errors.join("\n")).not.toContain("therapist");
+    const empty = structuredClone(example("ai-data-engineer.yml"));
+    empty.roles.never_title_phrases = [];
+    expect(errorsOf(empty).join("\n")).toContain("which is empty");
+  });
+  it("one list: the rule reads roles.never_title_phrases and holds no phrase of its own", () => {
+    expect(schema.safeParse([rule({ match: { kind: "NEVER_LIST", any: ["x"] } })]).success).toBe(false);
+    expect(schema.safeParse([rule({ unless: { kind: "NEVER_LIST" } })]).success).toBe(false);
+  });
+  it("starter files: one uses the template with a multi-word phrase and a broad word with unless", () => {
+    const document = example("ai-data-engineer.yml");
+    const used = document.title_rules.find((entry: any) => entry.match.kind === "NEVER_LIST");
+    expect(used.template).toBe("never_list_roles");
+    expect(used.unless).toBeDefined();
+    const phrases: string[] = document.roles.never_title_phrases;
+    expect(phrases.some((phrase) => !isSingleWordPhrase(phrase))).toBe(true);
+    expect(phrases.some((phrase) => isSingleWordPhrase(phrase))).toBe(true);
+  });
+
+  describe("off-target titles (invented): each ends rejected, or matches no rule and is left to the router (UNMATCHED)", () => {
+    const phrases = ["erp consultant", "interpreter", "therapist"];
+    const rules = [rule()];
+    const outcome = (title: string) => (rejects(rules, phrases, title) ? "REJECTED_BY_NEVER_LIST" : "NO_RULE_MATCHES");
+    it.each([
+      ["ERP Consultant, Finance Modules", "REJECTED_BY_NEVER_LIST"],
+      ["Senior ERP Consultant", "REJECTED_BY_NEVER_LIST"],
+      ["Conference Interpreter, Mandarin", "REJECTED_BY_NEVER_LIST"],
+      ["Medical Interpreter", "REJECTED_BY_NEVER_LIST"],
+      ["Occupational Therapist", "REJECTED_BY_NEVER_LIST"],
+      ["Music Therapist (Part Time)", "REJECTED_BY_NEVER_LIST"],
+      ["AI Interpreter Tooling Engineer", "NO_RULE_MATCHES"],
+      ["Therapist Matching ML Engineer", "NO_RULE_MATCHES"],
+      ["Interpretability Researcher", "NO_RULE_MATCHES"],
+      ["Applied AI Engineer", "NO_RULE_MATCHES"],
+    ])("%s -> %s", (title, expected) => expect(outcome(title)).toBe(expected));
   });
 });

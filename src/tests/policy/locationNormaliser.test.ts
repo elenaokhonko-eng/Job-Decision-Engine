@@ -73,7 +73,8 @@ describe("location normaliser fixtures", () => {
       }
       expect(result.unresolved.map((entry) => ({ text: entry.text, reason: entry.reason, ...(fixture.unresolved?.some((u) => u.candidates) ? { candidates: entry.candidates } : {}) })))
         .toEqual((fixture.unresolved ?? []).map((entry) => ({ text: entry.text, reason: entry.reason, ...(fixture.unresolved?.some((u) => u.candidates) ? { candidates: entry.candidates ?? [] } : {}) })));
-      expect(result.normaliserVersion).toBe(LOCATION_NORMALISER_VERSION);
+      expect(result.normaliserVersion).toBe(normaliser.versionKey);
+      expect(result.normaliserVersion.startsWith(`${LOCATION_NORMALISER_VERSION}+`)).toBe(true);
       expect(result.aliasVersion).toBe(aliases._meta.version);
     });
   }
@@ -123,6 +124,17 @@ describe("location normaliser contract", () => {
 
   it("carries a version key made of the normaliser version, the alias table version and a digest of the content", () => {
     expect(normaliser.versionKey).toBe(`${LOCATION_NORMALISER_VERSION}+${aliases._meta.version}+${PINNED_DIGEST}`);
+  });
+
+  it("exposes the full derived version on every result, and it changes when one table entry changes", () => {
+    const input = { text: "Paris, France" };
+    const before = normaliser.normalise(input);
+    expect(before.normaliserVersion).toBe(normaliser.versionKey);
+    expect(before.countries.map((entry) => entry.code)).toEqual(["FR"]);
+    const oneEntry: LocationAliases = { ...aliases, cities: { ...aliases.cities, atlantis: ["DE"] } };
+    const after = buildLocationNormaliser(iso, m49, oneEntry).normalise(input);
+    expect(after.normaliserVersion).not.toBe(before.normaliserVersion);
+    expect(after.aliasVersion).toBe(before.aliasVersion);
   });
 
   it("the digest changes with any edit of the alias table, with no version bump, and with either catalogue", () => {
