@@ -174,6 +174,30 @@ describe.skipIf(skipReal)('per-domain currentness against the preference store (
     expect(await stale('router')).toBe(false);
   });
 
+  it.each(['gate', 'ranking'] as const)(
+    'keeps the %s preference context unchanged when a domain the stage does not read is activated',
+    async (stage) => {
+      // lane_intent is not in the gate or ranking list; if a list gains it, the context changes and this fails.
+      await saveAndActivate('stage3', STAGE3);
+      await saveAndActivate('lane_intent', LANE_INTENT);
+
+      const before = await resolveWorkspacePreferenceContext(db(), ctx(), STAGE_PREFERENCE_DOMAINS[stage]);
+      expect(before.contextId).not.toBeNull();
+      const pinnedBefore = await readContextRevisions(db(), ctx(), before.contextId as string);
+      expect(Object.keys(pinnedBefore).sort()).toEqual(['stage3']);
+
+      // A new revision of a domain the stage does not read leaves its context (and so a stored result) current.
+      await saveAndActivate('lane_intent', { ...LANE_INTENT, lane_weights: { ...LANE_INTENT.lane_weights, CORE_AI_DATA: 10, LEGAL_REGTECH: 40 } });
+      const afterOther = await resolveWorkspacePreferenceContext(db(), ctx(), STAGE_PREFERENCE_DOMAINS[stage]);
+      expect(afterOther.contextId).toBe(before.contextId);
+
+      // A new revision of a domain the stage reads does change it.
+      await saveAndActivate('stage3', { ...STAGE3, mobility: { travel_max_pct: 20, living_travel_excluded_regions: ['Region A'] } });
+      const afterOwn = await resolveWorkspacePreferenceContext(db(), ctx(), STAGE_PREFERENCE_DOMAINS[stage]);
+      expect(afterOwn.contextId).not.toBe(before.contextId);
+    },
+  );
+
   it('refuses to save a registered domain that has no validator yet', async () => {
     await expect(saveWorkspacePreferenceRevision(db(), ctx(), {
       preferenceDomain: 'work_mode',

@@ -238,6 +238,7 @@ function result(
  * domain, as this once did, gave a hash that no stored route could match as soon as a second domain was active, and
  * made every route stale when a domain the router does not read was activated.
  */
+// Exported for the regression test in src/tests/profile/preferenceCurrentness.integration.test.ts.
 export async function readCurrentLaneContext(
   client: pg.PoolClient,
   context: WorkspaceContext,
