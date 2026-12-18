@@ -1,0 +1,85 @@
+{
+"_meta": {
+ "catalogue": "location_aliases",
+ "version": "2026-12-14.2",
+ "retrieved_on": "2026-12-14",
+ "sources": [
+  {
+   "name": "Written for this project from general geographic knowledge: common English place names, their usual short forms and the country each belongs to. No third-party dataset was copied. Country names that the ISO 3166-1 file already carries are not repeated here; this file adds only the other common names, the cities, the subdivisions, the region words and the placeholders.",
+   "licence": "Project content, same licence as the repository. The facts (which country a city is in) are not copyrightable."
+  }
+ ],
+ "notes": "Keys are written in plain lower case without accents; the normaliser applies the same folding to the text it reads. A city with more than one country is listed with all of them and is never guessed: it resolves only when the text names a country or subdivision that picks one. This is a starter set, not a gazetteer. An entry with ONE country is a claim that the name has no common namesake in another country that a job could plausibly be located in; where a namesake is plausible the entry lists every country. A name that is missing gives no code (it is unknown, not foreign)."
+},
+"countries": {
+ "usa": "US", "us": "US", "u s": "US", "u s a": "US", "united states": "US", "united states of america": "US", "america": "US",
+ "the united states": "US", "uk": "GB", "u k": "GB", "united kingdom": "GB", "great britain": "GB", "britain": "GB", "england": "GB", "scotland": "GB",
+ "wales": "GB", "northern ireland": "GB", "uae": "AE", "emirates": "AE", "the netherlands": "NL", "holland": "NL", "deutschland": "DE",
+ "czech republic": "CZ", "czechia": "CZ", "south korea": "KR", "korea": "KR", "republic of korea": "KR", "russia": "RU", "turkey": "TR",
+ "turkiye": "TR", "ivory coast": "CI", "vietnam": "VN", "hong kong": "HK", "macau": "MO", "macao": "MO", "taiwan": "TW", "burma": "MM",
+ "swaziland": "SZ", "eswatini": "SZ", "cape verde": "CV", "east timor": "TL", "singapore": "SG", "the philippines": "PH", "the gambia": "GM",
+ "palestine": "PS"
+},
+"subdivisions": {
+ "alabama": ["US"], "alaska": ["US"], "arizona": ["US"], "arkansas": ["US"], "california": ["US"], "colorado": ["US"], "connecticut": ["US"],
+ "delaware": ["US"], "florida": ["US"], "georgia": ["GE", "US"], "hawaii": ["US"], "idaho": ["US"], "illinois": ["US"], "indiana": ["US"],
+ "iowa": ["US"], "kansas": ["US"], "kentucky": ["US"], "louisiana": ["US"], "maine": ["US"], "maryland": ["US"], "massachusetts": ["US"],
+ "michigan": ["US"], "minnesota": ["US"], "mississippi": ["US"], "missouri": ["US"], "montana": ["US"], "nebraska": ["US"], "nevada": ["US"],
+ "new hampshire": ["US"], "new jersey": ["US"], "new mexico": ["US"], "new york state": ["US"], "north carolina": ["US"], "north dakota": ["US"],
+ "ohio": ["US"], "oklahoma": ["US"], "oregon": ["US"], "pennsylvania": ["US"], "rhode island": ["US"], "south carolina": ["US"], "south dakota": ["US"],
+ "tennessee": ["US"], "texas": ["US"], "utah": ["US"], "vermont": ["US"], "virginia": ["US"], "washington state": ["US"], "west virginia": ["US"],
+ "wisconsin": ["US"], "wyoming": ["US"], "district of columbia": ["US"], "ontario": ["CA", "US"], "quebec": ["CA"], "british columbia": ["CA"],
+ "alberta": ["CA"], "manitoba": ["CA"], "saskatchewan": ["CA"], "nova scotia": ["CA"], "new brunswick": ["CA"], "new south wales": ["AU"],
+ "victoria": ["AU", "CA", "SC"], "queensland": ["AU"], "western australia": ["AU"], "south australia": ["AU"], "tasmania": ["AU"], "bavaria": ["DE"],
+ "bayern": ["DE"], "berlin state": ["DE"], "catalonia": ["ES"], "andalusia": ["ES"], "ile de france": ["FR"], "lombardy": ["IT"], "karnataka": ["IN"],
+ "maharashtra": ["IN"], "telangana": ["IN"], "tamil nadu": ["IN"]
+},
+"subdivision_abbreviations": {
+ "AL": ["US"], "AK": ["US"], "AZ": ["US"], "AR": ["US"], "CA": ["US"], "CO": ["US"], "CT": ["US"], "DE": ["US"], "FL": ["US"], "GA": ["US"],
+ "HI": ["US"], "ID": ["US"], "IL": ["US"], "IN": ["US"], "IA": ["US"], "KS": ["US"], "KY": ["US"], "LA": ["US"], "ME": ["US"], "MD": ["US"],
+ "MA": ["US"], "MI": ["US"], "MN": ["US"], "MS": ["US"], "MO": ["US"], "MT": ["US"], "NE": ["US"], "NV": ["US"], "NH": ["US"], "NJ": ["US"],
+ "NM": ["US"], "NY": ["US"], "NC": ["US"], "ND": ["US"], "OH": ["US"], "OK": ["US"], "OR": ["US"], "PA": ["US"], "RI": ["US"], "SC": ["US"],
+ "SD": ["US"], "TN": ["US"], "TX": ["US"], "UT": ["US"], "VT": ["US"], "VA": ["US"], "WA": ["US", "AU"], "WV": ["US"], "WI": ["US"], "WY": ["US"],
+ "DC": ["US"], "ON": ["CA"], "QC": ["CA"], "BC": ["CA"], "AB": ["CA"], "MB": ["CA"], "SK": ["CA"], "NS": ["CA"], "NB": ["CA"], "NSW": ["AU"],
+ "VIC": ["AU"], "QLD": ["AU"]
+},
+"cities": {
+ "new york": ["US"], "new york city": ["US"], "nyc": ["US"], "san francisco": ["US"], "los angeles": ["US"], "seattle": ["US"], "boston": ["US", "GB"],
+ "chicago": ["US"], "austin": ["US"], "denver": ["US"], "atlanta": ["US"], "miami": ["US"], "houston": ["US"], "dallas": ["US"], "san diego": ["US"],
+ "washington dc": ["US"], "washington d c": ["US"], "palo alto": ["US"], "springfield": ["US", "CA", "AU"], "portland": ["US", "GB"],
+ "birmingham": ["GB", "US"], "cambridge": ["GB", "US"], "oxford": ["GB", "US"], "manchester": ["GB", "US"], "london": ["GB", "CA"], "edinburgh": ["GB"],
+ "glasgow": ["GB"], "bristol": ["GB", "US"], "leeds": ["GB"], "belfast": ["GB"], "cardiff": ["GB"], "toronto": ["CA"], "vancouver": ["CA", "US"],
+ "montreal": ["CA"], "ottawa": ["CA"], "calgary": ["CA"], "paris": ["FR", "US"], "lyon": ["FR"], "marseille": ["FR"], "toulouse": ["FR"],
+ "berlin": ["DE"], "munich": ["DE"], "hamburg": ["DE"], "frankfurt": ["DE"], "cologne": ["DE"], "dusseldorf": ["DE"], "stuttgart": ["DE"],
+ "amsterdam": ["NL"], "rotterdam": ["NL"], "the hague": ["NL"], "utrecht": ["NL"], "eindhoven": ["NL"], "dublin": ["IE", "US"], "cork": ["IE"],
+ "galway": ["IE"], "madrid": ["ES"], "barcelona": ["ES", "VE"], "valencia": ["ES", "VE"], "seville": ["ES"], "lisbon": ["PT"], "porto": ["PT"],
+ "rome": ["IT", "US"], "milan": ["IT"], "turin": ["IT"], "zurich": ["CH"], "geneva": ["CH", "US"], "basel": ["CH"], "bern": ["CH"],
+ "vienna": ["AT", "US"], "brussels": ["BE"], "antwerp": ["BE"], "luxembourg city": ["LU"], "copenhagen": ["DK"], "stockholm": ["SE"],
+ "gothenburg": ["SE"], "oslo": ["NO"], "helsinki": ["FI"], "warsaw": ["PL"], "krakow": ["PL"], "prague": ["CZ"], "budapest": ["HU"],
+ "bucharest": ["RO"], "sofia": ["BG"], "athens": ["GR", "US"], "tallinn": ["EE"], "riga": ["LV"], "vilnius": ["LT"], "singapore": ["SG"],
+ "kuala lumpur": ["MY"], "jakarta": ["ID"], "bangkok": ["TH"], "manila": ["PH"], "hanoi": ["VN"], "ho chi minh city": ["VN"], "tokyo": ["JP"],
+ "osaka": ["JP"], "seoul": ["KR"], "beijing": ["CN"], "shanghai": ["CN"], "shenzhen": ["CN"], "taipei": ["TW"], "mumbai": ["IN"], "bangalore": ["IN"],
+ "bengaluru": ["IN"], "delhi": ["IN"], "new delhi": ["IN"], "hyderabad": ["IN", "PK"], "chennai": ["IN"], "pune": ["IN"], "karachi": ["PK"],
+ "lahore": ["PK"], "dhaka": ["BD"], "colombo": ["LK"], "sydney": ["AU", "CA"], "melbourne": ["AU", "US"], "brisbane": ["AU"], "perth": ["AU", "GB"],
+ "canberra": ["AU"], "auckland": ["NZ"], "wellington": ["NZ", "GB", "US"], "dubai": ["AE"], "abu dhabi": ["AE"], "doha": ["QA"], "riyadh": ["SA"],
+ "tel aviv": ["IL"], "jerusalem": ["IL", "PS"], "istanbul": ["TR"], "cairo": ["EG", "US"], "nairobi": ["KE"], "lagos": ["NG", "PT"], "accra": ["GH"],
+ "johannesburg": ["ZA"], "cape town": ["ZA"], "kigali": ["RW"], "addis ababa": ["ET"], "mexico city": ["MX"], "sao paulo": ["BR"],
+ "rio de janeiro": ["BR"], "buenos aires": ["AR"], "santiago": ["CL", "ES", "DO"], "bogota": ["CO"], "lima": ["PE", "US"], "medellin": ["CO"]
+},
+"region_words": {
+ "europe": "150", "european": "150", "asia": "142", "africa": "002", "oceania": "009", "the americas": "019", "americas": "019",
+ "southeast asia": "035", "south east asia": "035", "eastern europe": "151", "western europe": "155", "northern europe": "154",
+ "southern europe": "039", "south america": "005", "central america": "013", "caribbean": "029", "western asia": "145", "central asia": "143",
+ "southern asia": "034", "south asia": "034", "eastern asia": "030", "east asia": "030", "west africa": "011", "western africa": "011",
+ "east africa": "014", "eastern africa": "014", "southern africa": "018", "north africa": "015", "northern africa": "015"
+},
+"region_word_countries": {
+ "dach": ["DE", "AT", "CH"], "benelux": ["BE", "NL", "LU"], "nordics": ["DK", "FI", "IS", "NO", "SE"],
+ "nordic countries": ["DK", "FI", "IS", "NO", "SE"], "baltics": ["EE", "LV", "LT"], "baltic states": ["EE", "LV", "LT"]
+},
+"unresolvable_region_words": ["north america", "latin america", "latam", "emea", "apac", "mena", "asia pacific", "middle east", "anz"],
+"worldwide_words": ["worldwide", "world wide", "global", "globally", "anywhere", "anywhere in the world", "work from anywhere", "around the world", "any location"],
+"remote_words": ["remote", "remotely", "fully remote", "100 remote", "work from home", "wfh", "home based", "home office", "telecommute", "distributed", "virtual"],
+"noise_words": ["hybrid", "onsite", "on site", "in office", "office", "based", "based in", "located in", "location", "in", "within", "across", "from", "within the", "the", "or", "and", "preferably", "preferred", "eligible", "only", "role", "position", "work", "working", "city of"],
+"placeholders": ["n a", "na", "none", "null", "tbd", "tba", "unknown", "not specified", "unspecified", "see description", "see job description", "various", "flexible", "multiple locations", "multiple", "other", "location", "locations", "undisclosed"]
+}
