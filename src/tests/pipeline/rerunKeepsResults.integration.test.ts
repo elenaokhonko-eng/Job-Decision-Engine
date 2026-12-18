@@ -598,8 +598,11 @@ describe.skipIf(skipReal)("a re-run never clears a result (PostgreSQL)", { timeo
     if (key === "forced-regate") {
       await enqueueRerun(target, "APPLY_HARD_GATES", { force_policy_recalculation: true, reassessment_reason: "AVAILABILITY_RECHECK:1" });
     } else {
-      // The fixture's requirement set was made by an old extractor version: the real seed adds `reprocess`. A job past
-      // routing that cannot be re-matched directly goes back through the gate with that flag.
+      // The requirement set was made by an old extractor version (the fixture's set is current, so mark it old here): the
+      // real seed adds `reprocess`. A job past routing that cannot be re-matched directly goes back through the gate with that flag.
+      await s().db.query(
+        `UPDATE requirement_set_identities SET deterministic_extractor_version = 'deterministic-fixture-v1' WHERE workspace_id = $1 AND canonical_job_id = $2`,
+        [s().ctx.workspaceId, target.canonicalJobId]);
       await s().db.query(`UPDATE canonical_jobs SET processing_state = 'ROUTING_DEFERRED', processing_status = 'ROUTING_DEFERRED' WHERE id = $1`, [target.canonicalJobId]);
       await seedRecoverablePipelineTasks(s().db, {
         context: s().ctx, taskTypes: ["EXTRACT_DETERMINISTIC_REQUIREMENTS"], jobVersionIds: [target.jobVersionId], includeTestFixtures: true,

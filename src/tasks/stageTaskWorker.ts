@@ -710,6 +710,34 @@ async function enqueueStageTask(
 }
 
 /**
+ * Queues the ONE forced re-extraction of a job version whose active requirement set an older extractor version made: the same
+ * task the MATCH guard queues (`reprocess`, `repair_existing_state`, keyed `reextract-<stale set id>` by `buildStageTaskInput`),
+ * so an earlier COMPLETED repair task of the same extractor version cannot suppress it and a repeat queues nothing more.
+ * Used by `src/tasks/staleRequirementReextraction.ts` (the operator command `scripts/reextract_stale_requirements.ts`).
+ */
+export async function enqueueStaleRequirementReextraction(
+  input: { jobVersionId: string; canonicalJobId: string; staleRequirementSetId: string },
+  clientOrPool: pg.Pool | pg.PoolClient,
+  context: WorkspaceContext,
+  producer: string,
+) {
+  return enqueueStageTaskResult(
+    "EXTRACT_DETERMINISTIC_REQUIREMENTS",
+    input.jobVersionId,
+    {
+      canonical_job_id: input.canonicalJobId,
+      job_version_id: input.jobVersionId,
+      repair_existing_state: true,
+      reprocess: true,
+      stale_requirement_set_id: input.staleRequirementSetId,
+    },
+    clientOrPool,
+    context,
+    { producer },
+  );
+}
+
+/**
  * A reassessment of a terminal job would change its stored outcome. Deterministic, so never retried and never an engine error:
  * the task is closed with a repair action, the job is untouched, and the terminal_outcome_conflict zero check keeps it visible.
  */
@@ -955,7 +983,16 @@ function buildStageTaskInput(
     taskPayload.gate_rule_version.trim() !== ""
       ? taskPayload.gate_rule_version.trim()
       : null;
-  const taskVariant = embeddingRepairSequence !== null
+  // A re-extraction of a version-stale active set is one task per stale set: a later stale set gets its own task.
+  const staleRequirementSetId =
+    taskType === "EXTRACT_DETERMINISTIC_REQUIREMENTS" &&
+    typeof taskPayload.stale_requirement_set_id === "string" &&
+    taskPayload.stale_requirement_set_id.trim() !== ""
+      ? taskPayload.stale_requirement_set_id.trim()
+      : null;
+  const taskVariant = staleRequirementSetId
+    ? `reextract-${staleRequirementSetId}`
+    : embeddingRepairSequence !== null
     ? `repair-embedding-${embeddingRepairSequence}`
     : routingReplayVersion
     ? `repair-${routingReplayVersion}`
@@ -4052,7 +4089,12 @@ async function executeStageTask(
       onTaskRerouted();
       return;
     }
-    if (["HARD_REJECTED", "MANUALLY_REMOVED", "UNMATCHED"].includes(currentState.processingState || "")) {
+    // An UNMATCHED job the matcher parked (routing_disposition other than POLICY_NO_MATCH) can be re-matched later, and the
+    // re-match reads its active requirement set. Extraction writes no job state, so it runs for that job: a no-op here left a
+    // version-stale set behind a completed task. A POLICY_NO_MATCH job is owned by the lane router and never matches.
+    const rematchableUnmatched = currentState.processingState === "UNMATCHED" &&
+      currentState.routingDisposition !== "POLICY_NO_MATCH";
+    if (!rematchableUnmatched && ["HARD_REJECTED", "MANUALLY_REMOVED", "UNMATCHED"].includes(currentState.processingState || "")) {
       // Deterministic requirements are not a prerequisite for a terminal
       // hard rejection. Old extraction tasks can remain queued after a gate
       // recalculation; complete them as harmless no-ops rather than creating
@@ -4384,13 +4426,22 @@ async function executeStageTask(
       return;
     }
     const supersededMatchRunId = optionalStringPayload(task, "superseded_match_run_id");
+    // Matching reads only a requirement set the CURRENT extractor version made. An older-version set is refused and a forced
+    // re-extraction is queued, keyed by the stale set (a completed repair task of the same extractor version cannot suppress it).
     const hasCompletedDeterministicRun = await jobVersionHasCompletedRequirementsExtraction(
       clientOrPool,
       ctx,
       jobVersionId,
-      "DETERMINISTIC"
+      "DETERMINISTIC",
+      DETERMINISTIC_EXTRACTOR_VERSION,
     );
     if (!hasCompletedDeterministicRun) {
+      const staleSetId = (await jobVersionHasCompletedRequirementsExtraction(clientOrPool, ctx, jobVersionId, "DETERMINISTIC"))
+        ? (await clientOrPool.query<{ active_requirement_set_id: string | null }>(
+          `SELECT active_requirement_set_id FROM job_versions WHERE workspace_id = $1 AND id = $2`,
+          [ctx.workspaceId, jobVersionId],
+        )).rows[0]?.active_requirement_set_id ?? null
+        : null;
       const repairInserted = await enqueueStageTask(
         "EXTRACT_DETERMINISTIC_REQUIREMENTS",
         jobVersionId,
@@ -4398,6 +4449,7 @@ async function executeStageTask(
           canonical_job_id: (task.payload as Record<string, unknown> | null)?.canonical_job_id,
           job_version_id: jobVersionId,
           repair_existing_state: true,
+          ...(staleSetId ? { reprocess: true, stale_requirement_set_id: staleSetId } : {}),
         },
         clientOrPool,
         ctx
