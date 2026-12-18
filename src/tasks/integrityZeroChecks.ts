@@ -478,24 +478,71 @@ export async function returnedLeadsNotQueued(db: Queryable, workspaceId: string)
 }
 
 /**
- * `phase` "pre" is for a run BEFORE a drain: it leaves out the stale-stage check, which is non-zero by design
- * right after a rule-version change until the reopen seeds have drained. The default, "post", is strict
- * and runs every check.
+ * "No route to content" in SQL, for a row aliased `c` (canonical_jobs): no FETCH_JOB_CONTENT task of any status for the
+ * job, matched by canonical_job_id, by the job_version_id of any version of the job, or by an observation of the job.
  */
+const NO_FETCH_JOB_CONTENT_TASK_SQL = `NOT EXISTS (
+    SELECT 1 FROM pipeline_tasks ftask
+     WHERE ftask.workspace_id = c.workspace_id AND ftask.task_type = 'FETCH_JOB_CONTENT'
+       AND (ftask.payload->>'canonical_job_id' = c.id::text
+         OR EXISTS (SELECT 1 FROM job_versions fv
+                     WHERE fv.workspace_id = c.workspace_id AND fv.canonical_job_id = c.id
+                       AND fv.id::text = ftask.payload->>'job_version_id')
+         OR EXISTS (SELECT 1 FROM raw_job_observations fo
+                      JOIN job_versions fov ON fov.workspace_id = fo.workspace_id AND fov.id = fo.job_version_id
+                     WHERE fo.workspace_id = c.workspace_id AND fov.canonical_job_id = c.id
+                       AND fo.id::text = ftask.payload->>'observation_id')))`;
+
+/**
+ * The two named lines of awaiting_rematch_over_limit: reported, not counted. Both are a known condition, a job with no
+ * route to content (no FETCH_JOB_CONTENT task of any status for it, and description quality not COMPLETE, which includes NULL and UNKNOWN), whose
+ * re-match cannot run until content arrives. Group A: the latest version's latest MATCH_PROFILE_EVIDENCE task is
+ * BLOCKED_DEPENDENCY on JOB_CONTENT, and the job is not in a failure or support state (PROCESSING_ERROR,
+ * NEEDS_MANUAL_REVIEW, RETRY_WAIT, MANUALLY_REMOVED). Group B: the latest version has no MATCH_PROFILE_EVIDENCE task and the job is
+ * PREQUALIFIED. A job without a latest version fits neither. A job that fits neither (a complete description with a match
+ * blocked on content, a job in a failure or support state, and so on) stays counted. If a fetch task is enqueued, or the description becomes complete, the job leaves the line.
+ */
+export const REMATCH_WAIT_NO_ROUTE_A = "rematch_wait_match_blocked_on_content_no_route";
+export const REMATCH_WAIT_NO_ROUTE_B = "rematch_wait_prequalified_no_match_task_no_route";
+
+const LATEST_MATCH_TASK_SQL = `(SELECT t.status || '|' || split_part(COALESCE(t.blocked_on, ''), ':', 1)
+          FROM pipeline_tasks t
+         WHERE t.workspace_id = c.workspace_id AND t.task_type = 'MATCH_PROFILE_EVIDENCE'
+           AND t.payload->>'job_version_id' = a.job_version_id::text
+         ORDER BY t.updated_at DESC, t.id DESC LIMIT 1)`; // newest by updated_at: a task is reopened or re-blocked in place, so its created_at is not the latest word
+
+/** A job without a latest version has no match task to judge: it fits neither group and stays counted. */
+const NO_ROUTE_TO_CONTENT_SQL = `a.job_version_id IS NOT NULL AND c.description_quality_status IS DISTINCT FROM 'COMPLETE' AND ${NO_FETCH_JOB_CONTENT_TASK_SQL}`;
+
+/** Group A: no route to content, the latest match task of the latest version waits on JOB_CONTENT, and the job is not in a failure or support state. */
+const REMATCH_WAIT_A_SQL = `(${NO_ROUTE_TO_CONTENT_SQL} AND ${LATEST_MATCH_TASK_SQL} = 'BLOCKED_DEPENDENCY|JOB_CONTENT'
+    AND COALESCE(c.processing_state, c.processing_status) NOT IN ('PROCESSING_ERROR', 'NEEDS_MANUAL_REVIEW', 'RETRY_WAIT', 'MANUALLY_REMOVED'))`;
+/** Group B: no route to content, the latest version has no match task, and the job is PREQUALIFIED. */
+const REMATCH_WAIT_B_SQL = `(${NO_ROUTE_TO_CONTENT_SQL} AND ${LATEST_MATCH_TASK_SQL} IS NULL
+    AND COALESCE(c.processing_state, c.processing_status) = 'PREQUALIFIED')`;
+
 /** A job that has waited for a re-match longer than the limit, counted from when it began to wait. */
 export async function jobsAwaitingRematchOverLimit(
   db: Queryable,
   workspaceId: string,
   limitDays: number = AWAITING_REMATCH_LIMIT_DAYS,
 ): Promise<ZeroCheckResult> {
-  const { rows } = await db.query<{ id: string }>(
-    `SELECT canonical_job_id::text AS id
-       FROM v_job_awaiting_rematch
-      WHERE workspace_id = $1::uuid AND waiting_since < NOW() - make_interval(days => $2::int)
-      ORDER BY canonical_job_id`,
+  const { rows } = await db.query<{ id: string; group_a: boolean; group_b: boolean }>(
+    `SELECT a.canonical_job_id::text AS id, ${REMATCH_WAIT_A_SQL} AS group_a, ${REMATCH_WAIT_B_SQL} AS group_b
+       FROM v_job_awaiting_rematch a
+       JOIN canonical_jobs c ON c.workspace_id = a.workspace_id AND c.id = a.canonical_job_id
+      WHERE a.workspace_id = $1::uuid AND a.waiting_since < NOW() - make_interval(days => $2::int)
+      ORDER BY a.canonical_job_id`,
     [workspaceId, limitDays],
   );
-  return result("awaiting_rematch_over_limit", rows.map((row) => row.id));
+  const groupA = rows.filter((row) => row.group_a).map((row) => row.id);
+  const groupB = rows.filter((row) => !row.group_a && row.group_b).map((row) => row.id);
+  const counted = rows.filter((row) => !row.group_a && !row.group_b).map((row) => row.id);
+  return {
+    ...result("awaiting_rematch_over_limit", counted),
+    reportedNotCounted: { [REMATCH_WAIT_NO_ROUTE_A]: groupA.length, [REMATCH_WAIT_NO_ROUTE_B]: groupB.length },
+    reportedNotCountedSample: { [REMATCH_WAIT_NO_ROUTE_A]: groupA.slice(0, SAMPLE), [REMATCH_WAIT_NO_ROUTE_B]: groupB.slice(0, SAMPLE) },
+  };
 }
 
 /** The one deliberate wait on a decided job: an AI enqueue holds for the owner's score cut-off approval. */
@@ -513,17 +560,7 @@ const LANE_ROUTING_WAITING_ON_CONTENT_SQL = `
   task.task_type = 'ROUTE_LANE' AND task.status = 'BLOCKED_DEPENDENCY' AND task.blocked_on = 'JOB_CONTENT'
   AND task.repair_action = 'FETCH_OR_PROVIDE_FULL_POSTING'
   AND COALESCE(c.processing_state, c.processing_status) NOT IN ('MANUALLY_REMOVED', 'HARD_REJECTED')
-  AND NOT EXISTS (
-    SELECT 1 FROM pipeline_tasks ftask
-     WHERE ftask.workspace_id = c.workspace_id AND ftask.task_type = 'FETCH_JOB_CONTENT'
-       AND (ftask.payload->>'canonical_job_id' = c.id::text
-         OR EXISTS (SELECT 1 FROM job_versions fv
-                     WHERE fv.workspace_id = c.workspace_id AND fv.canonical_job_id = c.id
-                       AND fv.id::text = ftask.payload->>'job_version_id')
-         OR EXISTS (SELECT 1 FROM raw_job_observations fo
-                      JOIN job_versions fov ON fov.workspace_id = fo.workspace_id AND fov.id = fo.job_version_id
-                     WHERE fo.workspace_id = c.workspace_id AND fov.canonical_job_id = c.id
-                       AND fo.id::text = ftask.payload->>'observation_id')))`;
+  AND ${NO_FETCH_JOB_CONTENT_TASK_SQL}`;
 
 /** How a blocked task belongs to a job: by its job version, its canonical job id or its observation. */
 export type BlockedTaskOwnership = "VERSION" | "JOB" | "OBSERVATION";
@@ -658,6 +695,11 @@ export async function blockedTasksOnDecidedJobs(db: Queryable, workspaceId: stri
   };
 }
 
+/**
+ * `phase` "pre" is for a run BEFORE a drain: it leaves out the stale-stage check, which is non-zero by design
+ * right after a rule-version change until the reopen seeds have drained. The default, "post", is strict
+ * and runs every check.
+ */
 export async function runZeroChecks(
   db: Queryable,
   workspaceId: string,
