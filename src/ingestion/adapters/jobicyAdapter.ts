@@ -12,6 +12,9 @@ function textValue(value: unknown, fallback: string): string {
   return typeof value === "string" && value.trim() ? value.trim() : fallback;
 }
 
+/** Jobicy documents `count` as 1-100 per page; the adapter never asks for more. */
+export const JOBICY_MAX_PAGE_SIZE = 100;
+
 export class JobicyAdapter extends BaseSourceAdapter {
   sourceName: SourceName = "JOBICY";
   private readonly endpoint: string;
@@ -27,18 +30,39 @@ export class JobicyAdapter extends BaseSourceAdapter {
     return usable === undefined ? null : String(usable).trim();
   }
 
+  /** Jobicy errors carry `{ success: false, error }`; surface that text (bounded) so a 400 names its cause. */
+  private async errorDetail(response: Response): Promise<string> {
+    try {
+      const body = asRecord(JSON.parse(await this.readResponseText(response, 16 * 1024)));
+      const message = typeof body?.error === "string" ? body.error.replace(/\s+/g, " ").trim().slice(0, 200) : "";
+      return message ? ` (${message})` : "";
+    } catch {
+      return "";
+    }
+  }
+
   async fetchJobs(options: AdapterFetchOptions = {}): Promise<AdapterResult> {
     this.beginFetch();
-    const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
-    const url = new URL(this.endpoint);
-    url.searchParams.set("count", String(limit));
-    if (options.cursor && !options.cursor.startsWith("after:")) url.searchParams.set("cursor", options.cursor);
+    const limit = Math.min(Math.max(options.limit ?? 50, 1), JOBICY_MAX_PAGE_SIZE);
+    // A stored Jobicy cursor is valid for 24 hours from the first request of its traversal. A
+    // daily run therefore finds it expired and Jobicy answers HTTP 400, which kept the source
+    // failing on every run. After a 400 with a cursor the adapter starts a new traversal once
+    // (no cursor). A 400 without a cursor, or any other failure, is still reported as a failure.
+    const serverCursor = options.cursor && !options.cursor.startsWith("after:") ? options.cursor : null;
+    const buildUrl = (cursor: string | null): string => {
+      const url = new URL(this.endpoint);
+      url.searchParams.set("count", String(limit));
+      if (cursor) url.searchParams.set("cursor", cursor);
+      return url.toString();
+    };
+    const request = (cursor: string | null) => this.fetchWithTimeout(buildUrl(cursor), {
+      headers: { Accept: "application/json", "User-Agent": "JobDecisionEngine/1.0" }
+    });
     try {
-      const response = await this.fetchWithTimeout(url.toString(), {
-        headers: { Accept: "application/json", "User-Agent": "JobDecisionEngine/1.0" }
-      });
+      let response = await request(serverCursor);
+      if (response.status === 400 && serverCursor) response = await request(null);
       if (response.status === 429) return this.errorResult("429 Rate limited", { isRateLimited: true });
-      if (!response.ok) return this.errorResult(`HTTP ${response.status}: ${response.statusText}`);
+      if (!response.ok) return this.errorResult(`HTTP ${response.status}: ${response.statusText}${await this.errorDetail(response)}`);
 
       const payload = await this.readJsonResponse(response);
       const data = asRecord(payload);
