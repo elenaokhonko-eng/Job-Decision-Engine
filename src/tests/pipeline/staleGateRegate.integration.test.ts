@@ -6,7 +6,7 @@ import { GATE_VERSION } from "../../contracts/version.js";
 import { runMigrations } from "../../db/migrate.js";
 import { isLocalPostgresConnectionString, pgConnectionConfig } from "../../db/pgSsl.js";
 import { runHardGates } from "../../pipeline/hardGate.js";
-import { saveWorkspacePreferenceRevision } from "../../policy/workspacePreferenceRegistry.js";
+import { saveWorkspacePreferenceRevision } from "../../modules/profile/index.js";
 import { seedRecoverablePipelineTasks } from "../../tasks/stageTaskWorker.js";
 import { resolveWorkspaceContext, type WorkspaceContext } from "../../workspace/context.js";
 import { COMPLETE_TEST_POSTING_DESCRIPTION, insertCompletePostingEvidence } from "../fixtures/completePostingEvidence.js";

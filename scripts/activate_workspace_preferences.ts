@@ -1,10 +1,8 @@
 import pg from 'pg';
 
 import { pgPoolConfig } from '../src/db/pgSsl.js';
-import {
-  PreferenceActivationRefusal,
-  runPreferenceActivation,
-} from '../src/policy/preferenceActivation.js';
+import { PreferenceActivationRefusal } from '../src/modules/profile/index.js';
+import { runPreferenceActivation } from '../src/app/preferenceActivation.js';
 
 // Operator-approved activation of stage3 / lane_intent preference revisions.
 // Dry run by default (READ ONLY transaction). See docs/data-contracts.md,

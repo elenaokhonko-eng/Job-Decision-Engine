@@ -7,8 +7,8 @@ vi.mock("../../workspace/context.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../workspace/context.js")>()),
   resolveWorkspaceContext: vi.fn(async () => ({ workspaceId: "w", userId: "u", workspaceKey: "default", userKey: "default" })),
 }));
-vi.mock("../../policy/workspacePreferenceRegistry.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../policy/workspacePreferenceRegistry.js")>()),
+vi.mock("../../modules/profile/index.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../modules/profile/index.js")>()),
   resolveWorkspacePreferenceContext: vi.fn(async () => ({ stage3: {} })),
 }));
 // The real file loader is what throws when the policy file is missing.

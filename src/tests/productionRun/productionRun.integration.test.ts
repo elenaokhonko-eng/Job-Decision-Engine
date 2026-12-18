@@ -16,7 +16,7 @@ import { repairProfileEmbeddings } from "../../embeddings/profileEmbeddingRepair
 import { seedEmbeddingSpaces } from "../../embeddings/spaceRegistry.js";
 import { APPROVED_STAGE2_LANE_WEIGHTS, LANE_INTENT_SCHEMA_VERSION } from "../../policy/laneIntentContracts.js";
 import { STAGE3_SCHEMA_VERSION } from "../../policy/stage3Contracts.js";
-import { saveWorkspacePreferenceRevision } from "../../policy/workspacePreferenceRegistry.js";
+import { saveWorkspacePreferenceRevision } from "../../modules/profile/index.js";
 import { openPipelineStack, type PipelineStack, type StackJob } from "../fixtures/pipelineStackFixture.js";
 
 // The production run command end to end: real PostgreSQL, the real command, the real worker process and network
