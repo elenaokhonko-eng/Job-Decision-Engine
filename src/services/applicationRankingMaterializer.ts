@@ -3,12 +3,19 @@ import pg from "pg";
 import {
   evaluateJobFreshness,
   evaluateMobilityMatch,
+  freshnessCurveScore,
   type FreshnessEvaluationResult,
   type MobilityEvaluationResult,
 } from "../policy/stage3PolicyEngine.js";
 import { resolveWorkspacePreferenceContext, type ResolvedWorkspacePreferenceContext } from "../policy/workspacePreferenceRegistry.js";
 import type { WorkspaceContext } from "../workspace/context.js";
 import { isRepostFreshnessBasis } from "../contracts/postingFacts.js";
+import {
+  readListAgeLimit,
+  resolvePostingAge,
+  type ListAgeLimit,
+  type PostingAge,
+} from "../modules/decision/index.js";
 import type { Stage3ApplicationPriorityWeights, Stage3WorkPreferences } from "../policy/stage3Contracts.js";
 import {
   calculateRanking,
@@ -52,6 +59,8 @@ export interface ApplyNowContextRow extends pg.QueryResultRow {
   source_updated_at: Date | string | null;
   freshness_basis: string | null;
   first_seen_at: Date | string | null;
+  /** Earliest first_seen_at over every version of the job: a new version or a re-import never resets it. */
+  job_first_seen_at?: Date | string | null;
   last_seen_at: Date | string | null;
   current_artifact_status: string;
   version_mismatch: boolean;
@@ -82,6 +91,8 @@ export interface RankingMaterializationResult {
   readonly snapshotsAlreadyCurrent: number;
   readonly missingCurrentEvaluations: number;
   readonly incompleteRequiredInputs: number;
+  /** The list age limit the run was given; "not set" has a notice and moves nothing (lists apply it at read time). */
+  readonly listAgeLimit?: ListAgeLimit;
   /** Set when the workspace's latest ranking policy is invalid; nothing was written and the caller must fail loudly. */
   readonly policyError?: string;
 }
@@ -114,6 +125,12 @@ export const CURRENT_APPLY_NOW_CONTEXT_QUERY = `
     job_version.source_updated_at,
     job_version.freshness_basis,
     job_version.first_seen_at,
+    (
+      SELECT MIN(any_version.first_seen_at)
+      FROM job_versions AS any_version
+      WHERE any_version.workspace_id = job.workspace_id
+        AND any_version.canonical_job_id = job.id
+    ) AS job_first_seen_at,
     job_version.last_seen_at,
     shortlist.current_artifact_status,
     shortlist.version_mismatch,
@@ -494,13 +511,13 @@ function buildAiLabels(
 function componentAvailability(
   components: RankingComponents,
   aiLabels: RankingAiLabels,
-  freshness: FreshnessEvaluationResult,
+  freshnessScore: number | null,
   mobility: MobilityEvaluationResult,
 ): Record<string, boolean> {
   return {
     ...Object.fromEntries(Object.entries(components).map(([name, score]) => [name, score !== null && score !== undefined])),
     ...Object.fromEntries(Object.entries(aiLabels).map(([name, score]) => ["ai_label_" + name, score !== null && score !== undefined])),
-    freshness: freshness.status !== 'UNKNOWN',
+    freshness: freshnessScore !== null,
     remote_from_home_base: mobility.remote_from_home_base_score !== null,
     temporary_abroad: mobility.temporary_abroad_score !== null,
     country_flexibility: mobility.country_flexibility_score !== null,
@@ -512,12 +529,14 @@ function componentAvailability(
 function componentProvenance(
   row: ApplyNowContextRow,
   preferenceContext: ResolvedWorkspacePreferenceContext | null,
-  freshness: FreshnessEvaluationResult,
+  postingAge: PostingAge,
+  freshnessScore: number | null,
   mobility: MobilityEvaluationResult,
   priorityWeights: Stage3ApplicationPriorityWeights,
   cultureEvidence: readonly NormalizedCultureEvidence[],
   culturePriority: CulturePriorityAssessment,
   effectiveRankingWeights: RankingWeights,
+  asOfIso: string,
 ): Record<string, unknown> {
   return {
     schema_version: "5.4.0",
@@ -544,12 +563,16 @@ function componentProvenance(
         .map((priority) => priority.signal),
     },
     freshness: {
-      score: freshness.status === 'UNKNOWN' ? null : freshness.freshness_score,
-      job_age_days: freshness.job_age_days,
-      basis: freshness.freshness_basis,
-      confidence: freshness.freshness_confidence,
-      status: freshness.status,
-      evidence: freshness.evidence,
+      // The score and the age come from the list age basis (later of posting and repost date, else first seen).
+      score: freshnessScore,
+      job_age_days: postingAge.ageDays,
+      basis: postingAge.basis,
+      basis_at: postingAge.basisAt,
+      age_computed_at: asOfIso,
+      confidence: postingAge.basis === 'POSTED_AT' || postingAge.basis === 'REPOSTED_AT' ? 'HIGH' : 'LOW',
+      evidence: postingAge.ageDays === null
+        ? 'No posting date, repost date or first-seen date is available; posting age is unknown.'
+        : `Age ${postingAge.ageDays} days from ${postingAge.basis} (${postingAge.basisAt}).`,
     },
     mobility: {
       remote_from_home_base_status: mobility.remote_from_home_base_status,
@@ -586,6 +609,10 @@ export interface ScoredApplyNowRow {
   readonly components: RankingComponents;
   readonly aiLabels: RankingAiLabels;
   readonly freshness: FreshnessEvaluationResult;
+  /** Age on the list basis, computed at `asOf`. */
+  readonly postingAge: PostingAge;
+  /** Freshness term of the priority score from `postingAge`; null when the age is unknown. */
+  readonly freshnessScore: number | null;
   readonly mobility: MobilityEvaluationResult;
   readonly priorityWeights: Stage3ApplicationPriorityWeights;
   readonly weights: RankingWeights;
@@ -600,6 +627,7 @@ export function scoreApplyNowRow(
   row: ApplyNowContextRow,
   preferenceContext: ResolvedWorkspacePreferenceContext | null,
   rawWeights: unknown,
+  asOf: Date = new Date(),
 ): ScoredApplyNowRow {
   // A job without a current, matching AI evaluation is still ranked from its deterministic
   // terms and flagged "AI notes pending"; the AI labels are then all NULL.
@@ -627,7 +655,14 @@ export function scoreApplyNowRow(
     freshness_basis: row.freshness_basis,
     is_repost: isRepostFreshnessBasis(row.freshness_basis),
     posting_identity_is_new: row.freshness_basis === 'NEW_POSTING_ID',
-  }, stage3Preferences?.freshness);
+  }, stage3Preferences?.freshness, asOf);
+  const postingAge = resolvePostingAge({
+    postedAt: row.posted_at,
+    repostedAt: row.reposted_at,
+    repostConfirmed: isRepostFreshnessBasis(row.freshness_basis),
+    firstSeenAt: row.job_first_seen_at ?? row.first_seen_at,
+  }, asOf);
+  const freshnessScore = postingAge.ageDays === null ? null : freshnessCurveScore(postingAge.ageDays);
   const mobility = evaluateMobilityMatch({
     workplace_type: row.workplace_type ?? undefined,
     location: row.location ?? undefined,
@@ -661,7 +696,7 @@ export function scoreApplyNowRow(
   const finalPriorityScore = calculateStage3PriorityScore(
     ranking.overallRankScore,
     {
-      freshnessScore: freshness.status === 'UNKNOWN' ? null : freshness.freshness_score,
+      freshnessScore,
       remoteFreedomScore: mobility.remote_freedom_score,
     },
     {
@@ -672,7 +707,7 @@ export function scoreApplyNowRow(
   );
   return {
     evaluation, evaluationRow, cultureEvidence, culturePriority, components, aiLabels,
-    freshness, mobility, priorityWeights, weights, ranking, finalPriorityScore, currentContext,
+    freshness, postingAge, freshnessScore, mobility, priorityWeights, weights, ranking, finalPriorityScore, currentContext,
     componentMissing: components.requirementFit === null
       || components.requirementCoverage === null
       || components.evidenceCompleteness === null
@@ -688,8 +723,14 @@ export async function materializeApplicationRankings(
     readonly context?: WorkspaceContext;
     readonly preferenceContext?: ResolvedWorkspacePreferenceContext | null;
     readonly jobVersionIds?: readonly string[];
+    /** The clock of the run; ages are computed from it. */
+    readonly asOf?: Date;
+    /** Value of the active `lists` revision (null until that domain is published). Read only to report the limit. */
+    readonly activeLists?: { readonly list_age_limit_days?: unknown } | null;
   } = {}
 ): Promise<RankingMaterializationResult> {
+  const asOf = options.asOf ?? new Date();
+  const listAgeLimit = readListAgeLimit(options.activeLists);
   const client = await pool.connect();
   let committed = false;
   try {
@@ -715,6 +756,7 @@ export async function materializeApplicationRankings(
       snapshotsAlreadyCurrent: 0,
       missingCurrentEvaluations: 0,
       incompleteRequiredInputs: 0,
+      listAgeLimit,
     };
 
     // An invalid latest policy (for example one that weights an AI term) stops this workspace with an
@@ -745,7 +787,7 @@ export async function materializeApplicationRankings(
         result.incompleteRequiredInputs += 1;
         continue;
       }
-      const scored = scoreApplyNowRow(row, preferenceContext, row.ranking_weights);
+      const scored = scoreApplyNowRow(row, preferenceContext, row.ranking_weights, asOf);
       if (scored.evaluation === null) result.missingCurrentEvaluations += 1;
       if (scored.componentMissing) result.incompleteRequiredInputs += 1;
       if (scored.ranking.overallRankScore === null || scored.finalPriorityScore === null) {
@@ -754,7 +796,7 @@ export async function materializeApplicationRankings(
       }
       const {
         evaluation, evaluationRow, cultureEvidence, culturePriority, components, aiLabels,
-        freshness, mobility, priorityWeights, weights, ranking, finalPriorityScore, currentContext,
+        postingAge, freshnessScore, mobility, priorityWeights, weights, ranking, finalPriorityScore, currentContext,
       } = scored;
       if (options.dryRun === true) {
         result.snapshotsWouldInsert += 1;
@@ -812,19 +854,21 @@ export async function materializeApplicationRankings(
           ranking.rankingConfidence,
           ranking.topTenReady && currentContext,
           row.policy_recheck_required,
-          JSON.stringify(componentAvailability(components, aiLabels, freshness, mobility)),
+          JSON.stringify(componentAvailability(components, aiLabels, freshnessScore, mobility)),
           JSON.stringify(componentProvenance(
             evaluationRow,
             preferenceContext,
-            freshness,
+            postingAge,
+            freshnessScore,
             mobility,
             priorityWeights,
             cultureEvidence,
             culturePriority,
             weights,
+            asOf.toISOString(),
           )),
           ranking.overallRankScore,
-          freshness.status === 'UNKNOWN' ? null : freshness.freshness_score,
+          freshnessScore,
           mobility.remote_freedom_score,
           finalPriorityScore,
           mobility.remote_from_home_base_score,
