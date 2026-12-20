@@ -67,10 +67,10 @@ describe("the database is always named", () => {
       [productionArgs.filter((a) => a !== "--confirm-production"), env, /--confirm-production/],
       [productionArgs.filter((a) => !a.startsWith("--confirm-workspace")), env, /--confirm-workspace/],
       [productionArgs, { ...env, DATABASE_URL_UNPOOLED: "postgres://u:secret@ep-x-pooler.db.invalid/x" }, /pooled/],
-      [productionArgs, { ...env, DATABASE_URL_UNPOOLED: "postgres://u:secret@db.invalid/x?host=db2.invalid" }, /must not set the host/],
+      [productionArgs, { ...env, DATABASE_URL_UNPOOLED: "postgres://u:secret@db.invalid/x?host=db2.invalid" }, /must not set "host" in its query/],
       [productionArgs, { ...env, DATABASE_URL_UNPOOLED: "https://db.invalid/x" }, /not a postgres URL/],
       [productionArgs, { ...env, DATABASE_URL_UNPOOLED: "not a url secret" }, /not a valid URL/],
-      [replayArgs, { ...env, REPLAY_DATABASE_URL: "postgres://u:secret@db.invalid/x?host=db2.invalid" }, /must not set the host/],
+      [replayArgs, { ...env, REPLAY_DATABASE_URL: "postgres://u:secret@db.invalid/x?host=db2.invalid" }, /must not set "host" in its query/],
     ];
     for (const [argv, settings, expected] of cases) {
       let message = "";

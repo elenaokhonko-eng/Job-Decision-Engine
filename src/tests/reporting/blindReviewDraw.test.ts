@@ -191,7 +191,7 @@ describe("blind review draw", () => {
       }
     }
     for (const query of ["host=db.example.test", "HOST=db.example.test", "hostaddr=10.0.0.1"]) {
-      expect(() => requireReplayDatabaseUrl(`postgres://u:p@localhost/db?${query}`)).toThrow(/host in its query/);
+      expect(() => requireReplayDatabaseUrl(`postgres://u:p@localhost/db?${query}`)).toThrow(/must not set "host(addr)?" in its query/);
     }
     expect(requireReplayDatabaseUrl(" postgres://u:p@localhost:5432/db ")).toBe("postgres://u:p@localhost:5432/db");
   });

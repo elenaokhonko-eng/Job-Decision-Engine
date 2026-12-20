@@ -26,6 +26,7 @@ import {
   type ConnectedIdentity,
   type ResolvedMigrationTarget,
 } from "../../db/migrationTarget.js";
+import { assertNoConnectionRedirect } from "../../db/connectionRedirect.js";
 import { pgConnectionConfig } from "../../db/pgSsl.js";
 import { getEmbeddingSpaceRegistryConfiguration } from "../../embeddings/spaceRegistry.js";
 import { withReadOnlySession, withTransactionSession, type SessionQueryable } from "../../platform/persistence/index.js";
@@ -104,9 +105,12 @@ export function chooseDatabase(args: Arguments, env: Readonly<Record<string, str
       resolved.target === "production" ? "--expect-branch is not the known production branch." : "--expect-branch is not the branch REPLAY_BRANCH_ID names.",
     );
   }
+  // Before anything else is read from the URL: a service or password file entry (URL or environment) can redirect the
+  // connection. The refusal names the parameter, never its value.
+  assertNoConnectionRedirect(resolved.databaseUrl, env, (message) => new MigrationTargetError(message), `${resolved.target === "replay" ? "REPLAY_DATABASE_URL" : "DATABASE_URL_UNPOOLED"}`);
   if (resolved.target === "replay") {
     try {
-      requireReplayDatabaseUrl(resolved.databaseUrl);
+      requireReplayDatabaseUrl(resolved.databaseUrl, env);
     } catch (error) {
       // Its messages name no URL.
       throw new MigrationTargetError((error as Error).message);
@@ -116,10 +120,6 @@ export function chooseDatabase(args: Arguments, env: Readonly<Record<string, str
   const url = new URL(resolved.databaseUrl);
   if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
     throw new MigrationTargetError("DATABASE_URL_UNPOOLED is not a postgres URL.");
-  }
-  // The driver lets a query parameter replace the host the URL appears to name.
-  if ([...url.searchParams.keys()].some((key) => /^host(addr)?$/i.test(key))) {
-    throw new MigrationTargetError("DATABASE_URL_UNPOOLED must not set the host in its query.");
   }
   return { url: resolved.databaseUrl, resolved };
 }

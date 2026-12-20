@@ -23,6 +23,7 @@ import {
   type MigrationTargetName,
   type ResolvedMigrationTarget,
 } from "../db/migrationTarget.js";
+import { assertNoConnectionRedirect } from "../db/connectionRedirect.js";
 import { pgConnectionConfig } from "../db/pgSsl.js";
 import { OWNER_SAVED_SOURCE_NAMES } from "../services/jobArchiveHardRejectedPolicy.js";
 import { isUnknownEmployerName, normalizePostingUrl } from "../ingestion/postingIdentity.js";
@@ -325,18 +326,22 @@ interface ChosenDatabase {
   readonly resolved: ResolvedMigrationTarget;
 }
 
-function requireSafeUrl(resolved: ResolvedMigrationTarget): void {
+function requireSafeUrl(resolved: ResolvedMigrationTarget, env: NodeJS.ProcessEnv): void {
+  // A host, service or password file entry (URL or environment) can redirect the connection; refused before any
+  // connection, naming the parameter and never its value.
+  assertNoConnectionRedirect(
+    resolved.databaseUrl,
+    env,
+    (message) => new ReviewListsRefusal(message),
+    resolved.target === "replay" ? "REPLAY_DATABASE_URL" : "DATABASE_URL_UNPOOLED",
+  );
   if (resolved.target === "replay") {
-    requireReplayDatabaseUrl(resolved.databaseUrl);
+    requireReplayDatabaseUrl(resolved.databaseUrl, env);
     return;
   }
   const url = new URL(resolved.databaseUrl);
   if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
     throw new ReviewListsRefusal("Refusing to connect: DATABASE_URL_UNPOOLED is not a postgres URL.");
-  }
-  // The driver lets a query parameter replace the host the URL appears to name.
-  if ([...url.searchParams.keys()].some((key) => /^host(addr)?$/i.test(key))) {
-    throw new ReviewListsRefusal("Refusing to connect: DATABASE_URL_UNPOOLED must not set the host in its query.");
   }
 }
 
@@ -354,7 +359,7 @@ export function chooseDatabase(args: CommandArguments, env: NodeJS.ProcessEnv): 
   let resolved: ResolvedMigrationTarget;
   try {
     resolved = resolveMigrationTarget(argv, env);
-    requireSafeUrl(resolved);
+    requireSafeUrl(resolved, env);
   } catch (error) {
     // Neither refusal echoes a URL, and a URL that cannot be parsed is not shown either.
     throw new ReviewListsRefusal(

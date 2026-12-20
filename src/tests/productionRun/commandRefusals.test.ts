@@ -121,6 +121,33 @@ describe("command line", () => {
     for (const text of [replay, direct]) expect(text).not.toMatch(/neon\.branch_id|elsewhere|10\.0\.0\.1|secret-value/);
   });
 
+  it.each(["PGSERVICE", "PGSERVICEFILE", "PGPASSFILE", "PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGUSER"])(
+    "refuses %s in the environment on both targets, naming it and not its value",
+    (variable) => {
+      const message = (argv: string[], environment: Record<string, string>) => {
+        try { parseRunArguments(argv, environment); } catch (error) { return (error as Error).message; }
+        return "accepted";
+      };
+      const production = base({ target: "production", "expect-branch": KNOWN_PRODUCTION_BRANCH_ID }, ["--confirm-production", `--confirm-workspace=${randomUUID()}`]);
+      const replay = message(base(), { ...env, [variable]: "secret-value" });
+      const direct = message(production, { DATABASE_URL_UNPOOLED: REPLAY, [variable]: "secret-value" });
+      for (const text of [replay, direct]) {
+        expect(text).toContain(variable);
+        expect(text).not.toContain("secret-value");
+      }
+    },
+  );
+
+  it("refuses an empty host on both targets, without the generic replay text", () => {
+    const message = (argv: string[], environment: Record<string, string>) => {
+      try { parseRunArguments(argv, environment); } catch (error) { return (error as Error).message; }
+      return "accepted";
+    };
+    const production = base({ target: "production", "expect-branch": KNOWN_PRODUCTION_BRANCH_ID }, ["--confirm-production", `--confirm-workspace=${randomUUID()}`]);
+    expect(message(base(), { ...env, REPLAY_DATABASE_URL: "postgres:///neondb" })).toMatch(/has no host/);
+    expect(message(production, { DATABASE_URL_UNPOOLED: "postgres:///neondb" })).toMatch(/has no host/);
+  });
+
   it("accepts the plain parameters of a Neon URL", () => {
     expect(parseRunArguments(base(), { ...env, REPLAY_DATABASE_URL: `${REPLAY}?sslmode=require&channel_binding=require` })).toMatchObject({ target: "replay" });
   });
